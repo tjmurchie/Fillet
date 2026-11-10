@@ -190,6 +190,85 @@ def _wrap_sqlite_in_zip(sqlite_path: str | Path, zip_path: str | Path, level: in
 
 # ─────────────────────────────────────────────────────────────────────────────
 
+# Called-here tallies: simulated reads grouped by the taxon they were CALLED at
+# (plus their true taxon and the categorize_call() grade), TN/unclassified
+# excluded. Optional table -- older .fillet files lack it and ViewerDB falls
+# back to deriving the same tallies from simulation_truth, or to the legacy
+# truth-based node colouring when neither exists. The table is a cache of
+# GROUP BY called_taxid, true_taxid, category over simulation_truth, so it can
+# always be rebuilt (see backfill_simulation_called_summary()).
+_SIM_CALLED_DDL = """
+        CREATE TABLE IF NOT EXISTS simulation_called_summary(
+            sample_id TEXT,
+            called_taxid TEXT,
+            true_taxid TEXT,
+            category TEXT,
+            n INTEGER DEFAULT 0,
+            PRIMARY KEY(sample_id, called_taxid, true_taxid, category)
+        );
+"""
+
+
+def _write_simulation_called_summary(
+    cur: "sqlite3.Cursor", sample_id: str, read_rows: Optional[List[Dict]],
+) -> None:
+    """(Re)write this sample's called-here tallies from per-read score rows."""
+    from .simulation import called_tally_rows
+    cur.execute("DELETE FROM simulation_called_summary WHERE sample_id=?", (sample_id,))
+    cur.executemany(
+        "INSERT OR REPLACE INTO simulation_called_summary"
+        "(sample_id, called_taxid, true_taxid, category, n) VALUES(?,?,?,?,?)",
+        [
+            (sample_id, t["called_taxid"], t["true_taxid"], t["category"], int(t["n"]))
+            for t in called_tally_rows(read_rows or [])
+        ],
+    )
+
+
+def backfill_simulation_called_summary(db_path: str | Path) -> int:
+    """Upgrade an existing raw-SQLite .fillet that has ``simulation_truth`` but
+    no ``simulation_called_summary`` (scored before called-here colouring
+    existed) -- no re-classification or re-scoring needed, since the per-read
+    (true, called, category) grading is already stored. Returns the number of
+    tally rows written (0 if there was nothing to derive from).
+
+    Only plain raw-SQLite files can be upgraded in place; a zip-container or
+    otherwise compressed .fillet raises ``ValueError`` (unchanged on disk)."""
+    try:
+        with open(db_path, "rb") as _f:
+            _magic = _f.read(16)
+    except OSError as exc:
+        raise ValueError(f"cannot read {db_path}: {exc}") from exc
+    if _magic and not _magic.startswith(b"SQLite format 3\x00"):
+        raise ValueError(
+            f"{db_path} is not a raw-SQLite .fillet (zip/compressed container?); "
+            "decompress it to a raw SQLite file first -- it was not modified"
+        )
+    con = sqlite3.connect(str(db_path))
+    try:
+        cur = con.cursor()
+        has_truth = cur.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='simulation_truth'"
+        ).fetchone()
+        if not has_truth:
+            return 0
+        cur.executescript(_SIM_CALLED_DDL)
+        cur.execute("DELETE FROM simulation_called_summary")
+        cur.execute(
+            """INSERT INTO simulation_called_summary(sample_id, called_taxid, true_taxid, category, n)
+            SELECT sample_id, called_taxid, true_taxid, category, COUNT(*)
+            FROM simulation_truth
+            WHERE called_taxid IS NOT NULL AND called_taxid NOT IN ('', '0')
+              AND category IN ('TP_exact','TP_conservative','pTP','near_TP','FP_moderate','FP_severe')
+            GROUP BY sample_id, called_taxid, true_taxid, category"""
+        )
+        n = cur.execute("SELECT COUNT(*) FROM simulation_called_summary").fetchone()[0]
+        con.commit()
+        return int(n)
+    finally:
+        con.close()
+
+
 def _write_simulation_tables(
     cur: "sqlite3.Cursor",
     sample_id: str,
@@ -248,6 +327,7 @@ def _write_simulation_tables(
             VALUES(?,?,?,?,?,?,?,?,?,?)""",
             _rows_out,
         )
+        _write_simulation_called_summary(cur, sample_id, read_rows)
     if taxon_rows:
         cur.executemany(
             """INSERT OR REPLACE INTO simulation_summary
@@ -361,7 +441,7 @@ def write_simulation_results_to_db(
                 PRIMARY KEY(taxid, sample_id)
             );
             CREATE INDEX IF NOT EXISTS idx_simsummary_sample ON simulation_summary(sample_id);
-            """
+            """ + _SIM_CALLED_DDL
         )
         # Add new columns to older DBs that may lack them (idempotent) -- CREATE
         # TABLE IF NOT EXISTS above is a no-op against an existing table, so a
@@ -596,7 +676,7 @@ def write_viewer_sqlite(
             PRIMARY KEY(taxid, sample_id)
         );
         CREATE INDEX IF NOT EXISTS idx_simsummary_sample ON simulation_summary(sample_id);
-        """
+        """ + _SIM_CALLED_DDL
     )
     samples = sorted({a.sample_id for a in assignments} | {s.sample_id for s in summaries})
     meta_rows = [
@@ -1434,6 +1514,112 @@ class ViewerDB:
                 d["mean_tas_of_input"] = 0.0
         return agg
 
+    def simulation_called_pairs(
+        self, sample_id: Optional[str] = None, exclude_filtered: bool = False,
+    ) -> Optional[List[Tuple[str, str, str, int]]]:
+        """Called-here tallies as ``(called_taxid, true_taxid, category, n)``
+        (TN/unclassified/no-call reads excluded), summed across samples unless
+        *sample_id* is given. Read from the ``simulation_called_summary`` table
+        when present; otherwise derived on the fly from ``simulation_truth``
+        (older files: the per-read grading is already stored, so no re-scoring
+        is needed). ``None`` when neither source exists -- the caller must then
+        fall back to the legacy truth-based colouring.
+
+        With *exclude_filtered*, reads whose called taxon was removed by a
+        final taxon-level filter for that sample (``filter_removals``) are
+        dropped: such a taxon is not in the displayed tree, so it must not
+        colour a node (it would otherwise paint e.g. the root from removed
+        reads while the node shows 0 reads)."""
+        has_fr = exclude_filtered and self._has_table("filter_removals")
+        fr_cache = (
+            " AND NOT EXISTS (SELECT 1 FROM filter_removals f WHERE "
+            "f.sample_id=simulation_called_summary.sample_id "
+            "AND f.taxid=simulation_called_summary.called_taxid)" if has_fr else ""
+        )
+        fr_truth = (
+            " AND NOT EXISTS (SELECT 1 FROM filter_removals f WHERE "
+            "f.sample_id=simulation_truth.sample_id "
+            "AND f.taxid=simulation_truth.called_taxid)" if has_fr else ""
+        )
+        where = " WHERE sample_id=?" if sample_id is not None else ""
+        params: Tuple = (sample_id,) if sample_id is not None else ()
+        merged: Dict[Tuple[str, str, str], int] = {}
+        covered: set = set()
+        if self._has_table("simulation_called_summary"):
+            rows = self.con.execute(
+                "SELECT called_taxid, true_taxid, category, SUM(n) FROM simulation_called_summary"
+                + (where or " WHERE 1=1") + fr_cache
+                + " GROUP BY called_taxid, true_taxid, category", params,
+            ).fetchall()
+            for r in rows:
+                merged[(str(r[0]), str(r[1] or ""), str(r[2]))] = int(r[3])
+            if self.con.execute(
+                "SELECT 1 FROM simulation_called_summary" + where + " LIMIT 1", params
+            ).fetchone():
+                covered = {
+                    str(r[0]) for r in self.con.execute(
+                        "SELECT DISTINCT sample_id FROM simulation_called_summary" + where, params
+                    )
+                }
+        if self._has_table("simulation_truth"):
+            # Stale-cache guard: any sample that has per-read grading but no
+            # cached tallies is derived from simulation_truth (GROUP BY) so it
+            # is never silently shown as "no calls".
+            if sample_id is not None:
+                todo = [] if sample_id in covered else [sample_id]
+            else:
+                todo = [x for x in self._simulation_truth_samples() if x not in covered]
+            cats = "('TP_exact','TP_conservative','pTP','near_TP','FP_moderate','FP_severe')"
+            cond = (
+                "called_taxid IS NOT NULL AND called_taxid NOT IN ('', '0') AND category IN " + cats
+            )
+            for sid in todo:
+                sql = (
+                    "SELECT called_taxid, true_taxid, category, COUNT(*) FROM simulation_truth WHERE "
+                    + cond + " AND sample_id=?" + fr_truth
+                    + " GROUP BY called_taxid, true_taxid, category"
+                )
+                for r in self.con.execute(sql, (sid,)).fetchall():
+                    k = (str(r[0]), str(r[1] or ""), str(r[2]))
+                    merged[k] = merged.get(k, 0) + int(r[3])
+        if merged:
+            return [(k[0], k[1], k[2], n) for k, n in merged.items()]
+        if exclude_filtered and self.simulation_called_available():
+            return []  # calls exist but every one sits on a filtered-out taxon
+        return None
+
+    def _simulation_truth_samples(self) -> List[str]:
+        """Distinct sample ids in simulation_truth via an index loose scan
+        (cheap even for tens of millions of rows)."""
+        rows = self.con.execute(
+            """WITH RECURSIVE s(x) AS (
+                   SELECT MIN(sample_id) FROM simulation_truth
+                   UNION ALL
+                   SELECT (SELECT MIN(sample_id) FROM simulation_truth WHERE sample_id > s.x)
+                   FROM s WHERE s.x IS NOT NULL)
+               SELECT x FROM s WHERE x IS NOT NULL"""
+        ).fetchall()
+        return [str(r[0]) for r in rows]
+
+    def simulation_called_available(self) -> bool:
+        """True when called-here node colouring can be computed for this file
+        (False => the GUI shows the legacy truth-based colouring + notice).
+        Uses a LIMIT 1 probe -- never the full GROUP BY -- because the GUI
+        calls this on its main thread at every refresh."""
+        if not self.has_simulation_data():
+            return False
+        if self._has_table("simulation_called_summary"):
+            if self.con.execute("SELECT 1 FROM simulation_called_summary LIMIT 1").fetchone():
+                return True
+        if self._has_table("simulation_truth"):
+            row = self.con.execute(
+                "SELECT 1 FROM simulation_truth WHERE called_taxid IS NOT NULL "
+                "AND called_taxid NOT IN ('', '0') AND category IN "
+                "('TP_exact','TP_conservative','pTP','near_TP','FP_moderate','FP_severe') LIMIT 1"
+            ).fetchone()
+            return row is not None
+        return False
+
     def _simulation_reads_where(
         self, taxid: Optional[str], sample_id: Optional[str],
         called_taxid: Optional[str], category: Optional[str],
@@ -2223,6 +2409,70 @@ class ViewerDB:
                 m["simulation_mean_tas"] = at["_tas_weighted"] / eligible if eligible > 0 else 0.0
                 for cat, field in _SIM_CATEGORY_FIELDS:
                     m[f"simulation_{field}"] = at.get(field, 0)
+
+            # ── Called-here node colouring ────────────────────────────────
+            # Everything above rolls each TRUE taxon's read fates up its own
+            # lineage (kept: it feeds the Details panel's "reads truly from
+            # this taxon" block). The node COLOUR instead reflects the
+            # simulated reads that were CALLED at that node -- direct calls
+            # only, graded against each read's true taxon: an exact-species
+            # node is green because the simulated reads called there are
+            # exact hits, and a genus/family node reports the (correct-
+            # ancestor or wrong) calls that landed exactly there. TN/
+            # unclassified reads have no called node and never colour
+            # anything. Reads whose called taxon was removed for that sample
+            # by a final taxon filter (filter_removals) are NOT counted: that
+            # taxon is not displayed, so removed reads must not colour a node
+            # (this basis matches the post-filter tree, not the raw scorer).
+            # Details-panel numbers stay truth-based and unfiltered.
+            # When no called tallies exist (older file with neither
+            # simulation_called_summary nor simulation_truth) the legacy
+            # truth-plurality category above is kept and flagged
+            # simulation_colour_basis="truth" so the GUI can say so.
+            from .simulation import (
+                CALLED_PURE_THRESHOLD, _ANCESTRAL_RANKS, called_here_category,
+                dominant_called_category,
+            )
+            for _m in by_tax.values():
+                if "simulation_category" in _m:
+                    _m["simulation_truth_category"] = _m["simulation_category"]
+            called_pairs = self.simulation_called_pairs(exclude_filtered=True)
+            if called_pairs is None:
+                for _m in by_tax.values():
+                    if "simulation_category" in _m:
+                        _m["simulation_colour_basis"] = "truth"
+            else:
+                for _m in by_tax.values():
+                    if "simulation_category" in _m:
+                        _m["simulation_category"] = None
+                        _m["simulation_fp_specificity"] = None
+                        _m["simulation_colour_basis"] = "called"
+                _true_lineage_cache: Dict[str, Set[str]] = {}
+                node_tallies: Dict[str, Dict[str, int]] = {}
+                for called, true, cat, n in called_pairs:
+                    if cat == "near_TP":
+                        anc = _true_lineage_cache.get(true)
+                        if anc is None:
+                            anc = _true_lineage_cache[true] = set(_lineage(true))
+                        cat = called_here_category(cat, called != true and called in anc)
+                    t = node_tallies.setdefault(called, {})
+                    t[cat] = t.get(cat, 0) + n
+                for called, tally in node_tallies.items():
+                    m = by_tax.setdefault(called, _blank_metrics())
+                    dom, share = dominant_called_category(tally)
+                    m["simulation_colour_basis"] = "called"
+                    m["simulation_category"] = dom
+                    m["simulation_called"] = dict(tally)
+                    m["simulation_called_n"] = sum(tally.values())
+                    m["simulation_mixed"] = share < CALLED_PURE_THRESHOLD
+                    # FP species/ancestral split is a property of the CALLED
+                    # taxon's rank, so it is the same for every FP read here.
+                    m["simulation_fp_specificity"] = None
+                    if tally.get("FP_moderate") or tally.get("FP_severe"):
+                        m["simulation_fp_specificity"] = (
+                            "ancestral" if taxa.get(called, {}).get("rank") in _ANCESTRAL_RANKS
+                            else "species"
+                        )
 
         # Fetch deconvolution sensitivity per clade taxid for badge rendering
         _deconv_sens: Dict[str, str] = {}

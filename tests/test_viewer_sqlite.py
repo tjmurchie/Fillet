@@ -1495,7 +1495,9 @@ class TestSimulationDataInPayload:
         write_viewer_sqlite(
             db_path, tax, [_assignment("2")], [],
             simulation_sample_id="S1",
-            simulation_read_rows=[_sim_read_row("r1", "2", "2")],
+            # No per-read rows: pins the LEGACY truth-plurality rule (files
+            # with neither simulation_called_summary nor simulation_truth rows).
+            simulation_read_rows=None,
             simulation_taxon_rows=[_sim_taxon_row(
                 "2", n_simulated=10, n_TP_exact=2, n_FP_severe=7, n_unclassified=1,
             )],
@@ -1510,7 +1512,7 @@ class TestSimulationDataInPayload:
         write_viewer_sqlite(
             db_path, tax, [_assignment("2")], [],
             simulation_sample_id="S1",
-            simulation_read_rows=[_sim_read_row("r1", "2", "2", category="FP_moderate")],
+            simulation_read_rows=None,  # legacy truth-plurality rule (5 species vs 2 ancestral)
             simulation_taxon_rows=[_sim_taxon_row(
                 "2", n_simulated=10, n_TP_exact=0, n_FP_moderate=7, n_FP_moderate_species=5,
                 n_FP_moderate_ancestral=2, n_unclassified=3,
@@ -1593,7 +1595,8 @@ class TestSimulationDataInPayload:
             # Reads are LCA-called at genus "10" (never at species "100" directly).
             db_path, tax, [_assignment("10")], [],
             simulation_sample_id="S1",
-            simulation_read_rows=[_sim_read_row("r1", "100", "10")],
+            # Legacy (truth-rollup) semantics: no per-read rows => no called tallies.
+            simulation_read_rows=None,
             # Ground truth is keyed by the TRUE species taxid "100".
             simulation_taxon_rows=[_sim_taxon_row(
                 "100", n_simulated=10, n_TP_exact=0, n_TP_conservative=8, n_unclassified=2,
@@ -1636,9 +1639,7 @@ class TestSimulationDataInPayload:
         write_viewer_sqlite(
             db_path, tax, [_assignment("10")], [],
             simulation_sample_id="S1",
-            simulation_read_rows=[
-                _sim_read_row("r1", "100", "10"), _sim_read_row("r2", "101", "10"),
-            ],
+            simulation_read_rows=None,  # legacy (truth-rollup) semantics, see module docs
             simulation_taxon_rows=[
                 _sim_taxon_row("100", n_simulated=3, n_TP_exact=3, n_unclassified=0, recall=1.0, mean_tas=1.0),
                 _sim_taxon_row("101", n_simulated=10, n_TP_exact=0, n_FP_severe=9, n_unclassified=1,
@@ -1692,7 +1693,7 @@ class TestSimulationRollupRebucketsBySpeciesAnchoredRankTier:
         write_viewer_sqlite(
             db_path, tax, [_assignment("100")], [],
             simulation_sample_id="S1",
-            simulation_read_rows=[_sim_read_row("r1", "100", "100", category="near_TP")],
+            simulation_read_rows=None,  # legacy (truth-rollup) semantics: no per-read rows
             simulation_taxon_rows=[_sim_taxon_row(
                 "100", n_simulated=8, n_TP_exact=0, n_near_TP=8, n_unclassified=0,
             )],
@@ -1732,7 +1733,7 @@ class TestSimulationRollupRebucketsBySpeciesAnchoredRankTier:
         write_viewer_sqlite(
             db_path, tax, [_assignment("100")], [],
             simulation_sample_id="S1",
-            simulation_read_rows=[_sim_read_row("r1", "100", "100", category="FP_moderate")],
+            simulation_read_rows=None,  # legacy (truth-rollup) semantics: no per-read rows
             simulation_taxon_rows=[_sim_taxon_row(
                 "100", n_simulated=6, n_TP_exact=0, n_FP_moderate=6, n_unclassified=0,
             )],
@@ -1752,7 +1753,7 @@ class TestSimulationRollupRebucketsBySpeciesAnchoredRankTier:
         write_viewer_sqlite(
             db_path, tax, [_assignment("100")], [],
             simulation_sample_id="S1",
-            simulation_read_rows=[_sim_read_row("r1", "100", "100", category="FP_severe")],
+            simulation_read_rows=None,  # legacy (truth-rollup) semantics: no per-read rows
             simulation_taxon_rows=[_sim_taxon_row(
                 "100", n_simulated=5, n_TP_exact=0, n_FP_severe=5, n_unclassified=0,
             )],

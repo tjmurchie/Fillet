@@ -1201,18 +1201,53 @@ class TaxonDetailPanel(QWidget):
 
         # ── Simulation Ground Truth (only when this run has simulation data) ──
         sim_n = int(m.get("simulation_n_simulated") or 0)
-        if sim_n > 0:
+        sim_called = {
+            str(k): int(v) for k, v in (m.get("simulation_called") or {}).items() if int(v) > 0
+        }
+        if sim_n > 0 or sim_called:
             vbox.addWidget(self._make_section_header(
                 "Simulation Ground Truth",
-                "Grading of this taxon's calls against known simulated-read ground truth "
-                "(fillet score-simulation / --simulation): how many reads landed in each "
-                "severity category, plus recall/divergence/mean TAS."
+                "Grading against known simulated-read ground truth (fillet score-simulation / "
+                "--simulation). Two views: the reads CALLED at this node by outcome (what drives "
+                "the node colour/pie in 'Simulation truth' colouring), and the reads that TRULY "
+                "come from this taxon by fate (wherever they were called), plus recall/"
+                "divergence/mean TAS."
             ))
             g_sim = self._make_grid()
             r = 0
-            self._add_metric_row(g_sim, r, "Simulated reads", f"{sim_n:,}"); r += 1
+            if sim_called:
+                called_n = sum(sim_called.values())
+                self._add_metric_row(
+                    g_sim, r, "Reads called here by outcome",
+                    f"{called_n:,}  (drives node colour; TN/unclassified have no node)"); r += 1
+                for label, key, color in (
+                    ("  called: exact species",     "TP_exact",        SIM_TP_EXACT),
+                    ("  called: stopped at species","TP_conservative", SIM_TP_CONSERVATIVE),
+                    ("  called: correct ancestor",  "pTP",             SIM_PTP),
+                    ("  called: right genus, wrong species", "near_TP", SIM_NEAR_TP),
+                    ("  called: wrong, same order/class",    "FP_moderate", SIM_FP_MODERATE),
+                    ("  called: wrong, other phylum/kingdom", "FP_severe", SIM_FP_SEVERE),
+                ):
+                    cnt = sim_called.get(key, 0)
+                    if cnt == 0:
+                        continue
+                    fl = self._make_field_label(label)
+                    vl = self._make_value_label(f"{cnt:,}  ({cnt / called_n * 100:.1f}%)")
+                    vl.setStyleSheet(
+                        f"color: {color.name()}; font-family: Consolas, monospace; font-size: 9pt;"
+                    )
+                    g_sim.addWidget(fl, r, 0)
+                    g_sim.addWidget(vl, r, 1)
+                    r += 1
+            elif str(m.get("simulation_colour_basis") or "") == "truth":
+                self._add_metric_row(
+                    g_sim, r, "Node colour basis",
+                    "legacy truth-based; re-score to enable called-here colouring"); r += 1
+            if sim_n > 0:
+                self._add_metric_row(g_sim, r, "Simulated reads",
+                                     f"{sim_n:,}  (truly from this taxon, by fate)"); r += 1
             for label, field, color in (
-                ("TP exact",       "simulation_n_TP_exact",        SIM_TP_EXACT),
+                ("TP exact",      "simulation_n_TP_exact",        SIM_TP_EXACT),
                 ("TP conservative","simulation_n_TP_conservative", SIM_TP_CONSERVATIVE),
                 ("pTP (ancestor)", "simulation_n_pTP",          SIM_PTP),
                 ("Near TP",        "simulation_n_near_TP",      SIM_NEAR_TP),
@@ -1233,12 +1268,13 @@ class TaxonDetailPanel(QWidget):
                 g_sim.addWidget(fl, r, 0)
                 g_sim.addWidget(vl, r, 1)
                 r += 1
-            self._add_metric_row(g_sim, r, "Recall",
-                                 f"{float(m.get('simulation_recall') or 0):.3f}"); r += 1
-            self._add_metric_row(g_sim, r, "Divergence",
-                                 f"{float(m.get('simulation_divergence') or 0):.3f}"); r += 1
-            self._add_metric_row(g_sim, r, "Mean TAS",
-                                 f"{float(m.get('simulation_mean_tas') or 0):.3f}"); r += 1
+            if sim_n > 0:
+                self._add_metric_row(g_sim, r, "Recall",
+                                     f"{float(m.get('simulation_recall') or 0):.3f}"); r += 1
+                self._add_metric_row(g_sim, r, "Divergence",
+                                     f"{float(m.get('simulation_divergence') or 0):.3f}"); r += 1
+                self._add_metric_row(g_sim, r, "Mean TAS",
+                                     f"{float(m.get('simulation_mean_tas') or 0):.3f}"); r += 1
             vbox.addLayout(g_sim)
 
         # ── Normalisation + Evidence ──────────────────────────────────────────
@@ -2853,7 +2889,19 @@ class ColorLegendPanel(QWidget):
         self._sample_colors: Dict[str, QColor] = {}
         self._sample_types: Dict[str, str] = {}
         self._color_mode: str = "tier"
+        # True when the loaded file lacks called-here simulation tallies, so
+        # "Simulation truth" falls back to the legacy truth-based colouring.
+        self._sim_legacy_basis: bool = False
         self._render({}, {})
+
+    def set_simulation_legacy_basis(self, legacy: bool) -> None:
+        """Tell the legend whether simulation colouring is the legacy
+        truth-based one (file predates called-here tallies and has no
+        per-read grading to derive them from)."""
+        legacy = bool(legacy)
+        if legacy != self._sim_legacy_basis:
+            self._sim_legacy_basis = legacy
+            self._render(self._sample_colors, self._sample_types)
 
     def update_legend(self, sample_colors: Dict[str, QColor],
                       sample_types: Dict[str, str] = None) -> None:
@@ -2891,6 +2939,11 @@ class ColorLegendPanel(QWidget):
         ("TN", "Correctly-recognized PCR duplicate"),
         ("unclassified", "No call reached this read"),
     ]
+    # TN/unclassified reads have no called node, so they never colour a node
+    # (Details panel / simulation summary only).
+    _SIM_LEGEND_NODE_CATS = frozenset({
+        "TP_exact", "TP_conservative", "pTP", "near_TP", "FP_moderate", "FP_severe",
+    })
 
     # Threshold-based legends for the remaining "Color:" combo modes -- kept in
     # sync with tree_graphics.py's _metric_color() branch for each mode.
@@ -2985,11 +3038,28 @@ class ColorLegendPanel(QWidget):
         # showing the unrelated Tier 1-5 key with no indication of what the
         # tree's TP/FP/FN colours meant).
         mode = self._color_mode
-        if mode == "simulation":
+        if mode in ("simulation", "simulation_flat"):
             mode_title = "Simulation truth"
-            mode_note = "(TP/FP/FN/TN category vs. ground truth, rolled up to the displayed node)"
+            if self._sim_legacy_basis:
+                mode_note = (
+                    "(legacy truth-based colouring: category of the reads truly from "
+                    "this taxon, rolled up its lineage; re-score to enable called-here colouring)"
+                )
+            elif mode == "simulation":
+                mode_note = (
+                    "(outcome of the simulated reads CALLED AT this node, graded against "
+                    "ground truth; a node with mixed outcomes is drawn as a pie of the "
+                    "proportions)"
+                )
+            else:
+                mode_note = (
+                    "(outcome of the simulated reads CALLED AT this node, graded against "
+                    "ground truth; flat colour = the dominant outcome)"
+                )
             mode_rows = []
             for cat, label in self._SIM_LEGEND:
+                if not self._sim_legacy_basis and cat not in self._SIM_LEGEND_NODE_CATS:
+                    continue  # TN/unclassified reads have no called node
                 color = _SIM_CATEGORY_COLORS.get(cat, "#7890a0")
                 color = color.name() if hasattr(color, "name") else color
                 mode_rows.append(
@@ -3005,7 +3075,7 @@ class ColorLegendPanel(QWidget):
             mode_rows.append(
                 f'<tr>{self._swatch_td(C_BORDER.name())}'
                 f'<td style="color:{DIM}; font-size:8pt; white-space:nowrap;">'
-                f'Not a simulated taxon</td></tr>'
+                f'No simulated read called here</td></tr>'
             )
         elif mode == "sample":
             mode_title = None  # the "Samples" section above already covers this mode fully
@@ -4885,6 +4955,7 @@ class _TreeOptionsPanel(QFrame):
         self._color_combo.addItem("Posterior", "posterior")
         self._color_combo.addItem("Sample (dominant)", "sample")
         self._color_combo.addItem("Simulation truth", "simulation")
+        self._color_combo.addItem("Simulation truth (flat)", "simulation_flat")
         self._color_combo.setFixedHeight(26)
         self._color_combo.setToolTip(
             "What metric drives node colour:\n"
@@ -4895,11 +4966,14 @@ class _TreeOptionsPanel(QFrame):
             "Posterior: confidence of assignment (green=high).\n"
             "Sample (dominant): colour each node by the sample that\n"
             "  contributes the most reads to it.\n"
-            "Simulation truth: --simulation ground-truth grading (green=correct,\n"
-            "  lime=near-correct, orange/red=false positive, sage=true-negative\n"
-            "  duplicate). Only meaningful for a run scored with --simulation or\n"
-            "  'fillet score-simulation' -- otherwise every node shows the neutral\n"
-            "  border colour (no simulation data)."
+            "Simulation truth: --simulation ground-truth grading of the simulated\n"
+            "  reads CALLED AT each node (green=correct, lime=near-correct,\n"
+            "  orange/red=false positive). A node whose called reads have mixed\n"
+            "  outcomes is drawn as a pie of the proportions.\n"
+            "Simulation truth (flat): same grading, but always one flat colour\n"
+            "  (the dominant outcome) -- no pies. Only meaningful for a run scored\n"
+            "  with --simulation or 'fillet score-simulation' -- otherwise every\n"
+            "  node shows the neutral border colour (no simulation data)."
         )
         form.addRow("Color by:", self._color_combo)
 
@@ -8836,21 +8910,33 @@ class FilletMainWindow(QMainWindow):
         combo = getattr(self, "_color_by_combo", None)
         if combo is None:
             return
-        idx = combo.findData("simulation")
-        if idx < 0:
-            return
         has_sim = bool(self._db is not None and self._db.has_simulation_data())
-        model = combo.model()
-        item = model.item(idx) if hasattr(model, "item") else None
-        if item is not None:
-            item.setEnabled(has_sim)
-        combo.setItemData(
-            idx,
-            "" if has_sim else
-            "No simulation ground-truth data in this file — grading requires "
-            "a --simulation run or `fillet score-simulation`.",
-            Qt.ToolTipRole,
-        )
+        for key in ("simulation", "simulation_flat"):
+            idx = combo.findData(key)
+            if idx < 0:
+                continue
+            model = combo.model()
+            item = model.item(idx) if hasattr(model, "item") else None
+            if item is not None:
+                item.setEnabled(has_sim)
+            combo.setItemData(
+                idx,
+                "" if has_sim else
+                "No simulation ground-truth data in this file — grading requires "
+                "a --simulation run or `fillet score-simulation`.",
+                Qt.ToolTipRole,
+            )
+        # Legacy-basis notice in the legend: simulation data present but no
+        # called-here tallies derivable (older file without per-read grading).
+        legend = getattr(self, "_legend_panel", None)
+        if legend is not None and hasattr(legend, "set_simulation_legacy_basis"):
+            called_ok = True
+            if has_sim:
+                try:
+                    called_ok = bool(self._db.simulation_called_available())
+                except Exception:
+                    called_ok = True
+            legend.set_simulation_legacy_basis(has_sim and not called_ok)
 
     def _update_simulation_explorer_state(self) -> None:
         """Enable/disable the "Simulation Explorer…" menu action to match

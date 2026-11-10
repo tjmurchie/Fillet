@@ -4,6 +4,23 @@ All notable changes to Fillet are documented here.
 
 ## [Unreleased]
 
+- **Changed: GUI "Simulation truth" colouring now reflects the reads called at each node.**
+  Previously a node was coloured by the plurality category of the reads *truly from* that
+  taxon, so a species whose exact calls were all correct (for example *Rangifer tarandus*,
+  1,619 direct exact reads) could be painted "correct ancestor" because most of its truth
+  reads had been called higher up. Each node is now coloured by the simulation category of
+  the simulated reads called at it; a node with mixed outcomes (no category at 95% of its
+  called reads) is drawn as a pie of the proportions, and a new "Simulation truth (flat)"
+  colour-by entry keeps single dominant-colour nodes. Duplicate (TN) and unclassified reads
+  never colour a node. The Details panel shows both "Reads called here by outcome" and
+  "Reads truly from this taxon, by fate"; legend and tooltips say which. New optional table
+  `simulation_called_summary` in the `.fillet` file (older files are computed on the fly, file unmodified, from
+  `simulation_truth`; files with only per-taxon summaries keep the legacy colouring with a
+  notice; `backfill_simulation_called_summary()` upgrades a file in place). Reads called at
+  a taxon removed by a final filter (`filter_removals`) no longer colour a node; collapsed
+  nodes roll their hidden descendants' called reads into their colour/pie. The
+  called-available check is now a LIMIT 1 probe (no full GROUP BY on the GUI thread). No
+  change to classification or to any score-simulation output.
 - **Added: point-level palaeo plausibility layer (`src/fillet/palaeo_geo.py`).** Replaces
   the named-region / continent palaeo tables. Every dated, geolocated fossil record of the
   bundled database (plus raw PBDB / Neotoma caches in `tools/build_frozen_plausibility.py`)

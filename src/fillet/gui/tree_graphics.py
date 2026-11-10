@@ -187,11 +187,22 @@ class _LayoutNode:
         # (no data, not "unclassified" — see ViewerDB.payload()'s own guard against
         # attaching a category from an all-zero/empty tie).
         self.simulation_category: Optional[str] = m.get("simulation_category") or None
-        # Dominant species/ancestral split (item 18 #1) -- only set when
-        # simulation_category is FP_moderate/FP_severe; None otherwise (see
-        # ViewerDB.payload()'s own rollup for why).
+        # Species/ancestral split of the FP reads called at this node (a property
+        # of the called taxon's rank) -- set whenever ANY FP read was called here,
+        # None otherwise; it only tints the colour when the dominant category is
+        # itself FP (see _sim_category_color).
         self.simulation_fp_specificity: Optional[str] = m.get("simulation_fp_specificity") or None
         self.simulation_n_simulated: int = int(m.get("simulation_n_simulated") or 0)
+        # Called-here tallies ({category: n} of simulated reads CALLED at this
+        # node, TN/unclassified excluded) -- drives the pie for mixed nodes.
+        # simulation_colour_basis is "called" (new files), "truth" (legacy
+        # truth-plurality colouring) or "" (no simulation data on this node).
+        self.simulation_called: Dict[str, int] = {
+            str(k): int(v) for k, v in (m.get("simulation_called") or {}).items() if int(v) > 0
+        }
+        self.simulation_called_n: int = int(m.get("simulation_called_n") or sum(self.simulation_called.values()))
+        self.simulation_mixed: bool = bool(m.get("simulation_mixed"))
+        self.simulation_colour_basis: str = str(m.get("simulation_colour_basis") or "")
         self.simulation_recall: float = float(m.get("simulation_recall") or 0.0)
         self.simulation_divergence: float = float(m.get("simulation_divergence") or 0.0)
         self.simulation_mean_tas: float = float(m.get("simulation_mean_tas") or 0.0)
@@ -200,6 +211,45 @@ class _LayoutNode:
         if self.collapsed:
             return []
         return self.children
+
+    def _sim_subtree(self) -> tuple:
+        """(called tallies, FP-specificity counts) of this node plus ALL
+        descendants. Static for a loaded tree, so computed once and cached
+        (collapse/expand never recomputes it)."""
+        cached = self.__dict__.get("_cache_sim_subtree")
+        if cached is None:
+            tally: Dict[str, int] = dict(self.simulation_called)
+            fp: Dict[str, int] = {}
+            own_fp = tally.get("FP_moderate", 0) + tally.get("FP_severe", 0)
+            if own_fp and self.simulation_fp_specificity:
+                fp[self.simulation_fp_specificity] = own_fp
+            for c in self.children:
+                ct, cf = c._sim_subtree()
+                for k, v in ct.items():
+                    tally[k] = tally.get(k, 0) + v
+                for k, v in cf.items():
+                    fp[k] = fp.get(k, 0) + v
+            cached = (tally, fp)
+            self._cache_sim_subtree = cached
+        return cached
+
+    def sim_effective(self) -> tuple:
+        """(category, fp_specificity, called tallies, mixed) as displayed for
+        this node's CURRENT collapse state. An expanded node reports only the
+        simulated reads called exactly at it; a collapsed node (its
+        descendants are visually inside it) reports its own plus all hidden
+        descendants' called reads. Only the called-here basis rolls up; the
+        legacy truth basis is returned unchanged."""
+        if not (self.collapsed and self.children and self.simulation_colour_basis != "truth"):
+            return (self.simulation_category, self.simulation_fp_specificity,
+                    self.simulation_called, self.simulation_mixed)
+        tally, fp = self._sim_subtree()
+        if not tally:
+            return (None, None, {}, False)
+        from ..simulation import CALLED_PURE_THRESHOLD, dominant_called_category
+        dom, share = dominant_called_category(tally)
+        spec = max(fp, key=fp.get) if fp else None
+        return (dom, spec, tally, share < CALLED_PURE_THRESHOLD)
 
     def all_reads(self) -> int:
         """Sum reads of self and descendants (for filter pruning)."""
@@ -536,6 +586,58 @@ _AUTH_TIER_COLORS = {
 }
 
 
+# "simulation": flat colour when pure, pie of category proportions when mixed.
+# "simulation_flat": always the dominant category's flat colour.
+_SIM_COLOR_MODES = ("simulation", "simulation_flat")
+_SIM_PIE_MAX_SLICES = 6        # == number of called-here categories
+_SIM_PIE_MIN_FRACTION = 0.02   # slivers under 2% of the node are not drawn (still in the tooltip)
+_SIM_CALLED_ORDER = ("TP_exact", "TP_conservative", "pTP", "near_TP", "FP_moderate", "FP_severe")
+_SIM_TOOLTIP_LABELS = {
+    "TP_exact": "exact species", "TP_conservative": "stopped at parent species",
+    "pTP": "correct ancestor", "near_TP": "right genus, wrong species",
+    "FP_moderate": "wrong (same order/class)", "FP_severe": "wrong (other phylum/kingdom)",
+}
+
+
+def _sim_category_color(category: str, fp_specificity: Optional[str] = None) -> "QColor":
+    if fp_specificity:
+        specific_key = f"{category}_{fp_specificity}"
+        if specific_key in _SIM_CATEGORY_COLORS:
+            return _SIM_CATEGORY_COLORS[specific_key]
+    return _SIM_CATEGORY_COLORS.get(category, C_BORDER)
+
+
+def _sim_pie_slices(node: "_LayoutNode") -> List[tuple]:
+    """Precomputed pie for a mixed called-here node: [(QColor, start16, span16)].
+
+    Empty (=> flat colour) unless the node is mixed and has >= 2 categories
+    above the sliver threshold. Computed once per node when its item is built,
+    never per paint.
+    """
+    _cat, fp_spec, called, mixed = node.sim_effective()
+    if not mixed or node.simulation_colour_basis == "truth":
+        return []
+    total = sum(called.values())
+    if total <= 0:
+        return []
+    cats = [
+        (c, called[c]) for c in _SIM_CALLED_ORDER
+        if called.get(c, 0) / total >= _SIM_PIE_MIN_FRACTION
+    ][:_SIM_PIE_MAX_SLICES]
+    if len(cats) < 2:
+        return []
+    shown = sum(n for _, n in cats)
+    slices = []
+    angle = 90 * 16
+    for i, (c, n) in enumerate(cats):
+        span = int(round(-360 * 16 * n / shown))   # clockwise from 12 o'clock
+        if i == len(cats) - 1:
+            span = -(360 * 16) - (angle - 90 * 16)  # close the circle exactly
+        slices.append((_sim_category_color(c, fp_spec), angle, span))
+        angle += span
+    return slices
+
+
 def _metric_color(
     node: "_LayoutNode",
     color_by: str,
@@ -597,14 +699,11 @@ def _metric_color(
         if post >= 0.4:
             return C_ORANGE
         return C_RED
-    if color_by == "simulation":
-        if node.simulation_category is None:
-            return C_BORDER  # not a simulated taxon at all -- distinct from "unclassified"
-        if node.simulation_fp_specificity:
-            specific_key = f"{node.simulation_category}_{node.simulation_fp_specificity}"
-            if specific_key in _SIM_CATEGORY_COLORS:
-                return _SIM_CATEGORY_COLORS[specific_key]
-        return _SIM_CATEGORY_COLORS.get(node.simulation_category, C_BORDER)
+    if color_by in _SIM_COLOR_MODES:
+        _cat, _spec, _called, _mixed = node.sim_effective()
+        if _cat is None:
+            return C_BORDER  # no simulated read called here -- distinct from "unclassified"
+        return _sim_category_color(_cat, _spec)
     if color_by == "sample" and sample_colors:
         # Color by dominant sample (the one contributing the most reads)
         by_s = node.by_sample
@@ -689,6 +788,11 @@ class _NodeItem(QGraphicsEllipseItem):
         sample_counts = [(sid, cnt) for sid, cnt in layout_node.by_sample.items() if cnt > 0]
         self._is_pie = (color_by == "sample") and len(sample_counts) > 1 and bool(sample_colors)
         self._pie_slices = sample_counts if self._is_pie else []
+        # Simulation called-here pie: only nodes that are actually mixed get
+        # one (built once here, not per paint); pure nodes stay flat circles.
+        self._sim_slices: List[tuple] = (
+            _sim_pie_slices(layout_node) if color_by == "simulation" else []
+        )
 
         if not self._is_pie:
             self.setBrush(QBrush(color))
@@ -874,6 +978,14 @@ class _NodeItem(QGraphicsEllipseItem):
                 painter.setBrush(Qt.NoBrush)
                 painter.setPen(QPen(self._color.darker(140), 1.2))
                 painter.drawEllipse(rect)
+        elif self._sim_slices:
+            for sc, start, span in self._sim_slices:
+                painter.setBrush(QBrush(sc))
+                painter.setPen(QPen(Qt.NoPen))
+                painter.drawPie(rect, start, span)
+            painter.setBrush(Qt.NoBrush)
+            painter.setPen(QPen(self._color.darker(140), 1.2))
+            painter.drawEllipse(rect)
         else:
             painter.setBrush(QBrush(self._color))
             if self._dark_taxon:
@@ -1708,6 +1820,8 @@ class TaxonGraphicsTree(QGraphicsView):
         "posterior": "Posterior",
         "sample":    "Sample",
         "depth":     "Depth",
+        "simulation": "Sim truth",
+        "simulation_flat": "Sim truth (flat)",
     }
 
     def set_color_by(self, mode: str) -> None:
@@ -2224,6 +2338,28 @@ class TaxonGraphicsTree(QGraphicsView):
                 f'<tr><td colspan="2" style="color:{WARN}; padding-top:6px;">'
                 + "<br>".join(flag_lines) + "</td></tr>"
             )
+
+        # Simulation ground truth: outcomes of the simulated reads CALLED at this
+        # node (what drives the Simulation-truth colour/pie), or a legacy notice.
+        _s_cat, _s_spec, _s_called, _s_mixed = node.sim_effective()
+        if _s_called:
+            tot = sum(_s_called.values())
+            parts = []
+            for c in _SIM_CALLED_ORDER:
+                n = _s_called.get(c, 0)
+                if n:
+                    parts.append(f"{_SIM_TOOLTIP_LABELS[c]} {n:,} ({100.0 * n / tot:.0f}%)")
+            rolled = node.collapsed and bool(node.children)
+            rows.append(_row(
+                "Sim. reads called here" + (" (incl. collapsed descendants)" if rolled else ""),
+                f"{tot:,}",
+            ))
+            for p in parts:
+                rows.append(_row("", p))
+        elif node.simulation_colour_basis == "truth" and node.simulation_category:
+            rows.append(_row("Sim. colour",
+                             "legacy truth-based colouring; re-score to enable called-here colouring",
+                             WARN))
 
         # Deconvolution badge row
         deconv_row = ""

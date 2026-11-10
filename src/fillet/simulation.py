@@ -1625,6 +1625,72 @@ def taxon_summaries_to_rows(summaries: Dict[str, TaxonSimSummary]) -> List[Dict[
     return rows
 
 
+# ── Called-here tallies (GUI node colouring) ───────────────────────────────
+# The per-true-taxon summary above answers "what happened to reads that truly
+# came from taxon X". The GUI tree instead colours each node by the outcome of
+# the simulated reads that were CALLED AT that node, which needs the same
+# per-read (true, called) grading regrouped by CALLED taxid. TN (dropped
+# duplicate) and unclassified reads have no called node, so they never appear
+# here -- they stay in the per-true-taxon summary only.
+
+CALLED_TALLY_CATEGORIES: Tuple[str, ...] = (
+    "TP_exact", "TP_conservative", "pTP", "near_TP", "FP_moderate", "FP_severe",
+)  # best-to-worst; also the tie-break order for the dominant category
+
+# A node is painted a flat colour when its dominant called-here category holds
+# at least this share of its called simulated reads; below it, the node is
+# "mixed" and the GUI shows a pie of the category proportions.
+CALLED_PURE_THRESHOLD = 0.95
+
+
+def called_here_category(category: str, called_is_ancestor_of_true: bool) -> str:
+    """Category of a read AT the node it was called to.
+
+    ``categorize_call`` grades relative to the TRUE species, so a call that
+    stopped at the true taxon's genus is stored as ``near_TP`` ("right genus,
+    wrong species"). Seen from the genus node that call is simply a correct
+    ancestor call, so a ``near_TP`` whose called taxon is an ancestor of the
+    truth is reported as ``pTP`` here. A ``near_TP`` from a sister-species call
+    stays ``near_TP``; every other category is unchanged.
+    """
+    if category == "near_TP" and called_is_ancestor_of_true:
+        return "pTP"
+    return category
+
+
+def called_tally_rows(read_rows: Iterable[Dict[str, object]]) -> List[Dict[str, object]]:
+    """Group per-read score rows (``read_scores_to_rows`` shape) into
+    ``{called_taxid, true_taxid, category, n}`` tallies, skipping TN/
+    unclassified reads and any read without a called taxid."""
+    counts: Dict[Tuple[str, str, str], int] = {}
+    wanted = set(CALLED_TALLY_CATEGORIES)
+    for r in read_rows:
+        cat = str(r.get("category") or "")
+        called = str(r.get("called_taxid") or "")
+        if cat not in wanted or called in ("", "0"):
+            continue
+        key = (called, str(r.get("true_taxid") or ""), cat)
+        counts[key] = counts.get(key, 0) + 1
+    return [
+        {"called_taxid": c, "true_taxid": t, "category": cat, "n": n}
+        for (c, t, cat), n in sorted(counts.items())
+    ]
+
+
+def dominant_called_category(tally: Dict[str, int]) -> Tuple[Optional[str], float]:
+    """``(category, share)`` of the largest called-here bucket (ties resolved
+    best-to-worst), or ``(None, 0.0)`` for an empty tally."""
+    total = sum(int(v) for v in tally.values())
+    if total <= 0:
+        return None, 0.0
+    best, best_n = None, 0
+    for cat in CALLED_TALLY_CATEGORIES:
+        n = int(tally.get(cat, 0))
+        if n > best_n:
+            best, best_n = cat, n
+    return best, best_n / total
+
+
 # ── Simulation-variable metadata ────────────────────────────────────────────
 # Optional descriptive context for a simulated run -- damage/fragment-length
 # parameters, sequencing read length, simulated age, etc. Carried through into
