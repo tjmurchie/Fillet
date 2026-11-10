@@ -4,6 +4,16 @@ All notable changes to Fillet are documented here.
 
 ## [Unreleased]
 
+- **Changed: plausibility researcher inputs are validated up front.** `fillet batch` and
+  `fillet plausibility` read `--plausible-taxa`, `--plausible-taxon`, `--captive-prone` and
+  `--never-implausible` once at start-up; a bad input ends the command with an `Error:`
+  message (no traceback, no silent per-sample fallback). `--plausible-taxon` accepts a
+  case-insensitive `taxid:` prefix and names containing `:` (only a numeric tail after the last
+  colon is an age). A review sheet with one row keyed by taxid and another by the same taxon
+  name and different decisions or ages is a conflict. `neutral_declared_plausible` rows now
+  carry the `palaeo_*` / `evidence_basis` columns. `tools/apply_tier_weight_variant.py` hashes
+  every file of each batch in its MANIFEST and matches weights numerically.
+
 - **Changed: GUI "Simulation truth" colouring now reflects the reads called at each node.**
   Previously a node was coloured by the plurality category of the reads *truly from* that
   taxon, so a species whose exact calls were all correct (for example *Rangifer tarandus*,

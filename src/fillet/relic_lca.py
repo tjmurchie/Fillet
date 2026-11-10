@@ -611,10 +611,12 @@ def plausibility_review_flag(row: Optional[Dict[str, str]]) -> str:
 
 def _regional_deciding_row(
     taxid: str, taxonomy: "Taxonomy", regional_taxa: Optional[Dict[str, Dict[str, str]]],
+    min_tier: str = ECO_SUPPORT_MIN_TIER_DEFAULT,
 ) -> Optional[Dict[str, str]]:
     """The regional_taxa row that decides eco_support for *taxid* (same most-specific-first
     order as :func:`_eco_support_from_regional`: the taxon, then -- species rank -- its
-    descendants as a block (a confirming row preferred), then ancestors up to the genus)."""
+    descendants as a block (a confirming row preferred, judged at *min_tier*), then
+    ancestors up to the genus)."""
     if not regional_taxa:
         return None
     taxid = str(taxid)
@@ -629,7 +631,7 @@ def _regional_deciding_row(
             drow = _regional_lookup(regional_taxa, str(d), taxonomy)
             if drow is None:
                 continue
-            if _regional_row_confirms(drow):
+            if _regional_row_confirms(drow, min_tier):
                 return drow
             first = first or drow
         if first is not None:
@@ -7239,7 +7241,7 @@ def summarize_assignments(
         row.eco_support = _eco_support_from_regional(row.taxid, taxonomy, regional_taxa, _eco_min_tier)
         # Annotation only (nothing below reads these two fields).
         if regional_taxa:
-            _deciding = _regional_deciding_row(row.taxid, taxonomy, regional_taxa)
+            _deciding = _regional_deciding_row(row.taxid, taxonomy, regional_taxa, _eco_min_tier)
             if _deciding is not None:
                 row.plausibility_category = str(
                     _deciding.get("plausibility_category") or _deciding.get("category") or "")

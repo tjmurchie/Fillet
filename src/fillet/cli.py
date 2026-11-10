@@ -179,8 +179,10 @@ def _add_evidence_args(p: argparse.ArgumentParser) -> None:
     p.add_argument(
         "--plausible-taxon", action="append", default=None, dest="plausible_taxon",
         metavar="NAME[:KA]",
-        help="Declare one taxon plausible (repeatable), e.g. 'Zea mays:0.5' = plausible in "
-             "samples no older than 0.5 ka BP; 'Zea mays' = always. Added to --plausible-taxa.",
+        help="Declare one taxon plausible (repeatable), e.g. 'Zea mays:1.5' = plausible in "
+             "samples no older than 1.5 ka BP; 'Zea mays' = always; 'taxid:4577' addresses a "
+             "taxon by NCBI taxid. A name may contain ':' ('E. coli O157:H7'); only a "
+             "numeric tail after the last ':' is read as the age. Added to --plausible-taxa.",
     )
 
 
@@ -198,6 +200,24 @@ def _evidence_settings_from_args(args: argparse.Namespace) -> Dict[str, Any]:
         "captive_prone": getattr(args, "captive_prone", True),
         "captive_prone_path": getattr(args, "captive_prone_path", None),
     }
+
+
+def _validate_plausibility_inputs(args: argparse.Namespace) -> Optional[str]:
+    """Load the researcher's plausibility inputs (--plausible-taxa / --plausible-taxon /
+    --captive-prone / --never-implausible) once, up front. Returns an error message for the
+    first bad input (to be printed as 'Error: ...'), or None when all are fine."""
+    try:
+        _palaeo_geo.validate_researcher_inputs(
+            plausible_taxa_path=getattr(args, "plausible_taxa_path", None),
+            plausible_taxa_extra=list(getattr(args, "plausible_taxon", None) or []),
+            captive_prone_path=(getattr(args, "captive_prone_path", None)
+                                if getattr(args, "captive_prone", True) else None),
+            never_implausible_path=(getattr(args, "never_implausible_path", None)
+                                    if getattr(args, "never_implausible", True) else None),
+        )
+    except ValueError as exc:
+        return str(exc)
+    return None
 
 
 def _add_never_implausible_args(p: argparse.ArgumentParser) -> None:
@@ -4537,6 +4557,9 @@ def cmd_batch(args: argparse.Namespace) -> int:
     if not getattr(args, "nodes", None):
         print("Error: --nodes (NCBI nodes.dmp) is required", file=sys.stderr)
         return 1
+    if (err := _validate_plausibility_inputs(args)) is not None:
+        print(f"Error: {err}", file=sys.stderr)
+        return 1
 
     # These four are consumed only by _build_shared_db() in batch.py; the
     # --no-shared-db per-sample path never reaches it, so they would be
@@ -5572,6 +5595,9 @@ def cmd_plausibility(args: argparse.Namespace) -> int:
         logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
     from .plausibility import POINT_PRECISION_RADIUS_KM, PlausibilityConfig, generate_plausibility, point_to_bbox
 
+    if (err := _validate_plausibility_inputs(args)) is not None:
+        print(f"Error: {err}", file=sys.stderr)
+        return 1
     if args.point:
         try:
             lat_s, lon_s = args.point.split(",")

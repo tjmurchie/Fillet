@@ -33,12 +33,28 @@ from pathlib import Path
 from typing import Dict, List, Optional, Sequence
 
 TABLE = "regional_taxa.tsv"
-TARGET_WEIGHTS = {"0.875", "0.55"}
+TARGET_WEIGHTS = {0.875, 0.55}
 KEEP_SOURCE = "gbif+palaeo_conflict"
 
 
 def _sha256(path: Path) -> str:
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def _is_target_weight(cell: str) -> bool:
+    """True when *cell* is numerically 0.875 or 0.55 ('0.875', '.875', '0.8750', '0.550' ...)."""
+    try:
+        val = float(cell.strip())
+    except ValueError:
+        return False
+    return any(abs(val - t) < 1e-9 for t in TARGET_WEIGHTS)
+
+
+def _weight_value(cell: str) -> object:
+    try:
+        return float(cell.strip())
+    except ValueError:
+        return cell
 
 
 def transform_table(src: Path, dst: Path) -> Dict[str, object]:
@@ -56,7 +72,7 @@ def transform_table(src: Path, dst: Path) -> Dict[str, object]:
         eol = ln[len(body):]
         f = body.split("\t")
         total += 1
-        if len(f) > max(wi, ci, si) and f[wi].strip() in TARGET_WEIGHTS \
+        if len(f) > max(wi, ci, si) and _is_target_weight(f[wi]) \
                 and not f[ci].startswith("implausible"):
             plain_rule += 1
             if f[si] == KEEP_SOURCE:
@@ -71,7 +87,8 @@ def transform_table(src: Path, dst: Path) -> Dict[str, object]:
     with open(src, newline="", encoding="utf-8") as a, open(dst, newline="", encoding="utf-8") as c:
         ra, rc = list(csv.DictReader(a, delimiter="\t")), list(csv.DictReader(c, delimiter="\t"))
     non_weight = sum(1 for x, y in zip(ra, rc) for k in x if k != "weight" and x[k] != y[k])
-    weight_diff = sum(1 for x, y in zip(ra, rc) if x["weight"] != y["weight"])
+    weight_diff = sum(1 for x, y in zip(ra, rc)
+                      if _weight_value(x["weight"]) != _weight_value(y["weight"]))
     n_changed = sum(changed.values())
     ok = (len(ra) == len(rc) and non_weight == 0 and weight_diff == n_changed
           and plain_rule == n_changed + sum(kept.values()))
@@ -109,7 +126,9 @@ def apply_variant(src_dir: Path, dst_dir: Path, batches: Optional[Sequence[str]]
                f" {detail} | kept: {kept}")
         print(msg)
         report.append(msg)
-        shas.append((b, _sha256(sdir / TABLE), _sha256(ddir / TABLE)))
+        for f in sorted(sdir.iterdir()):
+            if f.is_file():
+                shas.append((b, f.name, _sha256(f), _sha256(ddir / f.name)))
     me = Path(__file__).resolve()
     with open(dst_dir / "MANIFEST.md", "w", encoding="utf-8") as fh:
         fh.write(f"# {dst_dir.name} manifest (tier-weight variant A2m)\n\n")
@@ -125,9 +144,10 @@ def apply_variant(src_dir: Path, dst_dir: Path, batches: Optional[Sequence[str]]
         fh.write("## Per-batch change counts\n\n")
         for m in report:
             fh.write(f"- {m}\n")
-        fh.write("\n## sha256 of regional_taxa.tsv\n\n| batch | source | output (this dir) |\n|---|---|---|\n")
-        for b, s1, s2 in shas:
-            fh.write(f"| {b} | {s1} | {s2} |\n")
+        fh.write("\n## sha256 of every file (regional_taxa.tsv is the only one that may differ)\n\n"
+                 "| batch | file | source | output (this dir) |\n|---|---|---|---|\n")
+        for b, name, s1, s2 in shas:
+            fh.write(f"| {b} | {name} | {s1} | {s2} |\n")
     return 1 if bad else 0
 
 

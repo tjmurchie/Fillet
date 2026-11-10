@@ -510,17 +510,37 @@ def default_plausible_taxa_path() -> Path:
 
 
 def parse_plausible_spec(spec: str) -> Tuple[str, Optional[float]]:
-    """'Zea mays' -> ('Zea mays', None); 'Zea mays:7' -> ('Zea mays', 7.0) (plausible
-    from 7 ka BP onwards, i.e. in samples no older than 7 ka). 'taxid:4577' and
-    'taxid:4577:7' address a taxon by NCBI taxid. A suffix that is not a finite number >= 0
-    (``Zea mays:abc``, ``Zea mays:``, ``Zea mays:-3``, ``Zea mays:nan``) raises ``ValueError``."""
+    """'Zea mays' -> ('Zea mays', None); 'Zea mays:1.5' -> ('Zea mays', 1.5) (plausible
+    from 1.5 ka BP onwards, i.e. in samples no older than 1.5 ka). 'taxid:4577' and
+    'taxid:4577:7' (prefix case-insensitive, normalised to lower case) address a taxon by NCBI
+    taxid.
+
+    Names may contain ':' (``E. coli O157:H7``): the text is split at its LAST ':' only when
+    the tail parses as a number; otherwise the whole string is the name (so ``Zea mays:abc`` is
+    a name that will match nothing: Fillet warns about declarations that match no taxon). A numeric tail that is not a finite number >= 0 (``Zea mays:-3``,
+    ``Zea mays:nan``) and an empty tail (``Zea mays:``) raise ``ValueError``."""
     text = (spec or "").strip()
+    if text[:6].lower() == "taxid:":
+        text = "taxid:" + text[6:].strip()
+        name, sep, ka = text[6:].rpartition(":")
+        if not sep:
+            return text, None  # 'taxid:4577' -- no age part
+        return "taxid:" + name.strip(), _check_from_ka(ka, f"--plausible-taxon {text!r}")
     name, sep, ka = text.rpartition(":")
     if not sep:
         return text, None
-    if name.strip().lower() == "taxid":  # 'taxid:4577' -- no age part
-        return text, None
+    tail = ka.strip()
+    if tail and not _looks_numeric(tail):
+        return text, None  # the ':' is part of the name
     return name.strip(), _check_from_ka(ka, f"--plausible-taxon {text!r}")
+
+
+def _looks_numeric(s: str) -> bool:
+    try:
+        float(s)
+        return True
+    except ValueError:
+        return False
 
 
 def _check_from_ka(cell: Any, what: str) -> float:
@@ -589,6 +609,9 @@ def load_plausible_taxa(path: Optional[str | Path]) -> Dict[str, Optional[float]
     else:
         rows = _read_data_tsv(p, ("name", "taxon", "taxid"))
     state: Dict[str, Tuple[str, Optional[float]]] = {}  # key -> (decision, from_ka), for conflicts
+    # lower-cased name -> (decision, from_ka): a taxid-keyed row and a name-keyed row for the
+    # same taxon name must agree too.
+    by_name: Dict[str, List[Tuple[bool, Tuple[str, Optional[float]]]]] = {}
     for r in rows:
         sheet = "researcher_decision" in r
         name = r.get("name", "") or r.get("taxon", "")
@@ -623,9 +646,47 @@ def load_plausible_taxa(path: Optional[str | Path]) -> Dict[str, Optional[float]
                 f"plausible_taxa: conflicting rows for {name or key!r} "
                 f"({prev[0]} / {prev[1]} vs {decision} / {from_ka}); keep one row per taxon")
         state[key] = (decision, from_ka)
+        if sheet and name:
+            by_taxid = key.startswith("taxid:")
+            for nprev_taxid, nprev in by_name.get(name.lower(), []):
+                # two taxid-keyed rows with one name are homonyms: not a conflict
+                if (not by_taxid or not nprev_taxid) and nprev != (decision, from_ka):
+                    raise ValueError(
+                        f"plausible_taxa: conflicting rows for {name!r} (one keyed by taxid, one by "
+                        f"name: {nprev[0]} / {nprev[1]} vs {decision} / {from_ka}); "
+                        "keep one row per taxon")
+            by_name.setdefault(name.lower(), []).append((by_taxid, (decision, from_ka)))
         if decision == "support":
             out[key] = from_ka
     return out
+
+
+def validate_researcher_inputs(
+    plausible_taxa_path: Optional[str | Path] = None,
+    plausible_taxa_extra: Sequence[str] = (),
+    captive_prone_path: Optional[str | Path] = None,
+    never_implausible_path: Optional[str | Path] = None,
+) -> None:
+    """Load every researcher-supplied plausibility input once, so a bad file or spec stops a
+    command up front instead of failing (or being silently skipped) per sample. Raises
+    ``ValueError`` (message ready to print), with unreadable / missing files and encoding
+    problems converted to ``ValueError`` as well."""
+    try:
+        load_plausible_taxa(plausible_taxa_path)
+        for spec in plausible_taxa_extra or ():
+            parse_plausible_spec(spec)
+        if captive_prone_path:
+            load_captive_prone(captive_prone_path)
+        if never_implausible_path:
+            load_never_classes(never_implausible_path)
+            load_name_list(never_implausible_path)
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"a plausibility input file is not valid UTF-8 text ({exc}); "
+                         "save it as UTF-8 TSV") from exc
+    except ValueError:
+        raise
+    except (OSError, RuntimeError) as exc:
+        raise ValueError(str(exc) or type(exc).__name__) from exc
 
 
 def load_clade_reasons(path: Optional[str | Path]) -> Dict[str, str]:
@@ -2272,8 +2333,19 @@ def merge_tables(
                 "plausibility_category": r.category, "kingdom": r.kingdom, "phylum": r.phylum,
                 "region": r.region, "period": period_label, "taxid": r.taxid}
 
+    def _add_palaeo_cols(row: Dict[str, str], p: PalaeoRow) -> None:
+        row["palaeo_min_km"] = _fmt_km(p.min_km)
+        row["palaeo_min_same_landmass_km"] = _fmt_km(p.min_same_km)
+        row["palaeo_far_cells"] = _fmt_cells(p.far_cells)
+        row["palaeo_sources"] = ";".join(p.sources)
+        row["palaeo_window_ka"] = window_ka
+        if row["plausibility_source"] == "palaeo_geo" and p.evidence_basis:
+            row["evidence_basis"] = p.evidence_basis
+            diag["pollen_downgraded_rows"] += int(p.pollen_downgraded)
+            diag["pollen_capped_rows"] += int(p.pollen_capped)
+
     shadow = palaeo.shadow_rows if palaeo is not None else {}
-    neutral_policy = params.gbif_conflict_policy == "neutral"
+    neutral_policy =params.gbif_conflict_policy == "neutral"
     diag: Dict[str, Any] = diagnostics if diagnostics is not None else {}
     for k in ("conflict_neutral", "conflict_softened_broad", "conflict_override_support",
               "few_observations_neutral", "few_observations_downgraded", "group_minimum_support",
@@ -2364,6 +2436,7 @@ def merge_tables(
                     row["weight"] = "1.0"
                     row["plausibility_category"] = CAT_NEUTRAL_DECLARED
                     row["eco_support"] = "0"
+                    _add_palaeo_cols(row, p)  # keep the overridden verdict's evidence visible
                     out_by_key[key] = row
                     continue
                 p = None
@@ -2439,15 +2512,7 @@ def merge_tables(
             row["weight"] = "1.0"
             row["plausibility_category"] = CAT_NEUTRAL_CAPTIVE
         if p is not None:
-            row["palaeo_min_km"] = _fmt_km(p.min_km)
-            row["palaeo_min_same_landmass_km"] = _fmt_km(p.min_same_km)
-            row["palaeo_far_cells"] = _fmt_cells(p.far_cells)
-            row["palaeo_sources"] = ";".join(p.sources)
-            row["palaeo_window_ka"] = window_ka
-            if row["plausibility_source"] == "palaeo_geo" and p.evidence_basis:
-                row["evidence_basis"] = p.evidence_basis
-                diag["pollen_downgraded_rows"] += int(p.pollen_downgraded)
-                diag["pollen_capped_rows"] += int(p.pollen_capped)
+            _add_palaeo_cols(row, p)
         if g is not None and "gbif_occurrences" not in row:
             row["gbif_occurrences"] = "" if g.occurrences is None else str(g.occurrences)
         row["eco_support"] = "1" if row["plausibility_category"] in _ECO_SUPPORT_CATS else "0"

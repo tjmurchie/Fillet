@@ -87,7 +87,7 @@ def test_sheet_bad_ka_raises(tmp_path, cell):
         pg.load_plausible_taxa(f)
 
 
-@pytest.mark.parametrize("spec", ["Zea mays:abc", "Zea mays:", "Zea mays:nan", "Zea mays:-1"])
+@pytest.mark.parametrize("spec", ["Zea mays:", "Zea mays:nan", "Zea mays:-1", "taxid:4577:abc"])
 def test_plausible_taxon_spec_validation(spec):
     with pytest.raises(ValueError, match="plausible-from age"):
         pg.parse_plausible_spec(spec)

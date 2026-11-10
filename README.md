@@ -666,7 +666,7 @@ down-weighted, but only when a GBIF layer was loaded, the taxon's group is sampl
 around the site, and the taxon is not exempt (`--never-implausible FILE` replaces the bundled
 list of humans, domesticates, 19 crops, *Equus ferus* and commensals; `--no-never-implausible`
 switches it off; listed taxa get no support from modern GBIF records alone unless you declare
-them with `--plausible-taxa FILE` / `--plausible-taxon "Zea mays:7"`) or in
+them with `--plausible-taxa FILE` / `--plausible-taxon "Zea mays:1.5"`) or in
 a no-verdict clade (marine and migratory taxa). Rows match by taxid first, so homonym genera
 never share a weight; `[summary] eco_support_min_tier` sets which tiers give eco_support.
 See `FILLET_MANUAL.md` §13.2.9.
