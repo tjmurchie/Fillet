@@ -1465,6 +1465,119 @@ class TestBuildKrakenDbForceFlag:
         assert mock_build.call_args.kwargs["force"] is False
 
 
+class TestBuildPalaeoDbCommand:
+    """`fillet build-palaeo-db` -- mirrors TestDownloadNtCommand's structure:
+    argument parsing + defaults, then wiring (cmd_build_palaeo_db actually
+    calls fillet.palaeo_dbfetch.build_palaeo_db with the parsed values)."""
+
+    def test_defaults(self):
+        args = _parse(["build-palaeo-db"])
+        assert args.output is None
+        assert args.work_dir is None
+        assert args.sources is None
+        assert args.phylacine_dir is None
+        assert args.phylacine_range_variant == "Present_natural"
+        assert args.fossahul_csv is None
+        assert args.packrat_data_dir is None
+        assert args.mega14c_xlsx is None
+        assert args.pbdb_base_names is None
+        assert args.neotoma_dataset_types is None
+        assert args.neotoma_max_datasets == 0
+        assert args.geoboundaries_geojson is None
+        assert args.geoboundaries_metadata is None
+        assert args.force is False
+
+    def test_parses_all_overrides(self):
+        args = _parse([
+            "build-palaeo-db",
+            "--output", "/tmp/out.sqlite",
+            "--work-dir", "/tmp/work",
+            "--sources", "pbdb,neotoma",
+            "--phylacine-dir", "/data/phylacine",
+            "--phylacine-range-variant", "Current",
+            "--fossahul-csv", "/data/fossahul.csv",
+            "--packrat-data-dir", "/data/packrat",
+            "--mega14c-xlsx", "/data/mega14c.xlsx",
+            "--pbdb-base-names", "Mammalia,Aves",
+            "--neotoma-dataset-types", "vertebrate fauna,plant macrofossils",
+            "--neotoma-max-datasets", "50",
+            "--geoboundaries-geojson", "/data/gb.geojson",
+            "--geoboundaries-metadata", "/data/gb_meta.json",
+            "--force",
+        ])
+        assert args.output == "/tmp/out.sqlite"
+        assert args.work_dir == "/tmp/work"
+        assert args.sources == "pbdb,neotoma"
+        assert args.phylacine_dir == "/data/phylacine"
+        assert args.phylacine_range_variant == "Current"
+        assert args.fossahul_csv == "/data/fossahul.csv"
+        assert args.packrat_data_dir == "/data/packrat"
+        assert args.mega14c_xlsx == "/data/mega14c.xlsx"
+        assert args.pbdb_base_names == "Mammalia,Aves"
+        assert args.neotoma_dataset_types == "vertebrate fauna,plant macrofossils"
+        assert args.neotoma_max_datasets == 50
+        assert args.geoboundaries_geojson == "/data/gb.geojson"
+        assert args.geoboundaries_metadata == "/data/gb_meta.json"
+        assert args.force is True
+
+    def test_cmd_calls_build_palaeo_db_with_parsed_values(self):
+        from unittest.mock import patch
+
+        from fillet.cli import cmd_build_palaeo_db
+
+        args = _parse([
+            "build-palaeo-db", "--output", "/tmp/out.sqlite",
+            "--sources", "pbdb,neotoma", "--pbdb-base-names", "Mammalia,Aves",
+            "--neotoma-dataset-types", "vertebrate fauna", "--force",
+        ])
+        with patch("fillet.palaeo_dbfetch.build_palaeo_db", return_value={}) as mock_build:
+            rc = cmd_build_palaeo_db(args)
+        assert rc == 0
+        mock_build.assert_called_once()
+        _, kwargs = mock_build.call_args
+        assert mock_build.call_args[0][0] == "/tmp/out.sqlite"
+        assert kwargs["sources"] == ["pbdb", "neotoma"]
+        assert kwargs["pbdb_base_names"] == ["Mammalia", "Aves"]
+        assert kwargs["neotoma_dataset_types"] == ["vertebrate fauna"]
+        assert kwargs["force"] is True
+
+    def test_cmd_passes_none_lists_through_when_not_given(self):
+        from unittest.mock import patch
+
+        from fillet.cli import cmd_build_palaeo_db
+
+        args = _parse(["build-palaeo-db"])
+        with patch("fillet.palaeo_dbfetch.build_palaeo_db", return_value={}) as mock_build:
+            cmd_build_palaeo_db(args)
+        _, kwargs = mock_build.call_args
+        assert kwargs["sources"] is None
+        assert kwargs["pbdb_base_names"] is None
+        assert kwargs["neotoma_dataset_types"] is None
+        assert kwargs["force"] is False
+
+    def test_cmd_returns_1_and_prints_error_on_runtime_error(self, capsys):
+        from unittest.mock import patch
+
+        from fillet.cli import cmd_build_palaeo_db
+
+        args = _parse(["build-palaeo-db", "--output", "/tmp/out.sqlite"])
+        with patch("fillet.palaeo_dbfetch.build_palaeo_db", side_effect=RuntimeError("already exists")):
+            rc = cmd_build_palaeo_db(args)
+        assert rc == 1
+        assert "already exists" in capsys.readouterr().err
+
+    def test_dispatch_routes_to_cmd_build_palaeo_db(self):
+        from unittest.mock import patch
+
+        import fillet.cli as cli_module
+
+        args = _parse(["build-palaeo-db"])
+        with patch.object(cli_module, "cmd_build_palaeo_db", return_value=0) as mock_cmd:
+            rc = cli_module.main(["build-palaeo-db"])
+        mock_cmd.assert_called_once()
+        assert rc == 0
+
+
 class TestBatchParityFlags:
     """`fillet batch` previously lacked ~20 flags that run_batch_pipeline()
     already accepts and that `fillet metagenome`/`batch-metagenome` already

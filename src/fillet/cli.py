@@ -2751,6 +2751,85 @@ Examples:
                            "work. Pass this to intentionally rebuild in that exact directory "
                            "(e.g. redoing a known-bad or crashed build).")
 
+    # ── build-palaeo-db ────────────────────────────────────────────────────────
+    bpd = sub.add_parser(
+        "build-palaeo-db",
+        help="(Re)build Fillet's bundled offline Quaternary palaeo-database.",
+        description=(
+            "Builds the offline ecological-plausibility fallback database plausibility.py "
+            "uses when live FlyGuide/GBIF/Neotoma/PBDB queries aren't available -- combining "
+            "6 confirmed sources (PHYLACINE 1.2, PBDB, FosSahul 2.0, Neotoma, USGS Packrat "
+            "Midden DB v5.0, MEGA14C) into one SQLite file. 4 of the 6 (PHYLACINE/FosSahul/"
+            "Packrat/MEGA14C) auto-download by default (git clone / figshare's public API / "
+            "ScienceBase's public API respectively) -- pass the matching --*-dir/--*-csv/"
+            "--*-xlsx flag to use an already-downloaded local copy instead. PBDB/Neotoma "
+            "already auto-fetch live from their own REST APIs regardless. Also auto-downloads "
+            "the geoBoundaries country-polygon data phylacine/pbdb/fossahul need for offline "
+            "geocoding. Each source's own per-run output is cached under --work-dir, so "
+            "re-running after a partial failure only redoes the source(s) that didn't "
+            "complete, not all 6 (see --force to redo everything anyway). Requires the "
+            "'palaeo-build' extra (pip install -e .[palaeo-build]) -- shapely/tifffile/"
+            "imagecodecs/openpyxl are not needed at ordinary Fillet runtime, only to (re)build "
+            "this database. Default --output is the packaged location Fillet already looks "
+            "for at runtime (src/fillet/data/palaeo_db/builtin_palaeo.sqlite), so running this "
+            "command with no arguments at all produces a working bundled database. Always "
+            "writes a fillet_manifest.json build manifest (per-source status/row counts, "
+            "citable build ID) alongside --output."
+        ),
+    )
+    bpd.add_argument("--output", "-o", default=None, dest="output", metavar="FILE",
+                      help="Output SQLite path (default: the packaged src/fillet/data/palaeo_db/"
+                           "builtin_palaeo.sqlite location Fillet already looks for at runtime).")
+    bpd.add_argument("--work-dir", default=None, dest="work_dir", metavar="DIR",
+                      help="Directory for per-source intermediate downloads/caches and per-source "
+                           "SQLite output, used for resuming after a partial failure (default: "
+                           "'{output-stem}_build' next to --output).")
+    bpd.add_argument("--sources", default=None, metavar="LIST",
+                      help="Comma-separated subset of sources to (re)run: phylacine,pbdb,fossahul,"
+                           "neotoma,packrat,mega14c (default: all 6).")
+    bpd.add_argument("--phylacine-dir", default=None, dest="phylacine_dir", metavar="DIR",
+                      help="Use an already-downloaded PHYLACINE_1.2 checkout instead of "
+                           "auto-cloning it.")
+    bpd.add_argument("--phylacine-range-variant", default="Present_natural",
+                      dest="phylacine_range_variant", choices=["Present_natural", "Current"],
+                      help="PHYLACINE range raster variant to extract (default: Present_natural, "
+                           "the pre-anthropogenic baseline range).")
+    bpd.add_argument("--fossahul-csv", default=None, dest="fossahul_csv", metavar="FILE",
+                      help="Use an already-downloaded FosSahul2.0.csv instead of "
+                           "auto-downloading it from figshare.")
+    bpd.add_argument("--packrat-data-dir", default=None, dest="packrat_data_dir", metavar="DIR",
+                      help="Use an already-downloaded USGS Packrat Midden DB CSV-tables directory "
+                           "instead of auto-downloading it. Currently the ONLY reliable way to "
+                           "include this source: ScienceBase's public item API (which "
+                           "auto-download depends on) is confirmed blocked by a Cloudflare "
+                           "bot-challenge as of 2026-09-21 -- download the '..._csv_data_tables' "
+                           "folder manually from https://www.sciencebase.gov/catalog/item/"
+                           "5f723cbb82cef8d183971808 in a real browser and point this at it.")
+    bpd.add_argument("--mega14c-xlsx", default=None, dest="mega14c_xlsx", metavar="FILE",
+                      help="Use an already-downloaded MEGA14C_Dataset_figshare.xlsx instead of "
+                           "auto-downloading it from figshare.")
+    bpd.add_argument("--pbdb-base-names", default=None, dest="pbdb_base_names", metavar="LIST",
+                      help="Comma-separated PBDB base_name taxonomic groups to query (default: "
+                           "Mammalia,Aves,Reptilia,Amphibia,Actinopterygii,Viridiplantae).")
+    bpd.add_argument("--neotoma-dataset-types", default=None, dest="neotoma_dataset_types", metavar="LIST",
+                      help="Comma-separated Neotoma datasettype values to query (default: "
+                           "'vertebrate fauna').")
+    bpd.add_argument("--neotoma-max-datasets", type=int, default=0, dest="neotoma_max_datasets", metavar="N",
+                      help="Cap total Neotoma datasets fetched (0 = no cap); for smoke-testing.")
+    bpd.add_argument("--geoboundaries-geojson", default=None, dest="geoboundaries_geojson", metavar="FILE",
+                      help="Use an already-downloaded/simplified geoBoundaries CGAZ ADM0 GeoJSON "
+                           "instead of auto-downloading+simplifying it. Ignored if --sources "
+                           "excludes all of phylacine/pbdb/fossahul.")
+    bpd.add_argument("--geoboundaries-metadata", default=None, dest="geoboundaries_metadata", metavar="FILE",
+                      help="Use an already-downloaded geoBoundaries ALL/ADM0 metadata JSON instead "
+                           "of auto-downloading it. Same scope as --geoboundaries-geojson.")
+    bpd.add_argument("--force", action="store_true", default=False,
+                      help="Overwrite an existing --output file, and redo every source's "
+                           "download+extraction even if a cached per-source result already "
+                           "exists under --work-dir. Default: off -- refuses to overwrite an "
+                           "existing --output, and resumes by reusing any already-completed "
+                           "source's cached result.")
+
     # ── batch ──────────────────────────────────────────────────────────────────
     bt = sub.add_parser(
         "batch",
@@ -6111,6 +6190,50 @@ def cmd_build_kraken_db(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_build_palaeo_db(args: argparse.Namespace) -> int:
+    """(Re)build Fillet's bundled offline palaeo database (fillet build-palaeo-db).
+
+    Thin CLI wrapper around :func:`fillet.palaeo_dbfetch.build_palaeo_db` -- see
+    that function's docstring for the resume/force semantics and the
+    per-source auto-download detail. Returns 1 on any RuntimeError from the
+    build itself (e.g. an existing --output refused without --force, or every
+    requested source failing).
+    """
+    from .palaeo_dbfetch import build_palaeo_db
+
+    sources = [s.strip() for s in args.sources.split(",") if s.strip()] if args.sources else None
+    pbdb_base_names = (
+        [b.strip() for b in args.pbdb_base_names.split(",") if b.strip()] if args.pbdb_base_names else None
+    )
+    neotoma_dataset_types = (
+        [t.strip() for t in args.neotoma_dataset_types.split(",") if t.strip()]
+        if args.neotoma_dataset_types else None
+    )
+
+    try:
+        build_palaeo_db(
+            args.output,
+            work_dir=args.work_dir,
+            sources=sources,
+            phylacine_dir=args.phylacine_dir,
+            phylacine_range_variant=args.phylacine_range_variant,
+            fossahul_csv=args.fossahul_csv,
+            packrat_data_dir=args.packrat_data_dir,
+            mega14c_xlsx=args.mega14c_xlsx,
+            pbdb_base_names=pbdb_base_names,
+            neotoma_dataset_types=neotoma_dataset_types,
+            neotoma_max_datasets=args.neotoma_max_datasets,
+            geoboundaries_geojson=args.geoboundaries_geojson,
+            geoboundaries_metadata=args.geoboundaries_metadata,
+            force=args.force,
+            verbose=True,
+        )
+    except RuntimeError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
 def cmd_versions(args: argparse.Namespace) -> int:
     """Print software version table."""
     from .versions import collect_versions, versions_as_tsv, versions_methods_paragraph
@@ -6994,6 +7117,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return cmd_download_nt(args)
     if args.cmd == "build-kraken-db":
         return cmd_build_kraken_db(args)
+    if args.cmd == "build-palaeo-db":
+        return cmd_build_palaeo_db(args)
     if args.cmd == "assembly-candidates":
         return cmd_assembly_candidates(args)
     if args.cmd == "read-fate":

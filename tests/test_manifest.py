@@ -18,6 +18,7 @@ from fillet.manifest import (
     UnresolvableNtSnapshotDateError,
     build_nt_manifest,
     build_kraken_manifest,
+    build_palaeo_manifest,
     _fingerprint_file,
 )
 
@@ -373,3 +374,76 @@ class TestBuildKrakenManifest:
             manifest = build_kraken_manifest(tmp_path, tier=self._FakeTier())
         assert manifest.file_fingerprints["seqid2taxid.map"]["exists"] is True
         assert manifest.file_fingerprints["seqid2taxid.map"]["size_bytes"] == 30
+
+
+class TestBuildPalaeoManifest:
+    """fillet build-palaeo-db's manifest -- see fillet.palaeo_dbfetch.build_palaeo_db.
+    Per-source status recording (not just an aggregate row count) is the one thing
+    genuinely specific to this artifact type vs. build_nt_manifest/build_kraken_manifest."""
+
+    def test_basic_fields(self, tmp_path):
+        output_path = tmp_path / "builtin_palaeo.sqlite"
+        output_path.write_text("x" * 100)
+        source_results = {
+            "phylacine": {"status": "ok", "n_records": 500, "error": None},
+            "pbdb": {"status": "ok", "n_records": 4000, "error": None},
+        }
+        with patch("fillet.manifest.collect_versions", return_value={"fillet": {"version": "1.0.0"}}):
+            manifest = build_palaeo_manifest(
+                output_path, source_results=source_results, n_records_total=4500,
+            )
+        assert manifest.artifact_type == "palaeo_db"
+        assert manifest.build_id.startswith("FILLET-PALAEO-")
+        assert manifest.n_sequences == 4500
+        assert manifest.source["sources"] == source_results
+        assert manifest.file_fingerprints[output_path.name]["exists"] is True
+
+    def test_failed_source_recorded_in_notes_without_failing_manifest(self, tmp_path):
+        """A source failing (e.g. the confirmed ScienceBase Cloudflare block for
+        packrat) must be visible in the manifest, not silently absorbed into a
+        clean-looking build."""
+        output_path = tmp_path / "builtin_palaeo.sqlite"
+        output_path.write_text("x")
+        source_results = {
+            "pbdb": {"status": "ok", "n_records": 100, "error": None},
+            "packrat": {"status": "failed", "n_records": None, "error": "Cloudflare bot-challenge"},
+        }
+        with patch("fillet.manifest.collect_versions", return_value={"fillet": {"version": "1.0.0"}}):
+            manifest = build_palaeo_manifest(
+                output_path, source_results=source_results, n_records_total=100,
+            )
+        assert any("packrat" in note and "failed" in note for note in manifest.notes)
+        assert any("Cloudflare" in note for note in manifest.notes)
+
+    def test_skipped_cached_source_not_flagged_as_a_problem_note(self, tmp_path):
+        output_path = tmp_path / "builtin_palaeo.sqlite"
+        output_path.write_text("x")
+        source_results = {"neotoma": {"status": "skipped_cached", "n_records": 50, "error": None}}
+        with patch("fillet.manifest.collect_versions", return_value={"fillet": {"version": "1.0.0"}}):
+            manifest = build_palaeo_manifest(
+                output_path, source_results=source_results, n_records_total=50,
+            )
+        # skipped_cached is still worth recording (it's not "ok" from a
+        # freshly-run-this-time perspective) but is not an error/failure.
+        assert any("skipped_cached" in note for note in manifest.notes)
+        assert not any("error" in note.lower() for note in manifest.notes)
+
+    def test_duplicates_removed_recorded_in_notes(self, tmp_path):
+        output_path = tmp_path / "builtin_palaeo.sqlite"
+        output_path.write_text("x")
+        with patch("fillet.manifest.collect_versions", return_value={"fillet": {"version": "1.0.0"}}):
+            manifest = build_palaeo_manifest(
+                output_path, source_results={"pbdb": {"status": "ok", "n_records": 99, "error": None}},
+                n_records_total=99, n_duplicates_removed=7,
+            )
+        assert any("7" in note and "duplicate" in note for note in manifest.notes)
+        assert manifest.source["dedup_removed"] == 7
+
+    def test_work_dir_recorded_in_build_parameters(self, tmp_path):
+        output_path = tmp_path / "builtin_palaeo.sqlite"
+        output_path.write_text("x")
+        with patch("fillet.manifest.collect_versions", return_value={"fillet": {"version": "1.0.0"}}):
+            manifest = build_palaeo_manifest(
+                output_path, source_results={}, n_records_total=0, work_dir=tmp_path / "work",
+            )
+        assert manifest.build_parameters["work_dir"] == str(tmp_path / "work")

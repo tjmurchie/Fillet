@@ -425,3 +425,66 @@ def build_kraken_manifest(
         file_fingerprints=fingerprints,
         notes=[f"{n_dark_taxids:,} taxids had no qualifying sequence"] if n_dark_taxids else [],
     )
+
+
+def build_palaeo_manifest(
+    output_path: str | Path,
+    *,
+    source_results: Dict[str, Dict[str, Any]],
+    n_records_total: int,
+    n_duplicates_removed: int = 0,
+    work_dir: Optional[str | Path] = None,
+) -> BuildManifest:
+    """Manifest for a freshly-(re)built bundled offline palaeo database
+    (``fillet build-palaeo-db`` -- see :func:`fillet.palaeo_dbfetch.build_palaeo_db`).
+
+    *source_results*: ``{source_name: {"status": "ok"|"failed"|"skipped_cached",
+    "n_records": int|None, "error": str|None}}`` -- one entry per of the 6 known
+    sources. A failed/skipped-with-error source does NOT fail the whole build --
+    :func:`fillet.palaeo_dbfetch.build_palaeo_db`'s combine step still runs over
+    whatever sources succeeded, and this manifest records exactly which those
+    were (and why any others didn't contribute) so a downstream consumer/
+    operator can see the real provenance rather than silently getting a
+    partial database with no record of what's missing. A real example of a
+    genuine, confirmed-not-a-bug failure: ScienceBase's public item API
+    (which the Packrat Midden DB source depends on) returns an HTTP 403
+    Cloudflare bot-challenge page to automated requests -- confirmed directly
+    2026-09-21, the same failure class as the already-documented AVOTREX/
+    Sandom et al. 2014/NOW-database blocks in ``fillet.palaeo_sources``'s own
+    module docstring, not something a retry loop or different code path fixes.
+
+    *n_duplicates_removed*: exact-duplicate rows dropped during the combine
+    step's UNION (see :func:`fillet.palaeo_dbfetch.combine_palaeo_sources`'s
+    own docstring for why this is a plain UNION with only exact-row dedup,
+    not cross-source fuzzy dedup).
+    """
+    created_at = _now_iso()
+    output_path = Path(output_path)
+    versions = collect_versions()
+
+    notes: List[str] = []
+    for name, result in sorted(source_results.items()):
+        status = result.get("status")
+        if status != "ok":
+            detail = f" ({result['error']})" if result.get("error") else ""
+            notes.append(f"{name}: {status}{detail}")
+    if n_duplicates_removed:
+        notes.append(f"{n_duplicates_removed:,} exact-duplicate rows removed during combine")
+
+    return BuildManifest(
+        build_id=generate_build_id("palaeo", created_at, str(output_path)),
+        artifact_type="palaeo_db",
+        created_at=created_at,
+        fillet_version=versions["fillet"]["version"],
+        tool_versions={k: v for k, v in versions.items() if k == "python"},
+        build_parameters={
+            "sources_requested": list(source_results.keys()),
+            "work_dir": str(work_dir) if work_dir else None,
+        },
+        exclusions_applied=[],
+        source={"sources": source_results, "dedup_removed": n_duplicates_removed},
+        size_bytes=_fingerprint_file(output_path).get("size_bytes"),
+        n_sequences=n_records_total,
+        file_fingerprints={output_path.name: _fingerprint_file(output_path)},
+        notes=notes,
+    )

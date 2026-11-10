@@ -1,0 +1,73 @@
+{
+  "build_id": "FILLET-PALAEO-2026-09-22-7b95991f",
+  "artifact_type": "palaeo_db",
+  "created_at": "2026-09-22T13:12:50.476166+00:00",
+  "fillet_version": "1.0.0",
+  "tool_versions": {
+    "python": {
+      "version": "3.12.9",
+      "path": "/home/username.demo/miniforge3/bin/python3"
+    }
+  },
+  "build_parameters": {
+    "sources_requested": [
+      "phylacine",
+      "pbdb",
+      "fossahul",
+      "neotoma",
+      "packrat",
+      "mega14c"
+    ],
+    "work_dir": "/path/to/data/Intermediary/username.demo/v1_simulation_run_setup_2026-09-21/palaeo_db_build_run/workdir + /path/to/data/Intermediary/username.demo/v1_simulation_run_setup_2026-09-21/palaeo_db_build_run/workdir_neotoma_full"
+  },
+  "exclusions_applied": [],
+  "source": {
+    "sources": {
+      "phylacine": {
+        "status": "ok",
+        "n_records": 33298,
+        "error": null
+      },
+      "pbdb": {
+        "status": "ok",
+        "n_records": 79163,
+        "error": null
+      },
+      "fossahul": {
+        "status": "ok",
+        "n_records": 11829,
+        "error": null
+      },
+      "neotoma": {
+        "status": "ok",
+        "n_records": 70087,
+        "error": null
+      },
+      "packrat": {
+        "status": "failed",
+        "n_records": null,
+        "error": "ScienceBase's public item API did not return usable JSON for item 5f723cbb82cef8d183971808 (confirmed HTTP 403 Cloudflare bot-challenge, 2026-09-21) -- see --packrat-data-dir for the manual override."
+      },
+      "mega14c": {
+        "status": "ok",
+        "n_records": 11677,
+        "error": null
+      }
+    },
+    "dedup_removed": 58258
+  },
+  "size_bytes": 64978944,
+  "n_sequences": 147796,
+  "file_fingerprints": {
+    "builtin_palaeo_full.sqlite": {
+      "exists": true,
+      "size_bytes": 64978944,
+      "mtime": "2026-09-22T13:12:47.428381+00:00",
+      "sha256": "52a65495a440ade6ce971f00e28ff111c959f36edacbc91216ed1c7a1a863691"
+    }
+  },
+  "notes": [
+    "packrat: failed (ScienceBase's public item API did not return usable JSON for item 5f723cbb82cef8d183971808 (confirmed HTTP 403 Cloudflare bot-challenge, 2026-09-21) -- see --packrat-data-dir for the manual override.)",
+    "58,258 exact-duplicate rows removed during combine"
+  ]
+}
