@@ -307,6 +307,24 @@ def _match_taxonomic_equivalence(
 _ACCESSION_RE = re.compile(r"^([^:\s]+):")
 
 
+class UnresolvedTruthError(ValueError):
+    """Raised in strict mode (``--simulation-strict`` / ``--strict``) when any
+    reference accession/species could not be resolved to a true taxid -- the
+    reads of such accessions would otherwise be excluded from scoring."""
+
+
+def _warn(msg: str) -> None:
+    print(f"[Fillet] WARNING: {msg}", file=sys.stderr)
+
+
+def _norm_acc(acc: str) -> str:
+    """Canonical accession key: version suffix and RefSeq ``NZ_`` prefix
+    stripped. Manifests/read headers often say ``NZ_CP060822.1`` while the NT
+    accession index lists the same record as ``CP060822.1`` (or vice versa)."""
+    bare = acc.strip().split(".", 1)[0]
+    return bare[3:] if bare.startswith("NZ_") else bare
+
+
 def parse_accession_from_read_id(read_id: str) -> Optional[str]:
     """Extract the source accession from an ART/gargammel-style read ID.
 
@@ -365,14 +383,17 @@ def resolve_accessions_to_taxid(
 
     Streams the index (it can have tens of millions of rows) rather than
     loading it fully into memory, and stops as soon as every requested
-    accession is resolved. Tries an exact match first, then a version-stripped
-    ("NC_059785" vs "NC_059785.1") fallback, since simulated-read headers and
-    the index don't always agree on whether a version suffix is present.
+    accession is resolved. Tries an exact match first, then a normalised
+    ("NC_059785" vs "NC_059785.1", and "NZ_CP060822.1" vs "CP060822.1" --
+    see :func:`_norm_acc`) fallback, since simulated-read headers and the
+    index don't always agree on the version suffix or the RefSeq ``NZ_`` prefix.
     """
     wanted = {a for a in accessions if a}
     if not wanted:
         return {}
-    wanted_bare = {a.split(".", 1)[0]: a for a in wanted}
+    wanted_norm: Dict[str, List[str]] = {}
+    for a in wanted:
+        wanted_norm.setdefault(_norm_acc(a), []).append(a)
     resolved: Dict[str, str] = {}
 
     with gzip.open(str(nt_accession_index_path), "rt", encoding="utf-8", errors="replace") as fh:
@@ -380,17 +401,13 @@ def resolve_accessions_to_taxid(
             acc, _, rest = line.partition("\t")
             if not acc:
                 continue
-            orig = None
-            if acc in wanted:
-                orig = acc
-            else:
-                bare = acc.split(".", 1)[0]
-                orig = wanted_bare.get(bare)
-            if orig is not None and orig not in resolved:
-                taxid, _, _ = rest.partition("\t")
-                if taxid:
-                    resolved[orig] = taxid
-                    wanted.discard(orig)
+            origs = [acc] if acc in wanted else wanted_norm.get(_norm_acc(acc), [])
+            for orig in origs:
+                if orig not in resolved:
+                    taxid, _, _ = rest.partition("\t")
+                    if taxid:
+                        resolved[orig] = taxid
+                        wanted.discard(orig)
             if not wanted:
                 break
     return resolved
@@ -419,6 +436,17 @@ class GroundTruthManifest:
     pairs, dual-keyed by full and version-stripped accession (mirrors
     resolve_accessions_to_taxid's own version-tolerant matching)."""
     entries: Dict[str, Tuple[Optional[str], Optional[str]]] = field(default_factory=dict)
+    # Accessions exactly as written in the manifest, in file order (used by
+    # preflight_ground_truth to check every row without the dual keys above).
+    accessions: List[str] = field(default_factory=list)
+
+    def lookup(self, acc: str) -> Optional[Tuple[Optional[str], Optional[str]]]:
+        """Entry for *acc*: exact, then version-stripped, then NZ_/version-normalised."""
+        return (
+            self.entries.get(acc)
+            or self.entries.get(acc.split(".", 1)[0])
+            or self.entries.get(_norm_acc(acc))
+        )
 
 
 def load_ground_truth_manifest(path: str | Path) -> GroundTruthManifest:
@@ -490,6 +518,8 @@ def load_ground_truth_manifest(path: str | Path) -> GroundTruthManifest:
         pair = (taxid or None, species or None)
         manifest.entries[acc] = pair
         manifest.entries.setdefault(acc.split(".", 1)[0], pair)
+        manifest.entries.setdefault(_norm_acc(acc), pair)
+        manifest.accessions.append(acc)
     return manifest
 
 
@@ -514,21 +544,57 @@ def resolve_accessions_via_manifest(
     """
     resolved: Dict[str, str] = {}
     ambiguous: Dict[str, List[str]] = {}
+    warned: Set[Tuple[str, str]] = set()  # one warning per distinct (kind, value), not per accession
+
+    def _warn_once(kind: str, value: str, msg: str) -> None:
+        if (kind, value) not in warned:
+            warned.add((kind, value))
+            _warn(msg)
+
+    def _by_name(species: str) -> Optional[str]:
+        """Scientific name first, then (lazily loaded) synonyms/common names."""
+        assert taxonomy is not None
+        hit = taxonomy.name_to_taxid(species)
+        if hit is None:
+            taxonomy.with_synonyms()
+            hit = taxonomy.name_to_taxid(species)
+        return hit
+
     for acc in accessions:
-        pair = manifest.entries.get(acc) or manifest.entries.get(acc.split(".", 1)[0])
+        pair = manifest.lookup(acc)
         if pair is None:
             continue
         taxid, species = pair
-        if taxid and (taxonomy is None or taxonomy.exists(taxid)):
-            resolved[acc] = taxid
-            continue
+        if taxid:
+            if taxonomy is None:
+                resolved[acc] = taxid
+                continue
+            if taxonomy.exists(taxid):
+                # A merged-away taxid still "exists" via merged.dmp; return the
+                # CURRENT taxid so it compares equal to the taxids calls carry.
+                cur = taxonomy._resolve(str(taxid))
+                if cur != str(taxid):
+                    _warn_once("merged", str(taxid),
+                               f"ground-truth manifest taxid {taxid} ({acc}) was merged into "
+                               f"{cur} ({taxonomy.name(cur)}) in the current taxonomy -- using {cur}.")
+                resolved[acc] = cur
+                continue
+            why = "deleted (delnodes.dmp)" if taxonomy.is_deleted(taxid) else "absent"
+            _warn_once("badtaxid", str(taxid),
+                       f"ground-truth manifest taxid {taxid} ({acc}) is {why} in the current "
+                       f"taxonomy" + (f" -- falling back to species name {species!r}." if species else "."))
         if species and taxonomy is not None:
             try:
-                name_taxid = taxonomy.name_to_taxid(species)
+                name_taxid = _by_name(species)
             except AmbiguousNameError as exc:
                 ambiguous[species] = exc.candidate_taxids
                 continue
             if name_taxid:
+                cur_name = taxonomy.name(name_taxid)
+                if cur_name.strip().lower() != species.strip().lower():
+                    _warn_once("synonym", species,
+                               f"ground-truth species {species!r} ({acc}) is not a current scientific "
+                               f"name; resolved via synonym to {cur_name!r} (taxid {name_taxid}).")
                 resolved[acc] = name_taxid
     if ambiguous:
         details = "; ".join(f"{name!r} -> {cands}" for name, cands in sorted(ambiguous.items()))
@@ -539,6 +605,72 @@ def resolve_accessions_via_manifest(
     return resolved
 
 
+def _unresolved_reason(
+    acc: str,
+    manifest: Optional[GroundTruthManifest],
+    taxonomy: Optional[Taxonomy],
+    manifest_given: bool,
+) -> str:
+    """Short human-readable reason an accession stayed unresolved."""
+    pair = manifest.lookup(acc) if manifest is not None else None
+    if pair is None:
+        return ("not in NT index and absent from the manifest" if manifest_given
+                else "not in NT index (no manifest supplied)")
+    taxid, species = pair
+    if taxonomy is None:
+        return "manifest entry present but no taxonomy loaded to resolve it"
+    parts: List[str] = []
+    if taxid:
+        parts.append(f"taxid {taxid} " + ("deleted in taxonomy (delnodes.dmp)"
+                                          if taxonomy.is_deleted(taxid) else "not in taxonomy"))
+    if species:
+        parts.append(f"species name {species!r} not found in taxonomy (scientific names or synonyms)")
+    return "; ".join(parts) or "manifest entry has no usable taxid or name"
+
+
+def preflight_ground_truth(
+    manifest_path: str | Path,
+    nt_accession_index_path: Optional[str | Path],
+    taxonomy: Optional[Taxonomy],
+    strict: bool = False,
+    source_desc: str = "ground-truth manifest",
+) -> Dict[str, str]:
+    """Run-start check (before any compute): every accession/species listed in
+    the ground-truth manifest must resolve to a taxid, via the manifest itself
+    (taxid column preferred, then species name incl. synonyms/merged taxids)
+    or, failing that, the NT accession index.
+
+    Returns ``{accession: reason}`` for the unresolvable ones (empty = clean),
+    after printing a loud WARNING to stderr. With *strict*, raises
+    :class:`UnresolvedTruthError` instead of returning a non-empty result.
+    """
+    manifest = load_ground_truth_manifest(manifest_path)
+    accs = list(dict.fromkeys(manifest.accessions))
+    try:
+        resolved = resolve_accessions_via_manifest(accs, manifest, taxonomy)
+    except ValueError as exc:  # ambiguous species names
+        if strict:
+            raise UnresolvedTruthError(f"{source_desc}: {exc}") from exc
+        _warn(f"{source_desc}: {exc}")
+        resolved = {}
+    remaining = {a for a in accs if a not in resolved}
+    if remaining and nt_accession_index_path:
+        resolved.update(resolve_accessions_to_taxid(remaining, nt_accession_index_path))
+    unresolved = {
+        a: _unresolved_reason(a, manifest, taxonomy, True) for a in accs if a not in resolved
+    }
+    if unresolved:
+        shown = "; ".join(f"{a} ({r})" for a, r in list(unresolved.items())[:20])
+        more = f"; ... +{len(unresolved) - 20} more" if len(unresolved) > 20 else ""
+        msg = (f"{source_desc} PREFLIGHT: {len(unresolved)}/{len(accs)} manifest accession(s) "
+               f"do not resolve to a taxid; their simulated reads would be excluded from "
+               f"scoring: {shown}{more}. Add a 'taxid' column to the manifest to fix this.")
+        _warn(msg)
+        if strict:
+            raise UnresolvedTruthError(msg)
+    return unresolved
+
+
 def resolve_accession_set(
     accessions: Set[str],
     nt_accession_index_path: Optional[str | Path],
@@ -546,6 +678,8 @@ def resolve_accession_set(
     source_desc: str,
     manifest_path: Optional[str | Path] = None,
     taxonomy: Optional[Taxonomy] = None,
+    strict: bool = False,
+    unresolved_out: Optional[Dict[str, str]] = None,
 ) -> Dict[str, str]:
     """Resolve a bare set of reference accessions to taxids, with the same
     fail-loud checks ``_ground_truth_from_read_accessions`` has always done
@@ -567,6 +701,11 @@ def resolve_accession_set(
     Raises ``ValueError`` if *accessions* is empty, if neither resolution
     source is given, or if fewer than *min_resolution_fraction* of
     *accessions* resolve.
+
+    Accessions that stay unresolved are never silent: a WARNING naming each
+    (with the reason) goes to stderr, and *unresolved_out*, if given, is
+    filled with ``{accession: reason}``. With *strict*, any unresolved
+    accession raises :class:`UnresolvedTruthError` instead of proceeding.
     """
     if not accessions:
         raise ValueError(
@@ -582,6 +721,7 @@ def resolve_accession_set(
 
     acc_to_taxid: Dict[str, str] = {}
     sources_tried: List[str] = []
+    manifest: Optional[GroundTruthManifest] = None
     if nt_accession_index_path:
         acc_to_taxid.update(resolve_accessions_to_taxid(accessions, nt_accession_index_path))
         sources_tried.append(f"NT index ({nt_accession_index_path})")
@@ -591,6 +731,25 @@ def resolve_accession_set(
             manifest = load_ground_truth_manifest(manifest_path)
             acc_to_taxid.update(resolve_accessions_via_manifest(remaining, manifest, taxonomy))
         sources_tried.append(f"manifest ({manifest_path})")
+
+    unresolved = sorted(accessions - set(acc_to_taxid))
+    if unresolved:
+        reasons = {a: _unresolved_reason(a, manifest, taxonomy, bool(manifest_path)) for a in unresolved}
+        if unresolved_out is not None:
+            unresolved_out.update(reasons)
+        shown = "; ".join(f"{a} ({reasons[a]})" for a in unresolved[:20])
+        more = f"; ... +{len(unresolved) - 20} more" if len(unresolved) > 20 else ""
+        _warn(
+            f"{source_desc}: {len(unresolved)}/{len(accessions)} reference accession(s) could NOT "
+            f"be resolved to a taxid and their reads will be EXCLUDED from scoring "
+            f"(see the unresolved_truth table): {shown}{more}. Fix: add a 'taxid' column "
+            f"to the ground-truth manifest, or use a current NT index/taxonomy."
+        )
+        if strict:
+            raise UnresolvedTruthError(
+                f"{source_desc}: strict mode: {len(unresolved)} unresolved reference "
+                f"accession(s): {shown}{more}"
+            )
 
     resolved_fraction = len(acc_to_taxid) / len(accessions)
     if resolved_fraction < min_resolution_fraction:
@@ -1104,6 +1263,16 @@ class SimulationScoringResult:
     # zero scored rows, i.e. every one of their reads failed to align and
     # they'd otherwise be silently absent from taxon_summaries altogether.
     n_ground_truth_taxa_with_zero_rows: int = 0
+    # The "unresolved_truth" table: one row per reference accession whose true
+    # taxid could not be resolved, with the number of read rows / input reads /
+    # dedup-dropped reads that were therefore EXCLUDED from scoring. Never
+    # silent: empty list means every accession resolved.
+    unresolved_truth: List[Dict[str, object]] = field(default_factory=list)
+    n_unresolved_rows: int = 0          # scored-row population excluded for an unresolved accession
+    n_rows_no_accession: int = 0        # rows whose read_id carries no accession at all
+
+
+UNRESOLVED_TRUTH_FIELDS = ["accession", "reason", "n_rows", "n_input_reads", "n_dedup_dropped"]
 
 
 def score_simulation(
@@ -1144,6 +1313,8 @@ def score_dedup_dropped_as_tn(
     min_resolution_fraction: float = 0.5,
     manifest_path: Optional[str | Path] = None,
     source_desc: str = "dedup-dropped reads",
+    strict: bool = False,
+    unresolved_counts: Optional[Dict[str, int]] = None,
 ) -> Tuple[List[ReadScore], int, int]:
     """Score reads dropped during PCR-duplicate removal as ``TN`` (correctly-
     recognized duplicates, not lost reads) -- the row-preserving analogue of
@@ -1187,7 +1358,7 @@ def score_dedup_dropped_as_tn(
 
     acc_to_taxid = resolve_accession_set(
         accessions, nt_accession_index_path, min_resolution_fraction, source_desc,
-        manifest_path=manifest_path, taxonomy=taxonomy,
+        manifest_path=manifest_path, taxonomy=taxonomy, strict=strict,
     )
 
     scores: List[ReadScore] = []
@@ -1195,6 +1366,8 @@ def score_dedup_dropped_as_tn(
         acc = parse_accession_from_read_id(read_id)
         true_taxid = acc_to_taxid.get(acc) if acc else None
         if true_taxid is None:
+            if acc and unresolved_counts is not None:
+                unresolved_counts[acc] = unresolved_counts.get(acc, 0) + 1
             continue
         scores.append(ReadScore(
             read_id=read_id, true_taxid=true_taxid, called_taxid=None,
@@ -1212,6 +1385,8 @@ def score_simulation_from_read_rows(
     source_desc: str = "read rows",
     extra_scores: Optional[Sequence[ReadScore]] = None,
     query_fasta_path: Optional[str | Path] = None,
+    strict: bool = False,
+    dedup_unresolved_counts: Optional[Dict[str, int]] = None,
 ) -> SimulationScoringResult:
     """Score every ROW of a real classification output directly, without
     ever building a ``{read_id: ...}`` dict for ground truth or for called
@@ -1261,8 +1436,13 @@ def score_simulation_from_read_rows(
     A row whose read_id doesn't match the ART/gargammel accession convention,
     or whose accession doesn't resolve to a taxid, is excluded from
     ``.scores`` entirely -- same "no known truth, don't score it" contract
-    :func:`_ground_truth_from_read_accessions` has always had, not a new
-    filter.
+    :func:`_ground_truth_from_read_accessions` has always had -- BUT never
+    silently: each unresolved accession is reported in the result's
+    ``unresolved_truth`` rows (rows / input reads / dedup-dropped reads
+    excluded), ``n_unresolved_rows``/``n_rows_no_accession`` carry the totals,
+    and a loud WARNING is printed to stderr. With *strict*, any unresolved
+    accession raises :class:`UnresolvedTruthError`. *dedup_unresolved_counts*
+    is the ``unresolved_counts`` dict filled by :func:`score_dedup_dropped_as_tn`.
 
     *extra_scores*, if given, is appended to the main population before
     per-taxon aggregation -- used to fold in dedup-dropped-as-TN scores from
@@ -1320,11 +1500,15 @@ def score_simulation_from_read_rows(
             if acc:
                 accessions.add(acc)
 
+    unresolved_reasons: Dict[str, str] = {}
     try:
         acc_to_taxid = resolve_accession_set(
             accessions, nt_accession_index_path, min_resolution_fraction, source_desc,
             manifest_path=manifest_path, taxonomy=taxonomy,
+            strict=strict, unresolved_out=unresolved_reasons,
         )
+    except UnresolvedTruthError:
+        raise
     except ValueError:
         if input_read_accessions is None or accessions == pairs_accessions:
             raise
@@ -1337,9 +1521,11 @@ def score_simulation_from_read_rows(
         # behavior) before giving up -- a resolution-fraction failure caused
         # ONLY by folding in the never-aligned population must not abort
         # scoring that would otherwise have succeeded.
+        unresolved_reasons = {}
         acc_to_taxid = resolve_accession_set(
             pairs_accessions, nt_accession_index_path, min_resolution_fraction, source_desc,
             manifest_path=manifest_path, taxonomy=taxonomy,
+            strict=strict, unresolved_out=unresolved_reasons,
         )
         print(
             f"[Fillet] WARNING: {source_desc}: the query FASTA's own read accessions "
@@ -1352,12 +1538,18 @@ def score_simulation_from_read_rows(
         input_read_accessions = None
 
     scores: List[ReadScore] = []
+    unresolved_row_counts: Dict[str, int] = {}
+    n_rows_no_accession = 0
     for _pair in pairs_provider():
         read_id, called_taxid = _pair[0], _pair[1]
         source_key = _pair[2] if len(_pair) > 2 else None
         acc = parse_accession_from_read_id(read_id)
         true_taxid = acc_to_taxid.get(acc) if acc else None
         if true_taxid is None:
+            if acc:
+                unresolved_row_counts[acc] = unresolved_row_counts.get(acc, 0) + 1
+            else:
+                n_rows_no_accession += 1
             continue
         category, recall, divergence, tas = categorize_call(true_taxid, called_taxid, taxonomy)
         scores.append(ReadScore(
@@ -1373,17 +1565,42 @@ def score_simulation_from_read_rows(
     taxon_summaries = summarize_by_true_taxon(scores, taxonomy)
 
     n_zero_row_taxa = 0
+    unresolved_input_counts: Dict[str, int] = {}
     if input_read_accessions is not None:
         n_input_by_taxid: Dict[str, int] = {}
         for acc in input_read_accessions:
             t = acc_to_taxid.get(acc) if acc else None
             if t is None:
+                if acc:
+                    unresolved_input_counts[acc] = unresolved_input_counts.get(acc, 0) + 1
                 continue
             n_input_by_taxid[t] = n_input_by_taxid.get(t, 0) + 1
         n_zero_row_taxa = sum(
             1 for t in n_input_by_taxid if taxon_summaries.get(t, TaxonSimSummary(taxid=t)).n_simulated == 0
         )
         apply_input_read_counts(taxon_summaries, n_input_by_taxid, taxonomy)
+
+    dedup_counts = dedup_unresolved_counts or {}
+    unresolved_truth: List[Dict[str, object]] = []
+    for acc in sorted(set(unresolved_row_counts) | set(unresolved_input_counts) | set(dedup_counts)):
+        unresolved_truth.append({
+            "accession": acc,
+            "reason": unresolved_reasons.get(acc, "unresolved"),
+            "n_rows": unresolved_row_counts.get(acc, 0),
+            "n_input_reads": unresolved_input_counts.get(acc, 0),
+            "n_dedup_dropped": dedup_counts.get(acc, 0),
+        })
+    n_unresolved_rows = sum(unresolved_row_counts.values())
+    if unresolved_truth:
+        worst = max(unresolved_truth, key=lambda r: (r["n_rows"], r["n_input_reads"]))
+        _warn(
+            f"{source_desc}: {n_unresolved_rows}/{n_rows} read row(s) "
+            f"({(n_unresolved_rows / n_rows if n_rows else 0.0):.2%}) were EXCLUDED from scoring because "
+            f"{len(unresolved_truth)} reference accession(s) have no resolvable true taxid "
+            f"(largest: {worst['accession']} -- {worst['n_rows']} row(s), "
+            f"{worst['n_input_reads']} input read(s)). Summaries computed WITHOUT these "
+            f"taxa are biased; see the unresolved_truth table."
+        )
 
     return SimulationScoringResult(
         scores=scores,
@@ -1394,6 +1611,9 @@ def score_simulation_from_read_rows(
         n_distinct_read_ids=n_distinct_ids,
         n_duplicate_id_rows=max(n_rows - n_distinct_ids, 0),
         n_ground_truth_taxa_with_zero_rows=n_zero_row_taxa,
+        unresolved_truth=unresolved_truth,
+        n_unresolved_rows=n_unresolved_rows,
+        n_rows_no_accession=n_rows_no_accession,
     )
 
 

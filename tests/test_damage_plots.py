@@ -157,10 +157,20 @@ class TestSelectTopTaxaAssemblyCandidates:
         without_taxonomy = select_top_taxa(summaries, top_n=1, max_tier=3)
         assert [s.taxid for s in without_taxonomy] == ["9"]
 
+        # Tier A now means >=80% of the primary reference covered at >=3x: tile a 16.5 kb
+        # mitogenome with 300 bp reads every 50 bp (~6x everywhere).
+        assignments = [
+            _ra("10", read_id=f"r{i}", read_len=300, best_subject_id="ACC10",
+                best_sstart=1 + i * 50, best_send=300 + i * 50, best_slen=16500)
+            for i in range(0, (16500 - 300) // 50 + 1)
+        ]
         with_taxonomy = select_top_taxa(
-            summaries, top_n=1, max_tier=3, taxonomy=self._taxonomy(),
+            summaries, top_n=1, max_tier=3, taxonomy=self._taxonomy(), assignments=assignments,
         )
         assert {s.taxid for s in with_taxonomy} == {"9", "10"}
+        # no coordinates -> coverage unknown -> not topped up (never defaults to A)
+        no_cov = select_top_taxa(summaries, top_n=1, max_tier=3, taxonomy=self._taxonomy())
+        assert {s.taxid for s in no_cov} == {"9"}
 
     def test_no_assembly_candidates_leaves_selection_unchanged(self):
         summary = TaxonSummary(
@@ -280,14 +290,22 @@ class TestRenderDamageFldPage:
         import matplotlib.pyplot as plt
         plt.close(fig)
 
-    def test_ct_title_reports_max_damage_percentage(self):
+    def test_ct_title_reports_pooled_terminal_rate_percentage(self):
+        # W23: the header is the POOLED first/last-5-position rate (stored on the summary, else the
+        # mean of the curve's first 5 positions shown with a "~"), not the curve maximum (position 1).
         summary = _summary("9", "Bison bison", tier=1, cum_hard=10)
         data = {"ct_5p": [0.45, 0.10], "ga_3p": [0.02, 0.01], "lengths": [40]}
         fig = render_damage_fld_page([(summary, data)], "Test Page")
         ax_ct, ax_ga = fig.axes[0], fig.axes[1]
-        assert "45%" in ax_ct.get_title(loc="left")
-        assert "2%" in ax_ga.get_title(loc="left")
+        assert "~27.5%" in ax_ct.get_title(loc="left") and "45" not in ax_ct.get_title(loc="left")
+        assert "~1.5%" in ax_ga.get_title(loc="left")
         import matplotlib.pyplot as plt
+        plt.close(fig)
+        summary.terminus_ct_5p, summary.terminus_ct_n = 0.194, 500
+        summary.terminus_ga_3p, summary.terminus_ga_n = 0.192, 500
+        fig = render_damage_fld_page([(summary, data)], "Test Page")
+        assert "19.4%" in fig.axes[0].get_title(loc="left") and "~" not in fig.axes[0].get_title(loc="left").split("=")[-1]
+        assert "19.2%" in fig.axes[1].get_title(loc="left")
         plt.close(fig)
 
     def test_fld_title_reports_median_alongside_mean(self):
@@ -383,17 +401,17 @@ class TestDetectFldSpike:
         import matplotlib.pyplot as plt
         plt.close(fig)
 
-    def test_spoke_panel_omits_identity_for_legacy_short_spoke_lists(self):
-        # A caller supplying an explicit, shorter spoke_values list (e.g. an
-        # older pre-Identity shape) still renders without crashing --
-        # truncates the spoke names to match rather than indexing past the
-        # end of the list.
+    def test_caller_supplied_spoke_values_are_ignored(self):
+        # Spider redesign: the PDF no longer accepts precomputed spoke values
+        # (they could diverge from the GUI); every number comes from the shared
+        # authenticity_spokes.spoke_panel(). A stale "spoke_values" key is ignored.
         summary = _summary("9", "Bison bison", tier=1, cum_hard=10)
         data = {"ct_5p": [0.1], "ga_3p": [0.1], "lengths": [40], "spoke_values": [0.5] * 6}
         fig = render_damage_fld_page([(summary, data)], "Test Page")
         ax_spoke = fig.axes[4]
         labels = [t.get_text() for t in ax_spoke.texts]
-        assert not any(lbl.startswith("Identity") for lbl in labels)
+        assert any(lbl.startswith("Identity") for lbl in labels)
+        assert "0.50" not in labels
         import matplotlib.pyplot as plt
         plt.close(fig)
 
@@ -443,12 +461,8 @@ class TestDetectFldSpike:
         the raw string "nan"."""
         from matplotlib.colors import to_rgba as _to_rgba
         summary = _summary("9", "Bison bison", tier=1, cum_hard=10, mean_pident=98.2)
-        # Damage spoke (index 0) is NaN; the rest are real mid-range values.
-        spoke_values = [float("nan"), 0.5, 0.5, 0.5, 0.5, 0.5, 0.5]
-        data = {
-            "ct_5p": [0.1], "ga_3p": [0.1], "lengths": [40],
-            "spoke_values": spoke_values,
-        }
+        # Damage spoke (index 0) is N/A (10 reads: <20 terminal observations).
+        data = {"ct_5p": [0.1], "ga_3p": [0.1], "lengths": [40]}
         fig = render_damage_fld_page([(summary, data)], "Test Page")
         ax_spoke = fig.axes[4]
 
@@ -543,37 +557,27 @@ def _candidate(tier="A", primary_accession="ACC1", competitive_flag=False, compe
 
 
 class TestAssemblyNoteForCandidate:
-    def test_tier_a_shows_recommended_reference(self):
+    """The assembly TIER is now computed from the plotted reference's exact coverage
+    (coarse_coverage.assembly_tier); the candidate only contributes a competitive flag."""
+
+    def test_no_competitive_flag_gives_no_note(self):
+        for t in ("A", "B", "C", "D", "?"):
+            assert _assembly_note_for_candidate(_candidate(tier=t)) == ""
+
+    def test_never_prints_tier_text_or_recommended_reference(self):
         note = _assembly_note_for_candidate(_candidate(tier="A", primary_accession="NC_012345.1"))
-        assert "Tier A" in note
-        assert "NC_012345.1" in note
+        assert "Tier A" not in note and "recommended reference" not in note
 
-    def test_tier_b_also_annotated(self):
-        note = _assembly_note_for_candidate(_candidate(tier="B"))
-        assert "Tier B" in note
-
-    def test_tier_c_and_below_produce_no_note(self):
-        assert _assembly_note_for_candidate(_candidate(tier="C")) == ""
-        assert _assembly_note_for_candidate(_candidate(tier="D")) == ""
-        assert _assembly_note_for_candidate(_candidate(tier="?")) == ""
-
-    def test_no_primary_accession_omits_reference_line(self):
-        note = _assembly_note_for_candidate(_candidate(tier="A", primary_accession=None))
-        assert "Tier A" in note
-        assert "recommended reference" not in note
-
-    def test_competitive_flag_lists_other_species(self):
+    def test_competitive_flag_only_for_a_b(self):
         group = CompetitiveGroup(
             genus_taxid="100", genus_name="Genus",
             species=[("9", "Species A", 100), ("10", "Species B", 90)],
             conflict_fraction=0.5,
         )
-        note = _assembly_note_for_candidate(
-            _candidate(tier="A", competitive_flag=True, competitive_group=group, taxon_name="Species A")
-        )
-        assert "competitive-map" in note
-        assert "Species B" in note
-        assert "Species A" not in note.split("competitive-map alongside:")[1]  # self excluded
+        assert "competitive" in _assembly_note_for_candidate(
+            _candidate(tier="A", competitive_flag=True, competitive_group=group))
+        assert _assembly_note_for_candidate(
+            _candidate(tier="C", competitive_flag=True, competitive_group=group)) == ""
 
 
 class TestGenerateDamagePlotsAssemblyNote:

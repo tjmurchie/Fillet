@@ -30,6 +30,17 @@ Schema (column names are case-insensitive):
                          UDG (uracil-DNA glycosylase) library prep treatment.
                          "unknown" is treated identically to "none" for scoring
                          purposes (conservative default, no signal assumed).
+    damage_mode        — auto | ancient | modern (optional; blank = use the
+                         run-wide --damage-mode, itself "auto" by default).
+                         Per-library setting of the classifier's damage-aware
+                         ("ancient") mode: "ancient" forces it on for this
+                         library, "modern" forces it off (e.g. a modern control
+                         or blank), "auto" lets the classifier decide from the
+                         library's own reads. Libraries left blank are scored
+                         exactly as before. The mode actually used, and how it
+                         was decided, is recorded in the run outputs.
+                         NOTE: sample_age_type above is descriptive only and
+                         does not change classification.
 
   Grouping / metadata:
     batch_id           — sequencing batch identifier
@@ -267,6 +278,21 @@ _VALID_SAMPLE_TYPES = frozenset({
 # damage-based authentication rigor just because treatment wasn't recorded.
 _VALID_UDG_TREATMENTS = frozenset({"none", "full", "partial", "unknown"})
 
+# Per-library classifier damage mode (batch metadata column `damage_mode`): same vocabulary as the
+# run-wide `--damage-mode` / [damage] damage_mode setting.
+VALID_DAMAGE_MODES = ("auto", "ancient", "modern")
+
+
+def damage_mode_error(value: Any, label: str = "") -> Optional[str]:
+    """Clear error text if *value* is not a valid per-library damage mode (blank/None is fine), else None."""
+    if value is None or str(value).strip() == "":
+        return None
+    v = str(value).strip().lower()
+    if v in VALID_DAMAGE_MODES:
+        return None
+    return (f"{label + ': ' if label else ''}unknown damage_mode '{value}' "
+            f"(valid: {', '.join(VALID_DAMAGE_MODES)}; leave blank to use the run-wide setting)")
+
 
 def _infer_sample_type(is_control: str, control_type: str) -> str:
     """Infer sample_type from is_control + control_type when sample_type is not explicit."""
@@ -334,6 +360,9 @@ def load_batch_metadata(path: str | Path) -> List[Dict[str, Any]]:
             "is_control": _normalise_bool(row.get("is_control", "FALSE")),
             "control_type": row.get("control_type", "").strip().lower() or None,
             "udg_treatment": row.get("udg_treatment", "").strip().lower() or "none",
+            # Per-library classifier damage mode (auto|ancient|modern). None = not specified: the
+            # run-wide --damage-mode (default auto) applies, i.e. identical to before this column existed.
+            "damage_mode": row.get("damage_mode", "").strip().lower() or None,
 
             # Metadata. age_bp/country also accept the site_country/age_years_bp
             # spelling -- a real, established alternate convention (every sheet
@@ -489,6 +518,11 @@ def validate_batch_metadata(samples: List[Dict[str, Any]]) -> List[str]:
                 f"(valid: {', '.join(sorted(_VALID_UDG_TREATMENTS))})"
             )
 
+        # damage_mode (per-library classifier damage mode) must be auto|ancient|modern if given
+        _dm_err = damage_mode_error(s.get("damage_mode"), lid)
+        if _dm_err:
+            errors.append(_dm_err)
+
         # skip_adapter_trim/skip_merge/skip_dedup: must coerce to a real
         # bool (or be absent/None) -- a garbage value from _parse_skip_flag()
         # comes through unchanged as the original raw string, not silently
@@ -568,6 +602,7 @@ _TEMPLATE_DESCRIPTIONS: Dict[str, str] = {
     "is_control":        "TRUE if this is a control library",
     "control_type":      "field_negative | lab_negative_extraction | lab_positive …",
     "udg_treatment":     "none | full | partial | unknown — UDG library-prep treatment (default none)",
+    "damage_mode":       "auto | ancient | modern — per-library damage-aware scoring; blank = run-wide setting (auto). Use modern for blanks / modern controls",
     "sample_type":       "sample | coprolite | sediment | peat | dental_calculus | bone | permafrost | extraction_blank | library_blank | field_blank | positive_ctrl (auto-derived if blank)",
     "merged_sample":     "Name of the merged group this library belongs to (blank = not merged)",
     "age_BP":            "Estimated age in years before present",
@@ -594,7 +629,7 @@ _TEMPLATE_HEADERS = [
     "platform", "sequencing_type", "library_type",
     "r1_path", "r2_path",
     "sample_age_type", "material_type", "material_category",
-    "is_control", "control_type", "udg_treatment", "sample_type", "merged_sample",
+    "is_control", "control_type", "udg_treatment", "damage_mode", "sample_type", "merged_sample",
     "age_BP", "age_uncertainty", "site_name", "context",
     "latitude", "longitude", "country", "region",
     "eco_precision", "eco_radius_km", "eco_taxa",
@@ -616,6 +651,7 @@ _TEMPLATE_EXAMPLE: Dict[str, str] = {
     "is_control": "FALSE",
     "control_type": "",
     "udg_treatment": "none",
+    "damage_mode": "",
     "sample_type": "sample",
     "merged_sample": "",
     "age_BP": "15000",

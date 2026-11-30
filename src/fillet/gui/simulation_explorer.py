@@ -202,7 +202,7 @@ class ScorecardPanel(QWidget):
         outer.setSpacing(6)
 
         self._summary_lbl = QLabel("")
-        self._summary_lbl.setStyleSheet("color: #c0d4e8; font-size: 9pt; padding: 4px;")
+        self._summary_lbl.setStyleSheet("color: palette(window-text); font-size: 9pt; padding: 4px;")
         self._summary_lbl.setWordWrap(True)
         outer.addWidget(self._summary_lbl)
 
@@ -1028,7 +1028,7 @@ class SeverityBreakdownPanel(QWidget):
         outer.addWidget(self._placeholder)
 
         self._summary_lbl = QLabel("")
-        self._summary_lbl.setStyleSheet("color: #c0d4e8; font-size: 9pt; padding: 4px;")
+        self._summary_lbl.setStyleSheet("color: palette(window-text); font-size: 9pt; padding: 4px;")
         self._summary_lbl.setWordWrap(True)
         outer.addWidget(self._summary_lbl)
 

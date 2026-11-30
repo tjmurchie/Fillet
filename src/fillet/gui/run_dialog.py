@@ -17,6 +17,19 @@ from qtpy.QtWidgets import (
 from qtpy.QtCore import Qt, QThread, Signal, QSettings
 from qtpy.QtGui import QFont, QTextCursor
 
+from .explainer_widgets import ExplainerButton, explainer_label   # W41a
+
+
+def _cfg_default(section: str, key: str, fallback):
+    """Shipped default of a RELIC-LCA setting, read from the package's default_config.toml so the dialog can
+    never drift from the command-line/config defaults (falls back to the literal only if the config is unreadable)."""
+    try:
+        from ..config import default_config
+        v = (default_config().get(section) or {}).get(key)
+        return fallback if v is None else type(fallback)(v)
+    except Exception:
+        return fallback
+
 
 class RunWorker(QThread):
     line_out = Signal(str)
@@ -226,6 +239,11 @@ class RunAnalysisDialog(QDialog):
         # ── Tab 2: Aligner & Screening ────────────────────────────────────
         aln_tab = QWidget()
         aln_v = QVBoxLayout(aln_tab)
+        _aln_hdr = QHBoxLayout()      # W41a
+        _aln_hdr.addWidget(QLabel("About the aligner and pre-screening"))
+        _aln_hdr.addWidget(ExplainerButton("run.aligner_screening"))
+        _aln_hdr.addStretch()
+        aln_v.addLayout(_aln_hdr)
 
         # Aligner
         aln_grp = QGroupBox("Aligner")
@@ -233,6 +251,9 @@ class RunAnalysisDialog(QDialog):
         self._aligner_combo = QComboBox()
         self._aligner_combo.addItem("LAST  (recommended — faster, damage-aware)", "last")
         self._aligner_combo.addItem("BLAST  (legacy — slower, high-sensitivity)", "blast")
+        self._aligner_combo.setToolTip(
+            "The metagenome pipeline always aligns reads with LAST. This choice only switches which database box "
+            "is active (LAST DB prefix or BLAST DB); BLAST (legacy) is not used to align here.")
         self._aligner_combo.currentIndexChanged.connect(self._on_aligner_changed)
         aln_form.addRow("Aligner:", self._aligner_combo)
 
@@ -282,7 +303,7 @@ class RunAnalysisDialog(QDialog):
         self._kraken_check.toggled.connect(lambda on: self._kraken_db.setEnabled(on))
         aln_v.addWidget(screen_grp)
         aln_v.addStretch()
-        tabs.addTab(aln_tab, "Aligner & Screening")
+        tabs.addTab(aln_tab, "Aligner && Screening")   # '&&': a single '&' would be eaten as a keyboard mnemonic
 
         # ── Tab 3: Reference database ──────────────────────────────────────
         db_tab = QWidget()
@@ -355,33 +376,51 @@ class RunAnalysisDialog(QDialog):
         lca_form = QFormLayout(lca_inner)
         lca_scroll.setWidget(lca_inner)
         lca_layout = QVBoxLayout(lca_tab)
+        _lca_hdr = QHBoxLayout()      # W41a: one "?" for the whole settings group
+        _lca_hdr.addWidget(QLabel("About these settings"))
+        _lca_hdr.addWidget(ExplainerButton("run.relic_lca"))
+        _lca_hdr.addStretch()
+        lca_layout.addLayout(_lca_hdr)
         lca_layout.addWidget(lca_scroll)
 
         self._min_bitscore = QDoubleSpinBox()
         self._min_bitscore.setRange(0, 500)
-        self._min_bitscore.setValue(40.0)
-        lca_form.addRow("Min bitscore:", self._min_bitscore)
+        self._min_bitscore.setValue(_cfg_default("hit_filters", "min_bitscore", 40.0))
+        self._min_bitscore.setToolTip(
+            "Alignments scoring below this bitscore are discarded as junk before any taxon is considered. "
+            "Raising it removes weak, short or distant hits (fewer false positives, but short ancient reads "
+            "may be lost); lowering it keeps more. Default: %g." % self._min_bitscore.value())
+        lca_form.addRow(explainer_label("Min bitscore:", "run.min_bitscore"), self._min_bitscore)
 
         self._top_bs_frac = QDoubleSpinBox()
         self._top_bs_frac.setRange(0.5, 1.0)
         self._top_bs_frac.setSingleStep(0.05)
-        self._top_bs_frac.setValue(0.80)
+        self._top_bs_frac.setValue(_cfg_default("hit_filters", "top_bitscore_fraction", 0.80))
         self._top_bs_frac.setToolTip(
-            "Fraction of best bitscore to keep hits. 0.80 = keep hits within 80% of best.\n"
-            "MEGAN7 uses 0.95 (strict — causes false-positive species calls).\n"
-            "Fillet default 0.80 is more conservative and avoids MEGAN's reference-bias problem."
+            "Hits scoring below this fraction of the read's best bitscore are dropped. The default (%g) keeps hits "
+            "within %d%% of the best, a wider candidate set than MEGAN's 0.90; the later scoring, not this cut, "
+            "decides between close relatives. Raise it to be stricter about which relatives compete." %
+            (self._top_bs_frac.value(), round(self._top_bs_frac.value() * 100))
         )
-        lca_form.addRow("Top bitscore fraction:", self._top_bs_frac)
+        lca_form.addRow(explainer_label("Top bitscore fraction:", "run.top_bitscore_fraction"), self._top_bs_frac)
 
         self._min_aln_len = QSpinBox()
         self._min_aln_len.setRange(0, 500)
-        self._min_aln_len.setValue(24)
-        lca_form.addRow("Min alignment length (bp):", self._min_aln_len)
+        self._min_aln_len.setValue(_cfg_default("hit_filters", "min_aln_len", 24))
+        self._min_aln_len.setToolTip(
+            "Alignments shorter than this many bases are discarded. Very short alignments match many unrelated "
+            "organisms by chance; raising this cuts false positives but loses the shortest ancient fragments. "
+            "Default: %d." % self._min_aln_len.value())
+        lca_form.addRow(explainer_label("Min alignment length (bp):", "run.min_aln_len"), self._min_aln_len)
 
         self._min_pident = QDoubleSpinBox()
         self._min_pident.setRange(50, 100)
-        self._min_pident.setValue(80.0)
-        lca_form.addRow("Min % identity:", self._min_pident)
+        self._min_pident.setValue(_cfg_default("hit_filters", "min_pident", 80.0))
+        self._min_pident.setToolTip(
+            "Alignments below this percent identity are discarded. A floor for junk hits only: damage-corrected "
+            "identity is used later when scoring. Raising it favours close matches (fewer misassignments, more "
+            "reads left unassigned for diverged taxa). Default: %g." % self._min_pident.value())
+        lca_form.addRow(explainer_label("Min % identity:", "run.min_pident"), self._min_pident)
 
         self._em_iterations = QSpinBox()
         self._em_iterations.setRange(0, 10)
@@ -392,19 +431,33 @@ class RunAnalysisDialog(QDialog):
             "Damage-aware scoring is unaffected either way -- it runs via a bounded\n"
             "pre-pass antiquity probe independent of this setting.\n"
         )
-        lca_form.addRow("EM iterations:", self._em_iterations)
+        lca_form.addRow(explainer_label("EM iterations:", "run.em_iterations"), self._em_iterations)
 
         self._damage_mode = QComboBox()
         self._damage_mode.addItem("Auto (detect from data)", "auto")
         self._damage_mode.addItem("Ancient (force damage model)", "ancient")
         self._damage_mode.addItem("Modern (no damage adjustment)", "modern")
-        lca_form.addRow("Damage mode:", self._damage_mode)
+        _dm = self._damage_mode.findData(str(_cfg_default("damage", "damage_mode", "auto")))
+        if _dm >= 0:
+            self._damage_mode.setCurrentIndex(_dm)
+        self._damage_mode.setToolTip(
+            "How damage is treated when scoring. Auto: probe the first reads and apply the ancient-DNA damage "
+            "correction only if the sample looks damaged (default). Ancient: always apply it. Modern: never "
+            "correct for deamination (use for modern DNA or UDG-treated libraries).")
+        lca_form.addRow(explainer_label("Damage mode:", "run.damage_mode"), self._damage_mode)
 
         self._min_posterior = QDoubleSpinBox()
         self._min_posterior.setRange(0, 1)
         self._min_posterior.setSingleStep(0.05)
-        self._min_posterior.setValue(0.65)
-        lca_form.addRow("Min node posterior:", self._min_posterior)
+        self._min_posterior.setValue(_cfg_default("assignment", "min_node_posterior", 0.65))
+        self._min_posterior.setToolTip(
+            "Base confidence a read's assignment needs before RELIC-LCA keeps it at a taxon rather than backing "
+            "up to a broader ancestor. It applies to ranks without their own threshold: species, genus and family "
+            "use stricter values from the configuration (species %g, genus %g, family %g). Raising it gives "
+            "fewer, broader calls (fewer false positives, more missed species). Default: %g." %
+            (_cfg_default("assignment", "min_posterior_species", 0.78), _cfg_default("assignment", "min_posterior_genus", 0.72),
+             _cfg_default("assignment", "min_posterior_family", 0.66), self._min_posterior.value()))
+        lca_form.addRow(explainer_label("Min node posterior:", "run.min_node_posterior"), self._min_posterior)
 
         tabs.addTab(lca_tab, "RELIC-LCA Settings")
 

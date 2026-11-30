@@ -9,8 +9,6 @@ from fillet.gui.alignment_panel import (
     _compute_damage_pattern,
     _render_alignment_html,
     _render_damage_chart_html,
-    _render_length_histogram_html,
-    _render_cutoff_survival_html,
     _render_pairwise,
     _html_escape,
     _READ_CAP,
@@ -248,48 +246,6 @@ def test_render_damage_chart_zero_rates():
     pat = {"ct_5p": [0.0] * 15, "ga_3p": [0.0] * 15, "n_reads": 10}
     html = _render_damage_chart_html(pat)
     assert "C→T" in html
-
-
-# ─── _render_length_histogram_html ────────────────────────────────────────────
-
-def test_render_length_histogram_empty():
-    html = _render_length_histogram_html([])
-    assert "No length" in html
-
-
-def test_render_length_histogram_basic():
-    reads = [{"read_len": 50}, {"read_len": 100}, {"read_len": 35}]
-    html = _render_length_histogram_html(reads)
-    assert "n=3" in html
-    assert "mean=" in html
-
-
-def test_render_length_histogram_mean_correct():
-    reads = [{"read_len": 40}, {"read_len": 60}]
-    html = _render_length_histogram_html(reads)
-    assert "mean=50bp" in html
-
-
-# ─── _render_cutoff_survival_html ─────────────────────────────────────────────
-
-def test_render_cutoff_survival_empty():
-    html = _render_cutoff_survival_html({})
-    assert "No cutoff-survival" in html
-
-
-def test_render_cutoff_survival_basic():
-    survival = {"24": 120, "30": 118, "35": 95, "40": 60, "45": 30, "50": 10}
-    html = _render_cutoff_survival_html(survival)
-    for cutoff, count in survival.items():
-        assert f">{cutoff}<" in html
-        assert f">{count}<" in html
-
-
-def test_render_cutoff_survival_sorted_by_cutoff():
-    # Deliberately out-of-order input; output should be sorted ascending by cutoff
-    survival = {"50": 10, "24": 120, "35": 95}
-    html = _render_cutoff_survival_html(survival)
-    assert html.index(">24<") < html.index(">35<") < html.index(">50<")
 
 
 # ─── _READ_CAP constant ───────────────────────────────────────────────────────

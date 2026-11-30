@@ -105,7 +105,8 @@ def build_review_rows(
         why = a["flag"]
         if why == "domesticate_neutral" and age_years:
             why += ";age_dependent"
-        nonzero = [t for t in a["tiers"] if t > 0]
+        # best (smallest) real evidence tier 1..5; flagged is 0 (c5/legacy files) or 6 (c6) and is only reported when nothing better exists
+        nonzero = [t for t in a["tiers"] if 0 < t < 6] or [t for t in a["tiers"] if t > 0]
         rows.append({
             "taxon": a["name"], "taxid": taxid,
             "category": str(reg.get("plausibility_category") or ""),

@@ -3,7 +3,7 @@
 **For**: new users  
 **Goal**: get you from raw FASTQ to classified results and a working GUI session  
 **Depth**: practical how-to, not theory — see [FILLET_MANUAL.md](../FILLET_MANUAL.md) for algorithm details  
-**Version**: 1.0.0
+**Version**: 1.1.0
 
 ---
 
@@ -117,7 +117,7 @@ samtools --version
 
 ```bash
 conda activate fillet
-fillet --version          # should print: Fillet 1.0.0
+fillet --version          # should print: Fillet 1.1.0
 fillet gui --help         # should not raise ImportError
 ```
 
@@ -642,7 +642,7 @@ results/MySample/
 
 **New in this release, both written by default alongside `taxon_summary.tsv`:**
 
-- **`{prefix}.supplementary_report.tsv`** (+ `.xlsx` if `openpyxl` is installed): one flat, publication-ready table combining every authenticity metric Fillet computes — read counts, fragment-length stats, damage, breadth/stacking/window metrics, composite authenticity, authenticity tier, blank fraction, ecological/fossil support — with per-taxon read-level aggregates not summarized anywhere else (mean/min/max percent identity, mean bitscore, mean e-value). Designed to be attached directly as a manuscript supplementary data file. Disable with `--no-supplementary-report`; regenerate later from an existing `.fillet` file with `fillet supplementary-report MySample.fillet`.
+- **`{prefix}.supplementary_report.tsv`** (+ `.xlsx` if `openpyxl` is installed): one flat, publication-ready table combining every authenticity metric Fillet computes — read counts, fragment-length stats, damage, breadth/stacking/window metrics, composite authenticity, evidence tier, blank fraction, ecological/fossil support — with per-taxon read-level aggregates not summarized anywhere else (mean/min/max percent identity, mean bitscore, mean e-value). Designed to be attached directly as a manuscript supplementary data file. Disable with `--no-supplementary-report`; regenerate later from an existing `.fillet` file with `fillet supplementary-report MySample.fillet`.
 - **`{prefix}_damage_plots.pdf`** (+ one PNG per page): mapDamage-style authentication plots (5′ C→T, 3′ G→A, fragment-length distribution) for the top authenticated taxa (default: top 20, `authenticity_tier` 1–3), one row per taxon. Disable with `--no-damage-plots`; adjust selection with `--damage-plots-top-n`/`--damage-plots-max-tier`.
 
 For a batch, `Libraries/` contains one `.fillet` per sample plus a combined `.fltcomp` file.
@@ -694,6 +694,10 @@ happens on write, so these are exactly what you'll see in the file / need to ref
 
 ## 7. The GUI
 
+Every table, filter and chart in the GUI has a small round `?` button (or a hover tip; press F1 on a combo box) that opens a
+plain-language page. Help > Explainer index lists all of them. The same pages are collected in
+[EXPLAINERS_GENERATED.md](EXPLAINERS_GENERATED.md), generated from the program itself.
+
 ### Opening a database
 
 ```bash
@@ -720,7 +724,7 @@ The GUI can also open old `.viewer.sqlite` files for backward compatibility.
 │  Top Taxa table  │  Spider chart (7-spoke authenticity radar)           │
 │  (bottom left)   │                                                       │
 ├──────────────────┴──────────────────────────────────────────────────────┤
-│  Analysis tab (separate view): Exploratory charts | Community Analysis  │
+│  Analysis tab (separate view): Exploratory charts                      │
 │                                 Assembly Candidates | Read Fate         │
 └─────────────────────────────────────────────────────────────────────────┘
 ```
@@ -728,7 +732,7 @@ The GUI can also open old `.viewer.sqlite` files for backward compatibility.
 ### Taxonomy tree
 
 - **Node size**: proportional to read count. Toggle scale in toolbar: Linear / Sqrt / Log.
-- **Node colour**: default = authenticity tier, a 6-level scale (green=highest → blue → gold →
+- **Node colour**: default = evidence tier, a 6-level scale (green=highest → blue → gold →
   orange → blue-grey=minimal evidence → red=flagged/unauthenticated). See Tree badges below.
   Change via toolbar **Color by** → Damage / Breadth / Reads / Kingdom / Tier.
 - **Click**: selects a node; detail panels on the right update.
@@ -743,20 +747,31 @@ The GUI can also open old `.viewer.sqlite` files for backward compatibility.
 
 #### Tree badges
 
-The authenticity tier (`authenticity_tier`, 0–5) counts independent lines of positive evidence
-per taxon (damage, breadth, posterior, blank-control absence, ecological/palynological/fossil
-support) — it is a separate, coarser signal than the continuous `composite_authenticity` score:
+The evidence tier (`authenticity_tier`, 1–6; shown as "T#" with "n/N evidence lines") is a yes/no tally of the
+evidence lines that can be assessed for each taxon, one per spider-chart spoke (Damage, Coverage with its stacking
+check, Posterior, Direct reads, Blank ctrl, Robustness, and Identity at species rank) plus ecological plausibility. A line
+that cannot be assessed (for example no blank control) is left out, never held against the taxon. Tier 1 is the
+strongest evidence of being ancient and needs every assessable line met and at least five lines assessable; tier 6
+means flagged. It is separate from and coarser than the spider chart's C and A scores, and it is NOT an
+authenticity verdict. The scheme (`c6`) is provisional until validated on real data. In the simulated benchmark
+tier 1 held about a third of the taxa (35.3%) and 50.5% of the direct reads over the twelve libraries (tier 2: 18.6% of taxa, 17.2% of reads; tier 3: 45.6%, 32.2%). 1 of 361 tier-1 taxa was a false positive (a sister-species call, East Africa, with every assessable line met), none of 190 in tier 2 and 3 of 467 in tier 3; in the nine libraries used for calibration the counts were 0 of 235, 0 of 147 and 1 of 308 (in-sample), and in the two libraries not used for tuning (New Zealand, East Africa) tier 1 had 1 of 88. A tier cannot catch a near-identical sister-species call: tier 1 is strongly supported, not a guarantee (tiers describe called taxa after the classifier's gates, and lower tiers, T3-T5, are not an FP-free guarantee); none reach tier 1
+in an undamaged or UDG-treated library, where tier 2 is the ceiling. Tier 2 tolerates only a
+moderate Coverage shortfall; any other unmet line gives tier 3. A stacking warning (stacked-locus or high-SES warning) never gives tier 1 and lowers the displayed Coverage value; at species rank and below it also excludes tier 2, but above species rank (genus, family, order and higher) it is allowed in tier 2 when it is the only shortfall (capped at T2). A mild depth unevenness lowers the Coverage value a little for any taxon. Plain meanings: T1 strongly supported, T2 very likely
+present, T3 likely present (T2 and T3 can also be set by the damage gate, so the actual reason is shown beside the
+label, for example "capped at T2: undamaged library" or "unmet: Coverage 0.31 < 0.4"), T4 potentially present, T5 possibly
+present (interpret cautiously), T6 flagged as likely contamination or blank-associated. Files from older versions keep their own scheme: `c5`
+(flagged = tier 0) or a legacy seven-line count ("n/7"); the GUI quotes each file's own scheme:
 
 | Badge | Meaning |
 |-------|---------|
-| ★ green | Tier 1 — Highest authenticity (4+ evidence lines incl. strong damage) |
-| ● blue | Tier 2 — High authenticity |
-| ◆ gold | Tier 3 — Moderate authenticity |
-| ▲ orange | Tier 4 — Marginal authenticity |
-| ○ blue-grey | Tier 5 — Minimal evidence |
-| ✕ red | Tier 0 — Not authenticated / flagged (blank_fraction > 0.5, or manually marked contaminant) |
+| ★ green | Evidence tier 1 (strongly supported): every assessable evidence line met (at least 5 lines assessed) |
+| ● blue | Evidence tier 2 (very likely present): at least three met, nothing unmet except possibly a moderate Coverage shortfall; also the ceiling in an undamaged or UDG-treated library |
+| ◆ gold | Evidence tier 3 (likely present): at most two lines unmet, at least two met; also the ceiling when damage is inconclusive |
+| ▲ orange | Evidence tier 4: at least one line met |
+| ○ blue-grey | Evidence tier 5: no evidence line met |
+| ✕ red | Evidence tier 6 (tier 0 in c5/legacy files): flagged (blank_fraction > 0.5, blank rate ratio ≥ 3 with ≥ 3 blank reads, or manually marked contaminant) |
 | Amber `~` | High direct_conflicted_fraction (≥50%) — cross-species artifact risk |
-| Purple C | Manually marked as contaminant (separate overlay badge, also forces Tier 0) |
+| Purple C | Manually marked as contaminant (separate overlay badge, also forces the flagged tier, 6) |
 | Green leaf | Ecological plausibility confirmed (eco_support = TRUE) |
 
 #### The virtual unclassified branch
@@ -795,7 +810,7 @@ Shows where reads align across the best reference for the selected taxon:
 
 ### Authentication panel
 
-Per-authenticity-tier breakdown plus the composite score and its components.
+Per-evidence-tier breakdown plus the composite score and its components.
 Hover over any metric bar for a tooltip explaining what it measures.
 
 ### Spider chart (7 spokes)
@@ -804,18 +819,35 @@ A radar/wedge chart showing 7 independent lines of evidence for the selected tax
 
 | Spoke | What it measures |
 |-------|-----------------|
-| Damage | Peak terminal C→T/G→A deamination rate |
-| Coverage | Merged breadth + windows + evenness (Gini) + non-stacking signal |
-| Posterior | Mean RELIC-LCA posterior probability |
-| Reads | Weighted read count (log-scaled) |
-| Blank ctrl | Inverse blank fraction (1 = not in controls; 0 = entirely in controls) |
-| Robustness | Merged entropy (ambiguity vs. other taxa) + UniqWeight (locus uniqueness) |
-| Identity | Mean percent identity, discounted by query coverage |
+| Damage | Excess terminal C→T/G→A rate above the interior background (95% lower bound). Green ≥ 5% excess (whole-read alignment). Red = no detectable deamination (expected for modern or UDG-treated DNA; not by itself evidence of a false call). A tick marks this library's overall damage. N/A with < 20 terminal observations or full UDG. |
+| Coverage | Evenness of reads along the primary reference versus random placement, plus the largest unexplained gap. For nodes above genus this reflects the single most-read genome. |
+| Posterior | Mean EM posterior rescaled 0.80 → 0, 1.00 → 1. Weak on its own; high Posterior with low Coverage is the single-locus stacking signature. |
+| Reads | Reads assigned to this taxon and its descendants, log scale: 10 → 0.2, 200 → 0.6, 1,000 → 0.8, 5,000+ → 1. |
+| Blank ctrl | How strongly the taxon is depleted in blank controls relative to this sample (per-read rates). N/A when the run has no blank. |
+| Robustness | Low read-level ambiguity (entropy vs. this rank's ceiling) and unique (non-conserved) loci. |
+| Identity | Percent identity after discounting terminal deamination mismatches; 99.5% → 1, 95% → 0. Only a species-rank Identity below ~97.7% lowers C (penalty only). |
 
-The **RELIC Score** (composite authenticity) is shown as a coloured border/ring around the whole
-chart rather than as an 8th spoke — it's a weighted recombination of most of the individual
-spokes, not an independent evidence axis. All spokes at maximum = strongest possible evidence. A
-lopsided chart with one low spoke warrants scrutiny.
+The chart carries **two scores**, **C** and **A**, in the header (bold numbers, each with an
+underline in the zone colour of its arc), and a split ring: the **A arc** covers Damage and Blank ctrl
+(adjacent at the top), the **C arc** covers the other five spokes; grey ticks mark the boundary and a
+dashed grey arc / a dash ("A —") means *not assessable*. A neutral outlined **eco badge**
+(e.g. "eco: fossil, native", "eco: not checked", "eco: not provided") sits under them; the classifier's gate
+composite (`composite_authenticity`, never read from or written by this display) is in the GUI tooltip, the PDF
+legend page and the `taxon_summary` export. Everything is display-only.
+
+- **C (classification quality).** Classification quality: is this the right organism, at this rank? Weighted geometric mean of Coverage, Reads (weight 1) and Posterior, Robustness (weight 0.5); at species rank a low damage-corrected Identity (below ~97.7%) lowers it (possible unsampled relative: trust the call at a higher rank). One weak spoke visibly lowers C. When Coverage is N/A, C is computed from the other spokes only and is drawn DASHED (partial: Coverage is the main false-positive discriminator, so never read it as a confident green). Evidence strength, not a probability. A green C is one line of evidence, not the whole story: false positives built from reads of a true relative can still score green or yellow-green, so read C together with A, the eco badge and the blank result (the strongest case comes from these agreeing), and check the Posterior and Coverage wedges and the tree context.
+- **A (authenticity).** Authenticity: does it look ancient/endogenous and not a contaminant? Built from this taxon's own terminal damage and, when the run has blank controls, its depletion in the blanks. Damage counts FOR A when this taxon is damaged; it counts AGAINST A only when the library has a damaged reference (at least two well-observed damaged species) and this taxon is confidently below half of it (possible modern component). Too few terminal observations, an undamaged library or UDG treatment make Damage not judged. The blank component is evidence-weighted: a handful of blank reads lowers A mildly; A is capped red only when the taxon is demonstrably at least as common per read in the blank (lower-bound ratio >= 1) with many blank reads (full cap at 20 or more). If nothing can be judged, A shows a dash (no evidence either way), never a perfect score; 'damage only' / 'blank only' says what A rests on. Damaged reads misassigned from a true relative are damaged too: A cannot detect those false positives (C can). The ring is split: the arc over Damage and Blank ctrl is coloured by A, the arc over the other five spokes by C. Dashed grey = not assessable. Each header number carries an underline in its arc's colour.
+- **Ecological context.** A neutral badge (never a zone colour, never part of C or A): whether the run's regional plausibility table supports the taxon here ('eco: fossil, native', 'eco: GBIF, nearby'), is neutral about it, finds it implausible (amber outline), has no record (plausibility was run for the taxon and found none), was not checked (bacteria, archaea, fungi and ranks above genus are outside the plausibility step; also shown for files that do not record it) or was not provided. Plausibility already weights the classifier (regional prior) and the evidence tier; the badge is context only. Introduced or extinct-elsewhere taxa can be authentic, and false positives built from a true relative are usually plausible.
+- **Table number.** Table number: geometric mean of C and A (C alone when A is a dash); for sorting only, never drawn on the chart.
+
+Blank-control evidence weighting: Blank component (evidence-weighted): lower bound r_lo = ratio * exp(-1.28*sqrt(1/(b+.5)+1/(s+.5))) (b blank reads, s sample reads); weight e = b/(b+8); log10 r_eff = e*log10(r_lo) + (1-e)*(-1); Blank value = clamp(-log10(r_eff)/2). Veto cap on A (0.19, red): weight = (ramp in b from 5 -> 20) x (ramp in r_lo from 1 -> 2), cap = 0.19 + 0.81*(1 - weight), so there is no step in either variable. Examples with Damage 0.97 (sample reads s = 5000): b=3 ratio 3 -> Blank 0.34, A 0.57 (yellow); b=10 ratio 3 -> A 0.37 (orange); b=20 ratio 3 -> A 0.19 (red); b=200 ratio 30 -> A 0.19 (red); b=200 ratio 0.2 -> A 0.60. Fine-step check: A never rises with more blank evidence and moves by < 0.03 per 0.25 blank reads or 1.2% of ratio.
+
+Grey "N/A" spokes are unmeasurable and left out. A chart whose measurable wedges are all green inside
+green arcs is the best-supported case, and the case is strongest when C, A, ecological plausibility and
+the blank control all agree: each measure is one line of evidence, and together they build a case for the
+call. A lopsided chart with one low spoke warrants a closer look, case by case. Click the word **RELIC**
+in the chart header for a plain-language overview of the chart and of how RELIC-LCA works. The same numbers appear in the damage-plot PDF (whose last pages print this
+legend) — both come from one shared function.
 
 ### Alignment inspector
 
@@ -834,7 +866,11 @@ The Analysis tab has four sub-tabs:
 Select from the left panel; samples/taxa filters on the left; global options (log/linear scale,
 font size, figure dimensions) at the bottom. Export as PNG, SVG, or CSV.
 
-#### Community Analysis
+#### Community Analysis (detached for v1)
+> **Not available in v1.** The Community Analysis tab is hidden in v1 until it has been tested and
+> verified; the code is retained and it will be re-enabled in a later release. (Developers: set
+> `FILLET_ENABLE_COMMUNITY=1`.) Use the Exploratory tab for composition charts. Planned suite:
+>
 Full community ecology suite (Horn-Morisita distance by default for aDNA):
 - **PCoA / NMDS / PCA**: ordination with group ellipses and convex hulls
 - **Alpha diversity**: Shannon H′, Simpson 1-D, Chao1, Pielou J′, Fisher α, Good's coverage
@@ -1098,24 +1134,32 @@ external software (e.g. BWA, Bowtie2, SPAdes, Unicycler).
 fillet assembly-candidates results/MySample/Libraries/MySample.fillet
 ```
 
-Output columns include estimated depth, estimated breadth %, tier (A–D), and notes on
-what genome types can/cannot be assessed given the database used.
+Output columns include the fraction of the primary reference covered at ≥1× and ≥3×
+(`frac_ref_ge1x`, `frac_ref_ge3x`), tier (A–D), the older estimated depth/breadth, and notes
+on what genome types can/cannot be assessed given the database used.
 
 ### Tier meanings
 
-Thresholds are genome-type-specific (mito/chloroplast/bacteria/nuclear each have their
-own values — bacteria in particular needs deeper coverage than mito/chloroplast since
-whole genomes are much larger). Tier order is A < B < C < D for filtering purposes
-(`--min-tier` accepts any of them), but **D is not "worse than C"** — it is a distinct,
-rarer category for exceptionally well-covered taxa (mostly bacteria in aDNA datasets):
+The tier is computed from the **exact base-level depth** of the taxon's primary reference
+(the accession most of its direct reads hit), using all of the taxon's directly assigned
+reads. It is display/export only; classification never reads it. Tier A requires at least
+80% of the reference sequence covered at ≥3× depth:
 
-| Tier | Criteria (mito / bacteria shown as examples — see `--threshold` below for the rest) | Interpretation |
-|------|----------|----------------|
-| A | ≥50 direct reads, ≥8 windows, stk ≤ 0.50 (mito) — or ≥200 reads, ≥30 windows, stk ≤ 0.30 (bacteria) | Strong candidate for assembly |
-| B | ≥15 reads, ≥3 windows (mito) — or ≥50 reads, ≥8 windows (bacteria) | Partial coverage — try assembly; may need enrichment |
-| C | Below B thresholds but has some direct reads | Low coverage — unlikely to assemble well |
-| D | Very high estimated depth (≥20× mito/chloroplast/bacteria, ≥30× nuclear) AND breadth (≥80% mito/chloroplast, ≥70% bacteria, ≥50% nuclear) | De novo assembly viable, not just reference-mapped — rare in aDNA, mostly seen in well-preserved bacterial genomes |
+| Tier | Criterion | Interpretation |
+|------|-----------|----------------|
+| A | ≥80% of the reference covered at ≥3× | Assembly candidate (reference-mapped assembly viable) |
+| B | ≥80% at ≥1×, or ≥50% at ≥3× (not A) | Partial — try assembly; may need enrichment or more data |
+| C | ≥50% at ≥1× (not A/B) | Low coverage — unlikely to assemble well |
+| D | <50% of the reference covered at ≥1× | Not a candidate |
+| ? | fewer than 10 direct reads, or no alignment coordinates | Coverage not evaluated |
 | COMPETITIVE | Two+ species in same genus, both Tier A/B, conflict_frac > 0.30 | Do not assemble independently — reads are ambiguous between species |
+
+The PDF coverage panel prints the tier on the last line of its header (for example
+`Assembly: Tier A (91% at ≥3×)` or `Assembly: not a candidate (3× coverage 0%)`) and its inset
+bars show the fraction of bases at ≥1×, ≥3× and ≥10× (red tick = the 80% criterion on the ≥3× bar).
+The GUI coverage panel computes the same line from the reads it loaded (at most 2000 per taxon);
+the Assembly tab and the PDF use all reads. The earlier read-count/window/stack-concentration
+estimate is kept as `legacy_tier` in the TSV for reference (`--threshold` only affects it).
 
 ### Filter and export
 

@@ -22,7 +22,9 @@ try:
 except ImportError:
     raise
 
+from .explainer_widgets import ExplainerButton   # W41a
 from .tree_graphics import _AUTH_TIER_COLORS
+from ..authenticity_spokes import TIER_SHORT as _TIER_SHORT, node_tier_short as _node_tier_short
 
 # ── taxonomy helpers ──────────────────────────────────────────────────────────
 
@@ -60,7 +62,7 @@ _RANK_TIERS: List[Tuple[str, Set[str]]] = [
 # swapped relative to every other tier-colour consumer in the GUI, so a
 # flagged taxon's row showed a neutral grey badge instead of red.
 _TIER_COLORS: Dict[int, "QColor"] = _AUTH_TIER_COLORS
-_TIER_BADGES: Dict[int, str] = {1: "★", 2: "●", 3: "◆", 4: "▲", 5: "○", 0: "✕"}
+_TIER_BADGES: Dict[int, str] = {1: "★", 2: "●", 3: "◆", 4: "▲", 5: "○", 6: "✕", 0: "✕"}   # 6 = flagged (c6), 0 = flagged (c5/legacy files)
 
 _C_BG    = "#131a28"
 _C_HDR   = "#192030"
@@ -70,12 +72,14 @@ _C_BDR   = "#2c3a4a"
 _MAX_PER_KINGDOM = 10
 _MAX_CHILDREN = 15  # per expanded parent -- keeps a single expand from dumping hundreds of rows
 
-_COL_HEADERS = ["Name", "Rank", "Reads", "T"]
+_COL_HEADERS = ["Name", "Rank", "Reads", "T"]   # "T" = evidence tier badge
 _COL_TOOLTIPS = [
     "Taxon name -- click a row to show it in the tree; expand to drill down.",
     "Taxonomic rank (species, genus, family, etc.).",
-    "Clade read count (hard_reads: this taxon plus all descendants).",
-    "Authenticity tier badge (Tier 1 highest -- Tier 0 rejected/flagged).",
+    "Clade read count: reads assigned to this taxon plus all of its descendants.",
+    "T = evidence tier badge (star 1, circle 2, diamond 3, triangle 4, hollow circle 5, cross 6): a yes/no tally of "
+    "evidence lines (tier 1 = every assessable line met, strongest; tier 6 = flagged; older files: 0 = flagged). Not an authenticity verdict; "
+    "see the spider chart's C and A. Sub-rows show assembly readiness A-D instead (a different scale).",
 ]
 
 
@@ -162,6 +166,7 @@ class TopTaxaPanel(QWidget):
         )
         self._search.textChanged.connect(self._on_search)
         search_row.addWidget(self._search, 1)
+        search_row.addWidget(ExplainerButton("toptaxa.table"))      # W41a
         outer.addLayout(search_row)
 
         # Scroll area contains kingdom sections
@@ -302,11 +307,13 @@ class TopTaxaPanel(QWidget):
         tree.header().setSectionResizeMode(2, QHeaderView.ResizeToContents)
         tree.header().setSectionResizeMode(3, QHeaderView.ResizeToContents)
         tree.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        # W55: this was bare declarations followed by a rule with a literal "}}" -> Qt: "Could not parse stylesheet"
+        # (the whole sheet, header styling included, was dropped).  Properly selector-scoped now.
         tree.setStyleSheet(
-            f"font-size: 8pt; color: {_C_TEXT}; background: {_C_BG}; "
-            f"alternate-background-color: {_C_HDR}; border: none;"
+            f"QTreeWidget {{ font-size: 8pt; color: {_C_TEXT}; background: {_C_BG}; "
+            f"alternate-background-color: {_C_HDR}; border: none; }} "
             f"QHeaderView::section {{ background: {_C_HDR}; color: {_C_DIM}; "
-            "font-size: 7pt; border: none; padding: 2px; }}"
+            "font-size: 7pt; border: none; padding: 2px; }"
         )
         tree.setUniformRowHeights(True)
 
@@ -348,7 +355,12 @@ class TopTaxaPanel(QWidget):
         item.setText(3, badge)
         item.setForeground(3, QBrush(QColor(tcol)))
         item.setTextAlignment(3, Qt.AlignCenter)
-        item.setToolTip(3, f"Tier {tier}" if tier is not None else "No tier")
+        try:   # W41b: the node's own scheme wording + the reason (cap / unmet line); blank rows say 'blank control (not graded)'
+            _short = _node_tier_short(dict(m, authenticity_tier=tier), None) if tier is not None else ""
+        except Exception:
+            _short = _TIER_SHORT.get(tier, "") if tier is not None else ""
+        item.setToolTip(3, (f"Evidence tier {tier}: {_short}" if tier is not None
+                            else "No evidence tier recorded"))
 
     # ── expand / drill-down ──────────────────────────────────────────────────
 
@@ -416,7 +428,7 @@ class TopTaxaPanel(QWidget):
             child = QTreeWidgetItem()
             child.setText(0, f"↳ {level_name.title()}: {cand.taxon_name}")
             child.setToolTip(
-                0, f"Assembly tier {cand.tier} · est. depth {cand.est_depth:.1f}× · "
+                0, f"Assembly readiness {cand.tier} · est. depth {cand.est_depth:.1f}× · "
                    f"est. breadth {cand.est_breadth_pct:.0f}%",
             )
             child.setData(0, Qt.UserRole, cand.taxon_id)
@@ -427,7 +439,7 @@ class TopTaxaPanel(QWidget):
             child.setText(3, cand.tier)
             child.setForeground(3, QBrush(QColor(_ASM_TIER_COLORS.get(cand.tier, "#aaaaaa"))))
             child.setTextAlignment(3, Qt.AlignCenter)
-            child.setToolTip(3, f"Assembly-readiness tier {cand.tier}")
+            child.setToolTip(3, f"Assembly readiness {cand.tier} (A-D: how ready the taxon's reads are for genome assembly; not the evidence tier)")
             item.addChild(child)
         if not added:
             item.addChild(QTreeWidgetItem(["No genus/family assembly-readiness data for this lineage"]))

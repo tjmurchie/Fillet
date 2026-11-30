@@ -27,6 +27,13 @@ Key functions:
   write_read2tax()         — per-read assignment TSV (read_id → taxon + posterior)
   write_krona_like()       — lineage-count TSV (not real Krona XML)
 
+FINAL calls (w16): read2tax and lineage counts hold the FINAL (taxon-gated,
+rolled-up) call per read -- the same resolution as
+<sample>.FINAL_read_classifications.tsv -- not the raw pre-gate assignment.
+Per-sample copies are named <sample>.read2tax.tsv / <sample>.lineage_counts.tsv;
+the batch-root fillet_read2tax.tsv / fillet_lineage_counts.tsv are rebuilt from
+them. The MetaMerge tables (metamerge_input, megan_counts, damage) are unchanged.
+
 Note: the primary *.taxon_summary.tsv/*.read_assignments.tsv outputs are NOT
 written here — cmd_classify (cli.py) writes those directly via
 relic_lca.summaries_to_rows()/assignments_to_rows() + io.write_tsv(). The
@@ -42,6 +49,7 @@ from pathlib import Path
 from typing import Dict, Iterable, Iterator, List, Optional, Sequence, Set, Tuple
 import contextlib
 import csv
+import math
 import os
 import tempfile
 import threading
@@ -226,7 +234,40 @@ def _metamerge_rows(summaries: List[TaxonSummary]) -> List[list]:
     return [[getattr(s, k) for k in _METAMERGE_FIELDS] for s in summaries]
 
 
+_HOLI_MIN_OBS = 20          # terminal reference-C/G observations needed for a significance score
+
+
+def _holi_significance(s: TaxonSummary) -> Optional[float]:
+    """One-sided Z-like score of the terminal damage excess over the interior background:
+    per terminus (rate - interior rate) / sqrt(p0 (1 - p0) / n) (normal approximation, p0 floored
+    at 0.002), combined over the stored termini by Stouffer's method and clipped at 0. None when the
+    summary carries fewer than _HOLI_MIN_OBS terminal observations (older files: not measurable)."""
+    zs = []
+    for rate, n, bg in (
+        (getattr(s, "terminus_ct_5p", 0.0), getattr(s, "terminus_ct_n", 0), getattr(s, "interior_ct_rate", 0.0)),
+        (getattr(s, "terminus_ga_3p", 0.0), getattr(s, "terminus_ga_n", 0), getattr(s, "interior_ga_rate", 0.0)),
+    ):
+        n = float(n or 0)
+        if n <= 0:
+            continue
+        p0 = min(max(float(bg or 0.0), 0.002), 0.998)
+        zs.append((float(rate or 0.0) - float(bg or 0.0)) / math.sqrt(p0 * (1.0 - p0) / n))
+    if not zs or (float(getattr(s, "terminus_ct_n", 0) or 0) + float(getattr(s, "terminus_ga_n", 0) or 0)) < _HOLI_MIN_OBS:
+        return None
+    return round(max(0.0, sum(zs) / math.sqrt(len(zs))), 3)
+
+
 def _holi_rows(summaries: List[TaxonSummary], taxonomy: Optional[Taxonomy]) -> List[list]:
+    # Column semantics (W23; the 11 columns are kept for MetaMerge / metaDMG-style readers):
+    #   damage        = mean per-read damage score (fraction 0-1; DILUTED, about 0.6-0.85x the pooled
+    #                   terminal rate) -- NOT a metaDMG amplitude.
+    #   significance  = one-sided Z-like score of the terminal excess over the interior background
+    #                   (see _holi_significance); EMPTY when the terminal counts are not stored.
+    #   rho_Ac        = not computed by Fillet: EMPTY (it used to be a constant 0.0).
+    #   MAP_valid     = True only when the significance-gated terminal damage peak
+    #                   (max_terminus_ct_5p / max_terminus_ga_3p: exact binomial, Sidak-corrected) is
+    #                   non-zero, i.e. damage was detected; it used to be (damage > 0), True for
+    #                   every row, including an undamaged library.
     rows = []
     for s in summaries:
         if s.taxid == "0":
@@ -235,26 +276,63 @@ def _holi_rows(summaries: List[TaxonSummary], taxonomy: Optional[Taxonomy]) -> L
             tax_path = ";".join(taxonomy.name(t) for t in taxonomy.lineage(s.taxid))
         else:
             tax_path = ""
+        sig = _holi_significance(s)
+        peak = (float(getattr(s, "max_terminus_ct_5p", 0.0) or 0.0) > 0
+                or float(getattr(s, "max_terminus_ga_3p", 0.0) or 0.0) > 0)
         rows.append([
             s.sample_id, s.taxid, s.name, s.rank, tax_path, s.cumulative_hard_reads,
-            s.evidence_reads, round(s.mean_damage_score, 6), 0.0, 0.0, s.mean_damage_score > 0,
+            s.evidence_reads, round(s.mean_damage_score, 6), "" if sig is None else sig, "", peak,
         ])
     return rows
 
 
-def _read2tax_rows(assignments: List[ReadAssignment]) -> List[list]:
+def _read2tax_rows(
+    assignments: List[ReadAssignment],
+    filter_removal_log: Optional[Dict[Tuple[str, str], str]] = None,
+    taxonomy: Optional[Taxonomy] = None,
+) -> List[list]:
+    """One row per assigned read. With *filter_removal_log* + *taxonomy* these
+    are the FINAL calls (taxon-level gates applied, a filtered taxon rolled up
+    to its nearest surviving ancestor -- the same resolution as
+    ``<sample>.FINAL_read_classifications.tsv``); reads with no final taxon
+    are left out. Without them (legacy callers) the raw assignment is used."""
+    if filter_removal_log is not None and taxonomy is not None:
+        from .read_fate import resolve_final_read_taxa
+        assignments = list(assignments)
+        cache = resolve_final_read_taxa(assignments, filter_removal_log, taxonomy)
+        rows = []
+        for a in assignments:
+            final_taxid, _was = cache[(a.sample_id, a.assigned_taxid)]
+            if not final_taxid or final_taxid == "0":
+                continue
+            rows.append([a.read_id, a.sample_id, final_taxid, taxonomy.name(final_taxid),
+                         taxonomy.rank(final_taxid), f"{a.posterior:.6g}", a.status])
+        return rows
     return [
         [a.read_id, a.sample_id, a.assigned_taxid, a.assigned_name, a.assigned_rank, f"{a.posterior:.6g}", a.status]
         for a in assignments if a.assigned_taxid != "0"
     ]
 
 
-def _lineage_rows(assignments: List[ReadAssignment], taxonomy: Taxonomy) -> List[list]:
+def _lineage_rows(
+    assignments: List[ReadAssignment], taxonomy: Taxonomy,
+    filter_removal_log: Optional[Dict[Tuple[str, str], str]] = None,
+) -> List[list]:
+    """Posterior-weighted lineage counts; FINAL (rolled-up) calls when
+    *filter_removal_log* is given, raw assignments otherwise."""
+    cache = None
+    if filter_removal_log is not None:
+        from .read_fate import resolve_final_read_taxa
+        assignments = list(assignments)
+        cache = resolve_final_read_taxa(assignments, filter_removal_log, taxonomy)
     counts: Dict[tuple, float] = {}
     for a in assignments:
-        if a.assigned_taxid == "0":
+        taxid = a.assigned_taxid
+        if cache is not None:
+            taxid = cache[(a.sample_id, a.assigned_taxid)][0]
+        if not taxid or taxid == "0":
             continue
-        lineage = tuple(taxonomy.name(t) for t in taxonomy.lineage(a.assigned_taxid))
+        lineage = tuple(taxonomy.name(t) for t in taxonomy.lineage(taxid))
         counts[(a.sample_id, lineage)] = counts.get((a.sample_id, lineage), 0.0) + a.posterior
     return [
         [sample, f"{w:.6g}", ";".join(lin)]
@@ -383,10 +461,14 @@ def write_holi_compat(
       sample, tax_id, tax_name, tax_rank, tax_path, N_reads, N_alignments,
       damage, significance, rho_Ac, MAP_valid
 
-    significance and rho_Ac are not computed by Fillet (those come from
-    metaDMG's Bayesian C→T model); they are written as 0.0 here so the
-    file is structurally valid.  MetaMerge will treat records with
-    significance=0 as damage-unsupported unless damage itself is non-zero.
+    The columns are kept for compatibility but are NOT metaDMG's quantities (W23):
+      damage       mean per-read damage score, fraction 0-1 (diluted, about 0.6-0.85x the pooled
+                   first/last-5-position terminal rate); not an amplitude.
+      significance one-sided Z-like score of the terminal excess over the interior background
+                   (Fillet's own, not metaDMG's); empty when the terminal counts are not stored.
+      rho_Ac       not computed by Fillet: empty.
+      MAP_valid    True only when the significance-gated terminal damage peak is non-zero (damage
+                   detected); False for an undamaged library or when nothing was measurable.
     """
     outdir = Path(outdir)
     outdir.mkdir(parents=True, exist_ok=True)
@@ -396,26 +478,49 @@ def write_holi_compat(
 
 def write_read2tax(
     outdir: str | Path, assignments: List[ReadAssignment], sample_ids: Optional[Iterable[str]] = None,
+    filter_removal_log: Optional[Dict[Tuple[str, str], str]] = None,
+    taxonomy: Optional[Taxonomy] = None,
 ) -> None:
+    """Per-read taxon table (read_id, sample_id, taxid, scientific_name, rank,
+    posterior, status). Pass *filter_removal_log* and *taxonomy* to write the
+    FINAL (gated, rolled-up) calls; without them the raw assignment is written."""
     outdir = Path(outdir)
     outdir.mkdir(parents=True, exist_ok=True)
-    _merge_write_rows(outdir / READ2TAX_FILE, _READ2TAX_FIELDS, _read2tax_rows(assignments),
+    _merge_write_rows(outdir / READ2TAX_FILE, _READ2TAX_FIELDS,
+                      _read2tax_rows(assignments, filter_removal_log, taxonomy),
                       "sample_id", sample_ids)
 
 
 def write_krona_like(
     outdir: str | Path, assignments: List[ReadAssignment], taxonomy: Taxonomy,
     sample_ids: Optional[Iterable[str]] = None,
+    filter_removal_log: Optional[Dict[Tuple[str, str], str]] = None,
 ) -> None:
     """Write a simple lineage table that many visualization tools can consume.
 
     Not a real Krona XML writer; intentionally a minimal lineage TSV for downstream
-    custom plotting or possible Krona import.
+    custom plotting or possible Krona import. With *filter_removal_log* the
+    counts are of FINAL (gated, rolled-up) calls, else of raw assignments.
     """
     outdir = Path(outdir)
     outdir.mkdir(parents=True, exist_ok=True)
-    _merge_write_rows(outdir / LINEAGE_FILE, _LINEAGE_FIELDS, _lineage_rows(assignments, taxonomy),
+    _merge_write_rows(outdir / LINEAGE_FILE, _LINEAGE_FIELDS,
+                      _lineage_rows(assignments, taxonomy, filter_removal_log),
                       "sample_id", sample_ids)
+
+
+def sample_export_name(kind_file: str, prefix: str) -> str:
+    """Per-sample, sample-prefixed name of the read2tax / lineage-count file
+    (``<prefix>.read2tax.tsv`` / ``<prefix>.lineage_counts.tsv``); every other
+    export keeps its ``fillet_*`` name."""
+    if kind_file == READ2TAX_FILE:
+        return f"{prefix}.read2tax.tsv"
+    if kind_file == LINEAGE_FILE:
+        return f"{prefix}.lineage_counts.tsv"
+    return kind_file
+
+
+_PER_SAMPLE_GLOB = {READ2TAX_FILE: "*.read2tax.tsv", LINEAGE_FILE: "*.lineage_counts.tsv"}
 
 
 def write_sample_exports(
@@ -425,8 +530,15 @@ def write_sample_exports(
     assignments: List[ReadAssignment],
     taxonomy: Taxonomy,
     lock_dir: Optional[str | Path] = None,
+    filter_removal_log: Optional[Dict[Tuple[str, str], str]] = None,
+    prefix: Optional[str] = None,
 ) -> None:
     """Write this run's five exports into its own per-sample folder.
+
+    read2tax and lineage counts are FINAL calls (gated/rolled-up via
+    resolve_final_read_taxa) and are named ``<prefix>.read2tax.tsv`` /
+    ``<prefix>.lineage_counts.tsv`` (*prefix* defaults to the first sample id);
+    *filter_removal_log* None means no taxon was filtered.
 
     Used by pipeline runs, where many samples share one top-level folder:
     each sample's files live in its own subfolder (nothing shared is
@@ -438,15 +550,17 @@ def write_sample_exports(
     sample_dir = Path(sample_dir)
     sample_dir.mkdir(parents=True, exist_ok=True)
     ids = [str(s) for s in sample_ids]
+    prefix = prefix or (ids[0] if ids else sample_dir.name)
+    flog = filter_removal_log if filter_removal_log is not None else {}
     rows_by_file = {
         METAMERGE_FILE: _metamerge_rows(summaries),
         HOLI_FILE: _holi_rows(summaries, taxonomy),
-        READ2TAX_FILE: _read2tax_rows(assignments),
-        LINEAGE_FILE: _lineage_rows(assignments, taxonomy),
+        READ2TAX_FILE: _read2tax_rows(assignments, flog, taxonomy),
+        LINEAGE_FILE: _lineage_rows(assignments, taxonomy, flog),
     }
     with exports_lock(lock_dir or sample_dir):
         for name, header, _col, delimiter in _ROW_EXPORTS:
-            with _atomic_text_writer(sample_dir / name) as fh:
+            with _atomic_text_writer(sample_dir / sample_export_name(name, prefix)) as fh:
                 writer = csv.writer(fh, delimiter=delimiter)
                 writer.writerow(header)
                 writer.writerows(rows_by_file[name])
@@ -500,12 +614,18 @@ def rebuild_combined_exports(outdir: str | Path, samples_root: Optional[str | Pa
                         if row.get(sample_col) not in covered:
                             writer.writerow(ordered)
                 for d, ids in dirs:
-                    src = d / name
-                    if not src.exists():
-                        continue
-                    for row, ordered in _iter_rows_as(src, header, delimiter):
-                        if row.get(sample_col) in ids:
-                            writer.writerow(ordered)
+                    srcs = [d / name]
+                    pat = _PER_SAMPLE_GLOB.get(name)
+                    if pat:  # sample-prefixed per-sample file; legacy name as fallback
+                        found = sorted(p for p in d.glob(pat) if p.is_file())
+                        if found:
+                            srcs = found
+                    for src in srcs:
+                        if not src.exists():
+                            continue
+                        for row, ordered in _iter_rows_as(src, header, delimiter):
+                            if row.get(sample_col) in ids:
+                                writer.writerow(ordered)
         target = outdir / MEGAN_FILE
         if dirs or target.exists():
             matrix = _MeganMatrix()

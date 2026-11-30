@@ -18,6 +18,8 @@ from qtpy.QtWidgets import (
 from qtpy.QtCore import Qt, QThread, Signal
 from qtpy.QtGui import QColor, QFont
 
+from .explainer_widgets import ExplainerButton, attach_explainer   # W41a
+
 # Fate color coding -- keys must match the REAL ReadFateLine.fate strings
 # read_fate.py's _build_report() actually produces (grepped every _line(...)
 # call there). The previous key set ("em_demoted", "lca_broad", "rank_capped",
@@ -64,8 +66,8 @@ _COLUMNS = [
 _COLUMN_TOOLTIPS: Dict[str, str] = {
     "Stage": "Which pipeline stage this row belongs to: preprocessing, screening, "
              "or classification (RELIC-LCA).",
-    "Fate": "The exact internal fate code this read count was tallied under "
-            "(matches read_fate.py's per-line fate strings).",
+    "Fate": "Short name of what happened to these reads at this stage (for example assigned, "
+            "unclassified or dropped). The Label column describes it in words.",
     "Label": "Human-readable description of this fate.",
     "Reads": "Number of reads that ended up with this fate at this stage.",
     "% of input": "This row's read count as a percentage of the TOTAL reads "
@@ -109,6 +111,8 @@ class ReadFatePanel(QWidget):
         self._samples: List[str] = []
         self._reports = []
         self._worker: Optional[_LoadWorker] = None
+        from .load_guard import LoadSlot
+        self._slot = LoadSlot()  # W56
         self._build_ui()
 
     # ── Public API ────────────────────────────────────────────────────────────
@@ -155,6 +159,7 @@ class ReadFatePanel(QWidget):
         self._refresh_btn.setToolTip("Reload read-fate accounting from the database.")
         self._refresh_btn.clicked.connect(self._refresh)
         filter_row.addWidget(self._refresh_btn)
+        filter_row.addWidget(ExplainerButton("readfate.funnel"))      # W41a
 
         filter_row.addStretch()
 
@@ -167,10 +172,9 @@ class ReadFatePanel(QWidget):
         self._ledger_btn = QPushButton("Open Ledger…")
         self._ledger_btn.setFixedWidth(100)
         self._ledger_btn.setToolTip(
-            "Per-read drill-down into this sample's read-fate ledger, keyed on "
-            "ledger_key/read_id. Build one first via --read-ledger on fillet "
-            "metagenome/batch, or `fillet read-fate --rebuild-ledger` for an "
-            "already-completed run."
+            "Per-read drill-down into this sample's read ledger: one line per read saying what "
+            "happened to it. Build one first with the --read-ledger option of the metagenome or batch "
+            "command, or with `fillet read-fate --rebuild-ledger` for a run that has already finished."
         )
         self._ledger_btn.clicked.connect(self._open_ledger)
         filter_row.addWidget(self._ledger_btn)
@@ -225,6 +229,7 @@ class ReadFatePanel(QWidget):
                     item.setToolTip(tip)
         self._table.horizontalHeader().setSectionResizeMode(QHeaderView.Interactive)
         self._table.horizontalHeader().setStretchLastSection(True)
+        attach_explainer(self._table.horizontalHeader(), "readfate.fates")      # W41a: F1 on the header
         self._table.setSelectionBehavior(QTableWidget.SelectRows)
         self._table.setEditTriggers(QTableWidget.NoEditTriggers)
         self._table.setAlternatingRowColors(True)
@@ -259,21 +264,31 @@ class ReadFatePanel(QWidget):
     def _refresh(self) -> None:
         if not self._db_path:
             return
-        if self._worker and self._worker.isRunning():
-            return
-
+        # W56: Refresh always restarts (an older in-flight load is superseded
+        # by token; its late result is ignored) -- no silent early-return.
         sample_text = self._sample_combo.currentText()
         sample_id = None if sample_text == "All samples" else sample_text
 
         self._status_lbl.setText("Loading…")
-        self._refresh_btn.setEnabled(False)
+        self._refresh_btn.setEnabled(True)
         self.load_started.emit()
 
-        self._worker = _LoadWorker(self._db_path, sample_id)
-        self._worker.finished.connect(self._on_loaded)
-        self._worker.start()
+        worker = _LoadWorker(self._db_path, sample_id)
+        self._worker = worker
+        token = self._slot.begin(worker)
+        worker.finished.connect(
+            lambda reports, error, _t=token, _w=worker: self._on_loaded(reports, error, _t, _w))
+        worker.start()
 
-    def _on_loaded(self, reports: list, error: str) -> None:
+    def shutdown(self) -> None:
+        self._slot.cancel_all()
+        self._slot.wait_all(3000)
+
+    def _on_loaded(self, reports: list, error: str, token=None, worker=None) -> None:
+        if worker is not None:
+            self._slot.release(worker)
+        if token is not None and not self._slot.is_current(token):
+            return  # superseded load: newest one owns the UI state
         self._refresh_btn.setEnabled(True)
         self.load_finished.emit()
         if error:

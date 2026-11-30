@@ -6894,8 +6894,11 @@ def test_summarize_authenticity_tier2():
     # windows_rank_promote_threshold explicitly disabled (default 1.2) -- reads sit in a
     # single window (mean_windows_per_ref=1.0) and this test is specifically about
     # authenticity-tier evidence-line counting, not soft rank promotion.
+    # W11: this test pins the LEGACY 7-line definition (selectable with tier_scheme="legacy";
+    # the new default "c5" is tested in tests/test_evidence_tier_c5.py).
     rows = summarize_assignments(tax, assignments,
-                                 config={"summary": {"min_direct_reads_for_output": 1,
+                                 config={"authenticity": {"tier_scheme": "legacy"},
+                                         "summary": {"min_direct_reads_for_output": 1,
                                                       "windows_rank_promote_threshold": 0.0}})
     row = next(r for r in rows if r.taxid == "9")
     assert row.authenticity_tier == 2
@@ -6927,9 +6930,12 @@ def test_authenticity_tier_blocked_from_tier1_by_stacking_warning():
     # point is to check that the OTHER stacking-detection path (stacked_locus_warning, an
     # existing row.flags entry) blocks Tier 1, not to have soft rank promotion pre-emptively
     # zero/remove the row before that logic even runs.
+    # W11: pins the LEGACY definition (tier_scheme="legacy"); c5 stacking behaviour is tested
+    # in tests/test_evidence_tier_c5.py (a stacking warning is one extra unmet line there).
     rows = summarize_assignments(
         tax, reads,
-        config={"summary": {"min_direct_reads_for_output": 1,
+        config={"authenticity": {"tier_scheme": "legacy"},
+                "summary": {"min_direct_reads_for_output": 1,
                              "windows_rank_promote_threshold": 0.0}},
         palynology_taxa={"Bison bison"},
     )
@@ -6966,9 +6972,11 @@ def test_authenticity_tier1_reachable_at_exact_evidence_and_damage_boundary():
             subject_id="REF_A", sstart=i * 500 + 1, send=i * 500 + 50, slen=5000)
         for i in range(5)
     ]
+    # W11: pins the LEGACY definition (n>=4 lines and damage>=0.05 boundaries), tier_scheme="legacy".
     rows = summarize_assignments(
         tax, reads,
-        config={"summary": {"min_direct_reads_for_output": 1}},
+        config={"authenticity": {"tier_scheme": "legacy"},
+                "summary": {"min_direct_reads_for_output": 1}},
         palynology_taxa={"Bison bison"},
     )
     row = next(r for r in rows if r.taxid == "9")

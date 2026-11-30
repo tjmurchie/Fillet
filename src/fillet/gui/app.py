@@ -148,6 +148,13 @@ def main(db_path: str | None = None) -> int:
         sys.__excepthook__(exc_type, exc_value, exc_tb)
 
     sys.excepthook = _excepthook
+    # W60: the rate-limited, non-modal handler (also threading.excepthook + faulthandler) supersedes the modal one
+    # above (it also logs to the session log).
+    try:
+        from . import crash_safety as _cs
+        _cs.install()
+    except Exception:
+        sys.excepthook = _excepthook
     # Belt-and-suspenders: also apply filter rules after app creation
     try:
         from qtpy.QtCore import QLoggingCategory
@@ -182,7 +189,8 @@ def main(db_path: str | None = None) -> int:
 
     # Apply saved theme + tree style before creating the window
     settings = QSettings("TackleBox", "Fillet")
-    saved_theme = settings.value("display/theme", "Dark Navy")
+    from .main_window import DEFAULT_THEME
+    saved_theme = settings.value("display/theme", DEFAULT_THEME)
     apply_theme(saved_theme)
     saved_tree_style = settings.value("display/treeStyle", "Auto (match theme)")
     apply_tree_style(saved_tree_style, saved_theme)
@@ -198,7 +206,8 @@ def main(db_path: str | None = None) -> int:
     if not logo_path.exists():
         logo_path = Path(__file__).parent / "resources" / "logo.png"
     if logo_path.exists():
-        app.setWindowIcon(QIcon(str(logo_path)))
+        from .app_icon import skull_icon as _skull_icon  # W42 multi-size icon
+        app.setWindowIcon(_skull_icon())
 
     # ── Splash screen ────────────────────────────────────────────────────────
     # We use a plain QLabel frameless window rather than QSplashScreen.

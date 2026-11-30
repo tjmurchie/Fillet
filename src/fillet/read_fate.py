@@ -96,10 +96,21 @@ FATE_LABELS: Dict[str, str] = {
     "unclassified_rank_capped": "Unclassified: above rank cap",
     "unclassified_other":       "Unclassified: other / chimera",
     "contamination_flagged":    "Marked as contaminant",
-    # Post-classification: read was assigned, but its taxon was later removed by
-    # a hard taxon-level filter in summarize_assignments() (see filter_removals
-    # table / relic_lca.summarize_assignments(filter_removal_log=...)).
-    "excluded_by_filter":       "Assigned, but taxon later excluded by a filter",
+    # Post-classification: the read's raw taxon was removed by a hard taxon-level
+    # filter in summarize_assignments() (composite authenticity / stacking; see
+    # filter_removals table / relic_lca.summarize_assignments(
+    # filter_removal_log=...)). The read is NOT lost: final_classifications.tsv
+    # (final_classification_rows / resolve_final_read_taxa) rolls it up to the
+    # nearest surviving ancestor, so it is classified at a HIGHER rank and the
+    # scorer counts it as classified. LEGACY KEY: `excluded_by_filter` is the
+    # persisted/DB name of this bucket (kept for compatibility with existing
+    # .fillet files, the GUI panel and per-read lookups); `assigned_rolled_up`
+    # is its truthful alias and the read-fate ledger's final_fate value. Both
+    # are summed into totals["rolled_up"]/totals["assigned"] below. (The one
+    # genuine loss -- no surviving ancestor at all -- is distinguished only by
+    # the ledger's final_fate="excluded_by_filter".)
+    "excluded_by_filter":       "Classified at higher rank (taxon filtered; rolled up to ancestor)",
+    "assigned_rolled_up":       "Classified at higher rank (taxon filtered; rolled up to ancestor)",
 }
 
 # Map from read_assignment.status → fate key
@@ -328,21 +339,17 @@ def format_fate_table(
             )
         return "\n".join(rows)
 
-    # Human-readable table
-    lines = []
-    W = 70
-    lines.append("╔" + "═" * W + "╗")
-    title = f"  Read Fate Report — {report.sample_id}"
-    lines.append("║" + title.ljust(W) + "║")
-    lines.append("╠" + "═" * W + "╣")
+    # Human-readable table. Body lines are built first so the box width can
+    # adapt to the longest one (a fixed 70-char box used to clip lines such as
+    # "(0.0% of i"); only warnings are wrapped, never truncated.
+    import textwrap as _tw
 
+    body_lines: List[Tuple[str, str]] = []  # (kind, text): "hdr" | "row"
     current_stage = None
     for ln in report.lines:
         if ln.stage != current_stage:
             current_stage = ln.stage
-            hdr = f"  ── {ln.stage.replace('_', ' ').title()} " + "─" * max(2, W - len(ln.stage) - 7)
-            lines.append("║" + hdr[:W].ljust(W) + "║")
-
+            body_lines.append(("hdr", f"  ── {ln.stage.replace('_', ' ').title()} "))
         if ln.count < 0:
             # Info line (e.g. pct or taxid count)
             body = f"    {ln.label:<38}  {ln.note}"
@@ -355,14 +362,14 @@ def format_fate_table(
             body += ")"
             if ln.note:
                 body += f"  ⚠ {ln.note}"
+        body_lines.append(("row", body))
 
-        lines.append("║" + body[:W].ljust(W) + "║")
-
-    lines.append("╠" + "═" * W + "╣")
     # Totals
     inp = report.totals.get("input", 0)
     assigned = report.totals.get("assigned", 0)
+    rolled_up = report.totals.get("rolled_up", 0)
     novel = report.totals.get("novel", 0)
+    no_hit_total = report.totals.get("unclassified_no_hits", 0) + report.totals.get("no_alignments", 0)
     # inp is legitimately 0 when no raw input-read count is available (e.g.
     # source="classify_only", no pipeline_summary.json found) -- computing a
     # percentage against a max(1, inp) floor in that case produces a
@@ -371,22 +378,42 @@ def format_fate_table(
     if inp > 0:
         pct_a_str = f"{100 * assigned / inp:.1f}% of input"
         pct_n_str = f"{100 * novel / inp:.1f}% of input"
+        pct_h_str = f"{100 * no_hit_total / inp:.1f}% of input"
     else:
-        pct_a_str = "N/A -- no input-read count available"
-        pct_n_str = "N/A -- no input-read count available"
-    for txt in [
-        f"  FINAL ASSIGNED:  {assigned:>12,}  ({pct_a_str})",
-        f"  NOVEL / UNKNOWN: {novel:>12,}  ({pct_n_str})  [aligned but unclassified]",
-    ]:
-        lines.append("║" + txt[:W].ljust(W) + "║")
+        pct_a_str = pct_n_str = pct_h_str = "N/A -- no input-read count available"
+    roll_note = f"  [incl. {rolled_up:,} rolled up to a higher-rank ancestor]" if rolled_up else ""
+    total_lines = [
+        f"  FINAL ASSIGNED:  {assigned:>12,}  ({pct_a_str}){roll_note}",
+        f"  NOVEL / UNKNOWN: {novel:>12,}  ({pct_n_str})  [aligned, but EM-demoted / LCA too broad / rank-capped / other]",
+    ]
+    if no_hit_total:
+        total_lines.append(
+            f"  NO HITS / NOT ALIGNED: {no_hit_total:>6,}  ({pct_h_str})  [no candidate hits or no alignment]"
+        )
+
+    W = min(120, max([70] + [len(t) + 1 for _, t in body_lines] + [len(t) + 1 for t in total_lines]))
+    out: List[str] = ["╔" + "═" * W + "╗"]
+    title = f"  Read Fate Report — {report.sample_id}"
+    out.append("║" + title.ljust(W)[:W] + "║")
+    out.append("╠" + "═" * W + "╣")
+    for kind, text in body_lines:
+        if kind == "hdr":
+            text = text + "─" * max(2, W - len(text))
+        out.append("║" + text.ljust(W)[:W] + "║")
+    out.append("╠" + "═" * W + "╣")
+    for txt in total_lines:
+        out.append("║" + txt.ljust(W)[:W] + "║")
 
     if report.warnings:
-        lines.append("╠" + "─" * W + "╣")
+        out.append("╠" + "─" * W + "╣")
         for w in report.warnings:
-            lines.append("║" + f"  ⚠ {w}"[:W].ljust(W) + "║")
+            wrapped = _tw.wrap(w, width=W - 6) or [""]
+            for i, chunk in enumerate(wrapped):
+                prefix = "  ⚠ " if i == 0 else "    "
+                out.append("║" + f"{prefix}{chunk}".ljust(W)[:W] + "║")
 
-    lines.append("╚" + "═" * W + "╝")
-    return "\n".join(lines)
+    out.append("╚" + "═" * W + "╝")
+    return "\n".join(out)
 
 
 # ── Per-read lookup / bulk export ───────────────────────────────────────────────
@@ -666,11 +693,14 @@ def export_final_classifications(
     output_path: str | Path,
     taxonomy: Taxonomy,
     sample_id: Optional[str] = None,
+    all_caps: bool = False,
 ) -> int:
     """Build the final-classification TSV directly from an existing ``.fillet``
     SQLite database + its persisted ``filter_removals`` table -- the
     retroactive path for re-scoring already-completed runs (no reclassification
-    needed). Returns the row count written.
+    needed). Returns the row count written. ``all_caps=True`` writes the
+    FINAL_TAXID/FINAL_NAME/FINAL_RANK header used by the auto-generated
+    ``<sample>.FINAL_read_classifications.tsv`` (default keeps the legacy header).
     """
     db_path = Path(db_path)
     output_path = Path(output_path)
@@ -707,15 +737,16 @@ def export_final_classifications(
 
         rows = [dict(r) for r in con.execute(query, params)]
         final_rows = final_classification_rows(rows, filter_removal_log, taxonomy)
+        if all_caps:
+            from .io import final_rows_all_caps
+            final_rows = list(final_rows_all_caps(final_rows))
 
         n = 0
         with output_path.open("w", newline="", encoding="utf-8") as fh:
             writer = csv.writer(fh, delimiter="\t")
-            fieldnames = list(final_rows[0].keys()) if final_rows else [
-                "read_id", "sample_id", "raw_assigned_taxid", "raw_assigned_name",
-                "raw_assigned_rank", "final_taxid", "final_name", "final_rank",
-                "was_filtered", "filter_reason", "posterior", "entropy", "damage_score",
-            ]
+            from .io import FINAL_CLASSIFICATION_FIELDS, LEGACY_FINAL_CLASSIFICATION_FIELDS
+            fieldnames = list(final_rows[0].keys()) if final_rows else list(
+                FINAL_CLASSIFICATION_FIELDS if all_caps else LEGACY_FINAL_CLASSIFICATION_FIELDS)
             writer.writerow(fieldnames)
             for row in final_rows:
                 writer.writerow([row[f] for f in fieldnames])
@@ -1059,9 +1090,11 @@ def _build_report(sample_id: str, counts: Dict[str, int], source: str) -> ReadFa
     # this. Either way, both this whitelist and _load_fate_from_assignments()
     # need excluded_by_filter, and both now produce it.
     classify_fates = [
-        "assigned", "unclassified_no_hits", "unclassified_em_demoted",
+        "assigned", "excluded_by_filter", "assigned_rolled_up",
+        "contamination_flagged",
+        "no_alignments", "unclassified_no_hits", "unclassified_em_demoted",
         "unclassified_lca_broad", "unclassified_rank_capped",
-        "unclassified_other", "contamination_flagged", "excluded_by_filter",
+        "unclassified_other",
     ]
     classify_total = sum(counts.get(f, 0) for f in classify_fates)
     if classify_total > 0:
@@ -1071,14 +1104,33 @@ def _build_report(sample_id: str, counts: Dict[str, int], source: str) -> ReadFa
                 _line("classification", fate, n, classify_total)
 
     # ── Totals ─────────────────────────────────────────────────────────────────
-    assigned = counts.get("assigned", 0)
+    # "assigned" is the FINAL classified count: reads assigned a taxon that
+    # survived the taxon-level filters PLUS reads whose filtered taxon was
+    # rolled up to a surviving ancestor (they are classified, at a higher
+    # rank -- final_classifications.tsv and the scorer count them). "novel"
+    # is strictly aligned-but-unclassified reads (EM-demoted, LCA-too-broad,
+    # rank-capped, other); reads with no candidate hits/no alignment and
+    # contaminant-flagged reads are reported separately, never as "novel".
+    assigned_raw = counts.get("assigned", 0)
+    rolled_up = counts.get("excluded_by_filter", 0) + counts.get("assigned_rolled_up", 0)
+    contam = counts.get("contamination_flagged", 0)
     no_hits = counts.get("unclassified_no_hits", 0)
-    novel = classify_total - assigned - no_hits  # aligned but couldn't classify
+    no_aln = counts.get("no_alignments", 0)
+    novel = sum(counts.get(f, 0) for f in (
+        "unclassified_em_demoted", "unclassified_lca_broad",
+        "unclassified_rank_capped", "unclassified_other",
+    ))
     report.totals = {
         "input": inp,
         "passed_preprocessing": passed_prep,
-        "assigned": assigned,
-        "unclassified_total": classify_total - assigned,
+        "classify_total": classify_total,
+        "assigned": assigned_raw + rolled_up,
+        "assigned_raw": assigned_raw,
+        "rolled_up": rolled_up,
+        "contaminant_flagged": contam,
+        "no_alignments": no_aln,
+        "unclassified_no_hits": no_hits,
+        "unclassified_total": no_hits + no_aln + novel,
         "novel": max(0, novel),
     }
     return report
@@ -1113,6 +1165,11 @@ def _fate_from_pipeline_summary_only(ps: Dict, sample_id: str) -> ReadFateReport
             counts[fate] = v
 
     report = _build_report(sample_id, counts, source="preprocess_only")
+    if str(prep.get("input_reads_basis", "raw")).startswith("after_trim"):
+        report.warnings.append(
+            "Raw input-read count unavailable (classification-only run): percentages are "
+            "relative to trimmed/merged reads."
+        )
     report.warnings.append(
         "SQLite database not found — classification-stage detail unavailable. "
         "Using pipeline_summary.json counts only."
@@ -1153,6 +1210,11 @@ def _augment_with_pipeline_summary(report: ReadFateReport, ps: Dict) -> None:
     report.source = "full"
     # Remove the "no pipeline_summary" warning if present
     report.warnings = [w for w in report.warnings if "pipeline_summary" not in w]
+    if str(prep.get("input_reads_basis", "raw")).startswith("after_trim"):
+        report.warnings.append(
+            "Raw input-read count unavailable (classification-only run): 'Input reads' and all "
+            "percentages are relative to trimmed/merged reads, not raw sequencer reads."
+        )
 
 
 # ── Functions used by viewer_sqlite.py to populate the table ──────────────────
@@ -1194,6 +1256,11 @@ def fate_counts_from_assignments(
             after_trim = ps.get("after_trim") or 0
             after_adapter = ps.get("after_adapter_check") or after_trim
             after_dedup = ps.get("after_dedup") or after_adapter
+            if not raw and after_trim:
+                # Classify-only run (no fastp report -> no raw_reads): use the
+                # trimmed-read count as the report's input/percentage base
+                # rather than leaving "input" absent (all-N/A percentages).
+                per_sample[sid]["input"] = after_trim
             if raw and after_trim:
                 per_sample[sid]["dropped_quality"] = raw - after_trim
             if after_trim and after_adapter:
@@ -1271,12 +1338,24 @@ def build_pipeline_summary(
     after_trim = prep.get("after_trim") or raw
     after_adapter = prep.get("after_adapter_check") or after_trim
     after_dedup = prep.get("after_dedup") or after_adapter
+    # Classify-only runs (from_stage=classify / a pre-preprocessed query) have
+    # no raw_reads (the fastp report is not around): fall back to the earliest
+    # stage count we DO have as the percentage denominator rather than 0 (which
+    # made every report percentage read "N/A -- no input-read count
+    # available"), and say so.
+    input_reads = raw or after_trim or after_adapter or after_dedup
+    input_basis = (
+        "raw" if raw else
+        ("after_trim (raw read count unavailable; percentages are relative to "
+         "trimmed/merged reads)" if input_reads else "unavailable")
+    )
 
     summary = {
         "sample_id": sample_id,
         "stages": {
             "preprocessing": {
                 "raw_reads": raw,
+                "input_reads_basis": input_basis,
                 "after_trim": after_trim,
                 "dropped_quality": (raw - after_trim) if raw else 0,
                 "after_adapter_check": after_adapter,
@@ -1294,7 +1373,7 @@ def build_pipeline_summary(
             "classification": classify_counts or {},
         },
         "totals": {
-            "input_reads": raw,
+            "input_reads": input_reads,
             "passed_preprocessing": after_dedup,
             "assigned": (classify_counts or {}).get("assigned", 0),
         },

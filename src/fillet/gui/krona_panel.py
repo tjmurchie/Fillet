@@ -214,8 +214,12 @@ class KronaGraphicsView(QGraphicsView):
     # ─── Public API ────────────────────────────────────────────────────────────
 
     def redraw(self) -> None:
-        """Redraw the current view (useful after visual glitches or resize)."""
+        """Redraw the current view (useful after visual glitches or resize; also re-applies the current
+        C_* palette, so it doubles as the theme refresh used by the export-theme context)."""
+        self.setBackgroundBrush(QBrush(C_BG))
         self._draw()
+
+    refresh_theme = redraw
 
     def set_font_size(self, size: int) -> None:
         self._label_font_size = max(5, min(16, size))
@@ -519,7 +523,7 @@ class KronaPanel(QWidget):
         nav.addWidget(self._breadcrumb, stretch=1)
 
         hint = QLabel("Click arc to zoom · Scroll to scale")
-        hint.setStyleSheet(f"color: {C_BORDER.name()}; font-size: 8pt;")
+        hint.setStyleSheet(f"color: {C_DIM.name()}; font-size: 8pt;")
         nav.addWidget(hint)
 
         # Font size controls
@@ -640,41 +644,17 @@ class KronaPanel(QWidget):
         )
         if not path:
             return
-        scene = self._view.scene()
-        rect = scene.itemsBoundingRect().adjusted(-10, -10, 10, 10)
-        if rect.isEmpty():
-            return
-        if path.lower().endswith(".svg"):
-            _render_scene_to_svg(scene, rect, path)
-        else:
-            pm = QPixmap(int(rect.width()), int(rect.height()))
-            pm.fill(C_BG)
-            painter = QPainter(pm)
-            painter.setRenderHint(QPainter.Antialiasing)
-            scene.render(painter, source=rect)
-            painter.end()
-            # QPixmap.save() returns False on failure (bad path, unwritable
-            # dir, disk full) rather than raising -- previously discarded,
-            # so a failed export silently wrote no file (or an empty/blank
-            # one) with no indication to the user that anything went wrong.
-            if not pm.save(path):
-                QMessageBox.warning(self, "Export failed", f"Could not save PNG to:\n{path}")
+        try:
+            self.export_png(path)
+        except OSError:
+            # QPixmap.save() returns False on failure (bad path, unwritable dir, disk full)
+            QMessageBox.warning(self, "Export failed", f"Could not save PNG to:\n{path}")
 
-    def export_png(self, path: str) -> None:
-        """Public API for programmatic PNG export."""
-        from qtpy.QtGui import QPixmap, QPainter
-        scene = self._view.scene()
-        rect = scene.itemsBoundingRect().adjusted(-10, -10, 10, 10)
-        if rect.isEmpty():
-            return
-        pm = QPixmap(int(rect.width()), int(rect.height()))
-        pm.fill(C_BG)
-        painter = QPainter(pm)
-        painter.setRenderHint(QPainter.Antialiasing)
-        scene.render(painter, source=rect)
-        painter.end()
-        # See _export_png()'s comment -- save() returns False rather than
-        # raising, so a programmatic caller needs an explicit signal that
-        # the export actually failed, not a silent no-op.
-        if not pm.save(path):
-            raise OSError(f"Failed to save Krona PNG export to: {path}")
+    def export_png(self, path: str, theme: Optional[str] = None) -> None:
+        """Public API for programmatic PNG/SVG export on the export theme (white page by default; QSettings
+        'export/theme' or ``theme='dark'``).  Raises OSError when the file cannot be written."""
+        from ..export_theme import export_scene_themed
+        view = self._view
+        export_scene_themed(lambda: view.scene(), path, theme, refresh=view.redraw,
+                            rect_fn=lambda sc: sc.itemsBoundingRect().adjusted(-10, -10, 10, 10),
+                            title="Fillet Krona chart")

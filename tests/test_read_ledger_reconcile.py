@@ -74,7 +74,13 @@ def test_every_read_appears_exactly_once_across_all_populations(tmp_path):
     # dedup/adapter-dropped reads did NOT (they're recovered from their own
     # dropped-TSVs instead, never appearing in dedup.fasta).
     dedup_fasta = tmp_path / f"{sample_id}.dedup.fasta"
-    _write_fasta(dedup_fasta, [(rid, "ACGT") for rid in classified_ids + no_hit_ids + unaligned_ids])
+    # (Records are matched to read_assignments rows by read_id + sequence, so
+    # the no-hit reads carry the same sequence their assignment rows do.)
+    _write_fasta(dedup_fasta, (
+        [(rid, "ACGT") for rid in classified_ids]
+        + [(rid, "TTTT") for rid in no_hit_ids]
+        + [(rid, "ACGT") for rid in unaligned_ids]
+    ))
 
     # ── dedup_dropped.tsv (10 rows) ────────────────────────────────────────
     dedup_dropped = tmp_path / f"{sample_id}.dedup_dropped.tsv"

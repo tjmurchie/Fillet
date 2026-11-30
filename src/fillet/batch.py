@@ -1382,6 +1382,7 @@ def run_pipeline(
     last_train_file: Optional[str | Path] = None,
     last_min_score: Optional[int] = None,
     last_m: Optional[int] = None,
+    last_whole_read: bool = True,
     evalue: str = "1e-5",
     max_target_seqs: int = 2000,
     chunk_size: int = 50000,
@@ -1643,6 +1644,7 @@ def run_pipeline(
             n_complete=n_complete,
             n_screened=n_screened,
             last_train_file=last_train_file,
+            last_whole_read=last_whole_read,
             min_length=min_length,
             dedup=dedup,
             adapter_check=adapter_check,
@@ -1756,6 +1758,7 @@ def run_pipeline(
         last_train_file=last_train_file,
         last_min_score=last_min_score,
         last_m=last_m,
+        last_whole_read=last_whole_read,
         max_hsps=max_hsps,
         evalue=evalue,
         max_target_seqs=max_target_seqs,
@@ -2138,7 +2141,8 @@ def run_pipeline(
             print_phase_header(3, 3, "Align + classify each sample", n_samples,
                                description=_PHASE2_DESC)
             print_lca_settings(config, last_train_file, uniqueness_index, no_uniweight,
-                               blast_db_dir=blast_db_dir, lca_overrides=lca_overrides)
+                               blast_db_dir=blast_db_dir, lca_overrides=lca_overrides,
+                               last_whole_read=last_whole_read)
         display.set_phase(3, 3, "Align + Classify  (lastal → RELIC-LCA)", n_samples=n_samples)
         if tracker:
             tracker.start_step("Align + Classify")
@@ -2358,7 +2362,8 @@ def run_pipeline(
                                    "KrakenUniq screen → build per-sample LAST DB → align → RELIC-LCA classify."
                                ))
             print_lca_settings(config, last_train_file, uniqueness_index, no_uniweight,
-                               blast_db_dir=blast_db_dir, lca_overrides=lca_overrides)
+                               blast_db_dir=blast_db_dir, lca_overrides=lca_overrides,
+                               last_whole_read=last_whole_read)
         display.set_phase(1, 1, f"Full pipeline  ({_prep_label} → {_screen_label} → lastal → RELIC-LCA)", n_samples=n_samples)
         if tracker:
             tracker.start_step("Full pipeline")
@@ -2857,6 +2862,7 @@ def run_batch_pipeline(
     last_train_file: Optional[str | Path] = None,
     last_min_score: Optional[int] = None,
     last_m: Optional[int] = None,
+    last_whole_read: bool = True,
     evalue: str = "1e-5",
     max_target_seqs: int = 2000,
     chunk_size: int = 50000,
@@ -2985,6 +2991,7 @@ def run_batch_pipeline(
         last_train_file=last_train_file,
         last_min_score=last_min_score,
         last_m=last_m,
+        last_whole_read=last_whole_read,
         evalue=evalue,
         max_target_seqs=max_target_seqs,
         chunk_size=chunk_size,

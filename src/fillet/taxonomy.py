@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import logging
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, Iterable, Iterator, List, Optional, Set
@@ -35,6 +37,21 @@ class AmbiguousNameError(ValueError):
 # into the separate reverse-lookup index used by name_to_taxid().
 _SYNONYM_NAME_CLASSES = {"synonym", "genbank synonym", "common name"}
 
+_log = logging.getLogger(__name__)
+
+# "Genus species <authority...>" where the authority starts with an uppercase
+# letter or '(' (e.g. 'Youhaiella tibetensis Wang et al. 2015',
+# 'Bos taurus (Linnaeus, 1758)'). A lowercase third token (trinomial
+# subspecies) is deliberately NOT matched.
+_AUTHORITY_RE = re.compile(r"^([A-Z][a-z-]+ [a-z][a-z.-]+)\s+(?:\(|[A-Z]).*$")
+
+
+def _strip_authority(name: str) -> Optional[str]:
+    """Return the lowercased binomial prefix of *name* if it carries a trailing
+    authority, else None."""
+    m = _AUTHORITY_RE.match(name)
+    return m.group(1).lower() if m else None
+
 
 class Taxonomy:
     """Small, dependency-free NCBI taxonomy helper.
@@ -55,11 +72,19 @@ class Taxonomy:
         # synonyms aren't retained on Taxon itself.
         self._sciname_index: Optional[Dict[str, Set[str]]] = None
         self._synonym_index: Dict[str, Set[str]] = {}
+        # Authority-stripped synonym binomial -> taxids (fallback tier, only
+        # used when it maps to exactly one taxid). See name_to_taxid().
+        self._authority_index: Dict[str, Set[str]] = {}
         # old_taxid -> new_taxid remap from NCBI's merged.dmp (see from_ncbi).
         # Only ever populated by from_ncbi() finding a sibling merged.dmp file;
         # every other construction path (from_tsv, manual dict, etc.) leaves
         # this empty, which makes _resolve() a pure no-op for them.
         self._merged: Dict[str, str] = {}
+        # delnodes.dmp taxids and (nodes, names) source paths -- only set by
+        # from_ncbi(); see is_deleted()/with_synonyms().
+        self._deleted: Set[str] = set()
+        self._source_paths: Optional[tuple] = None
+        self._synonyms_tried = False
         self._rebuild_children()
 
     def _resolve(self, taxid: str) -> str:
@@ -137,6 +162,7 @@ class Taxonomy:
                 taxid, parent, rank = parts[0], parts[1], parts[2]
                 taxa[taxid] = Taxon(taxid=taxid, parent=parent, rank=rank, name=taxid)
         synonyms: Dict[str, Set[str]] = {}
+        authority: Dict[str, Set[str]] = {}
         with open(names, "r", encoding="utf-8", errors="replace") as fh:
             for line in fh:
                 parts = [p.strip() for p in line.split("|")]
@@ -147,6 +173,9 @@ class Taxonomy:
                     taxa[taxid].name = name
                 elif load_synonyms and name_class in _SYNONYM_NAME_CLASSES and taxid in taxa:
                     synonyms.setdefault(name.lower(), set()).add(taxid)
+                    stripped = _strip_authority(name)
+                    if stripped:
+                        authority.setdefault(stripped, set()).add(taxid)
         merged: Dict[str, str] = {}
         merged_path = Path(nodes).parent / "merged.dmp"
         if merged_path.is_file():
@@ -158,10 +187,44 @@ class Taxonomy:
                     old_taxid, new_taxid = parts[0], parts[1]
                     if old_taxid and new_taxid:
                         merged[old_taxid] = new_taxid
+        deleted: Set[str] = set()
+        delnodes_path = Path(nodes).parent / "delnodes.dmp"
+        if delnodes_path.is_file():
+            with open(delnodes_path, "r", encoding="utf-8", errors="replace") as fh:
+                for line in fh:
+                    tid = line.split("|", 1)[0].strip()
+                    if tid:
+                        deleted.add(tid)
         tax = cls(taxa, root_taxid=root_taxid)
         tax._synonym_index = synonyms
+        tax._authority_index = authority
         tax._merged = merged
+        tax._deleted = deleted
+        tax._source_paths = (str(nodes), str(names))
         return tax
+
+    def is_deleted(self, taxid: str | int | None) -> bool:
+        """True if *taxid* is listed in NCBI's delnodes.dmp (loaded by
+        from_ncbi() when it sits next to nodes.dmp) and has no merge target."""
+        if taxid is None:
+            return False
+        t = str(taxid)
+        return t in self._deleted and not self.exists(t)
+
+    def with_synonyms(self) -> "Taxonomy":
+        """Ensure this Taxonomy's name_to_taxid() also matches synonyms/common
+        names, lazily re-reading names.dmp (only) if it was loaded without
+        load_synonyms and the source paths are known. Returns self. A no-op
+        for TSV/manual taxonomies and when synonyms are already loaded."""
+        if not self._synonym_index and self._source_paths is not None and not self._synonyms_tried:
+            self._synonyms_tried = True
+            nodes, names = self._source_paths
+            _full = Taxonomy.from_ncbi(
+                nodes, names, self.root_taxid, load_synonyms=True,
+            )
+            self._synonym_index = _full._synonym_index
+            self._authority_index = _full._authority_index
+        return self
 
     @classmethod
     def from_tsv(cls, path: str | Path, root_taxid: str = "1") -> "Taxonomy":
@@ -302,7 +365,42 @@ class Taxonomy:
                 return anc
         return None
 
-    def sort_deepest_first(self, taxids: Iterable[str | int]) -> List[str]:
+    _PLACEHOLDER_NAME_RE = re.compile(
+        r" sp\.| sp |\bsp$|\bcf\.|\baff\.|uncultured|unidentified|environmental sample", re.I)
+    _PLACEHOLDER_LOW_RANKS = frozenset({
+        "species", "subspecies", "strain", "varietas", "forma", "forma specialis", "isolate",
+        "serotype", "biotype", "genotype", "pathogroup", "morph"})
+
+    def _name_is_placeholderish(self, taxid: str | int) -> bool:
+        n = self.name(taxid)
+        return bool(self._PLACEHOLDER_NAME_RE.search(n)) or n.lower().startswith(
+            ("unclassified", "uncultured", "environmental samples"))
+
+    def is_placeholder(self, taxid: str | int | None) -> bool:
+        """True for a species-or-below node that is an NCBI placeholder: its scientific name
+        contains 'sp.'/'cf.'/'aff.'/'uncultured'/'unidentified'/'environmental sample', or its
+        parent is named 'unclassified ...'/'uncultured ...'. Uses only names/ranks/parents."""
+        if taxid is None or not self.exists(str(taxid)):
+            return False
+        if self.rank(taxid) not in self._PLACEHOLDER_LOW_RANKS:
+            return False
+        if self._PLACEHOLDER_NAME_RE.search(self.name(taxid)):
+            return True
+        return self.name(self.parent(taxid)).lower().startswith(("unclassified", "uncultured"))
+
+    def nearest_non_placeholder_ancestor(self, taxid: str | int | None) -> Optional[str]:
+        """Nearest strict ancestor that is not placeholder-ish (placeholder names, 'unclassified
+        X' / 'uncultured X' containers). None if the walk reaches the root without one."""
+        if taxid is None or not self.exists(str(taxid)):
+            return None
+        for anc in reversed(self.lineage(taxid)[:-1]):
+            if anc == self.root_taxid:
+                return None
+            if not self._name_is_placeholderish(anc):
+                return anc
+        return None
+
+    def sort_deepest_first(self,taxids: Iterable[str | int]) -> List[str]:
         return sorted([str(t) for t in taxids], key=lambda x: (self.depth(x), self.name(x)), reverse=True)
 
     def name_to_taxid(self, name: str) -> Optional[str]:
@@ -337,4 +435,14 @@ class Taxonomy:
             if len(syn_hits) > 1:
                 raise AmbiguousNameError(name, syn_hits)
             return next(iter(syn_hits))
+        auth_hits = self._authority_index.get(key)
+        if auth_hits:
+            if len(auth_hits) > 1:
+                # Never guess; leave unresolved (caller reports it).
+                _log.warning(
+                    "name %r matches synonyms-with-authority of multiple taxids (%s); "
+                    "not resolving", name, ", ".join(sorted(auth_hits)),
+                )
+                return None
+            return next(iter(auth_hits))
         return None

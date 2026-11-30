@@ -447,7 +447,7 @@ def _passes_auth(node: dict, auth_filter: str) -> bool:
     if auth_filter == "All assigned":
         return True
     tier = _node_auth_tier(node)
-    # Tier 0 ("Rejected") is assigned specifically to flagged contaminants /
+    # Flagged (tier 6 under scheme c6, tier 0 in older files) is assigned specifically to flagged contaminants /
     # high-blank-fraction taxa (relic_lca.py) -- it is NOT "better than tier
     # 1" numerically-lower-is-better sense the other tiers use, so every
     # named filter below except "All assigned" must explicitly exclude it,

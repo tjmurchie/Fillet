@@ -138,6 +138,16 @@ class TestHoliCompat:
         assert int(row["N_reads"]) == 20
         assert int(row["N_alignments"]) == 15
         assert float(row["damage"]) == pytest.approx(0.12)
+        # W23: MAP_valid = the significance-gated damage peak is non-zero (damage > 0 alone is not
+        # validity); this summary carries no peak, so it is False
+        assert row["MAP_valid"] == "False"
+
+    def test_map_valid_true_when_gated_peak_nonzero(self, tmp_path):
+        s = _make_summary("9", "Bison bison", "species", "s1", cum_hard=20, evidence=15, damage=0.12)
+        s.max_terminus_ct_5p = 0.19
+        write_holi_compat(tmp_path, [s])
+        with (tmp_path / "fillet_damage.csv").open() as fh:
+            row = list(csv.DictReader(fh))[0]
         assert row["MAP_valid"] == "True"
 
     def test_no_damage_map_valid_false(self, tmp_path):
@@ -175,14 +185,15 @@ class TestHoliCompat:
             row = list(csv.DictReader(fh))[0]
         assert row["tax_path"] == ""
 
-    def test_significance_and_rho_ac_are_zero(self, tmp_path):
-        """Significance and rho_Ac are not computed by Fillet, should be 0."""
+    def test_significance_and_rho_ac_are_empty_without_counts(self, tmp_path):
+        """W23: no stored terminal counts -> significance not measurable (empty), rho_Ac never computed (empty);
+        they used to be constant 0.0."""
         summaries = [_make_summary("9", "Bison bison", "species", "s1", damage=0.3)]
         write_holi_compat(tmp_path, summaries)
         with (tmp_path / "fillet_damage.csv").open() as fh:
             row = list(csv.DictReader(fh))[0]
-        assert float(row["significance"]) == pytest.approx(0.0)
-        assert float(row["rho_Ac"]) == pytest.approx(0.0)
+        assert row["significance"] == ""
+        assert row["rho_Ac"] == ""
 
 
 # ---------------------------------------------------------------------------

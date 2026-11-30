@@ -113,11 +113,14 @@ class TestReadLedgerFlags:
         ("batch", ["batch", "--outdir", "x", "--metadata", "m", "--nodes", "n"]),
         ("batch-metagenome", ["batch-metagenome", "--samples", "m", "--nodes", "n", "--shared-db-dir", "d"]),
     ])
-    def test_defaults_off(self, sub, argv):
+    def test_defaults_on_compact(self, sub, argv):
+        # The read-fate ledger is ON by default (compact tier); the in-DB copy
+        # stays opt-in and "--read-ledger off" is the explicit opt-out.
         ns = _parse(argv)
-        assert ns.read_ledger == "off"
+        assert ns.read_ledger == "compact"
         assert ns.read_ledger_format == "csv.gz"
         assert ns.read_ledger_in_db is False
+        assert _parse(argv + ["--read-ledger", "off"]).read_ledger == "off"
 
     def test_read_ledger_accepts_compact_and_full(self):
         for tier in ("compact", "full"):
@@ -1315,6 +1318,7 @@ class TestAnalysesOutdirRouting:
         analyses_dir = outdir / "Analyses" / "fillet"
         args = self._minimal_args(tmp_path, outdir, analyses_outdir=str(analyses_dir))
         args.no_viewer = False  # base args pass --no-viewer; override to exercise this path
+        args.viewer_json = True  # w16: the duplicate .viewer.json is opt-in (--viewer-json)
         rc = cli_mod.cmd_classify(args)
         assert rc == 0
         assert (analyses_dir / "fillet.viewer.html").exists()

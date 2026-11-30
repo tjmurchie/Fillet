@@ -48,7 +48,7 @@ _CHARTS: List[Tuple[str, str, str]] = [
     ("Box / Violin",        "Distribution", "Distribution of a metric across taxa, grouped by sample"),
     ("Damage vs Reads",     "aDNA",         "Reads (X) vs CT-damage (Y) — authenticity fingerprint"),
     ("Damage vs Breadth",   "aDNA",         "Breadth of coverage (X) vs CT-damage (Y)"),
-    ("Tier Summary",        "aDNA",         "Bar chart of authenticity tier counts across samples"),
+    ("Tier Summary",        "aDNA",         "Bar chart of evidence tier counts across samples"),
     ("Sample Damage",       "aDNA",         "Per-sample CT-damage violin/box — contamination overview"),
 ]
 _CHART_NAMES = [c[0] for c in _CHARTS]
@@ -61,7 +61,7 @@ _COUNT_CMAP_COLORS = [
 
 # Named taxa color palettes (name → list of hex colors, cycled as needed)
 _TAXA_PALETTES: Dict[str, List[str]] = {
-    "Tier (auth.)": [],  # sentinel — means "use tier colors" (default)
+    "Tier (evidence)": [],  # sentinel — means "use tier colors" (default)
     "Tableau 10": [
         "#4e79a7", "#f28e2b", "#e15759", "#76b7b2", "#59a14f",
         "#edc948", "#b07aa1", "#ff9da7", "#9c755f", "#bab0ac",
@@ -150,15 +150,16 @@ _DAMAGE_CMAP_COLORS = [
     "#eeeeee", "#fff7bc", "#fec44f", "#fe9929", "#cc4c02", "#662506",
 ]
 
-# Authenticity tier shapes & colors (T1 = best, T0 = rejected/flagged)
-_TIER_SHAPES = {1: "★", 2: "●", 3: "◆", 4: "▲", 5: "○", 0: "✕"}
+# Evidence tier shapes & colors (c6: T1 = every assessable evidence line met ... T5 none met, T6 = flagged; an old
+# tier 0 is shown as T6, see _node_tier)
+_TIER_SHAPES = {1: "★", 2: "●", 3: "◆", 4: "▲", 5: "○", 6: "✕"}
 _TIER_COLORS = {
     1: "#50b840", 2: "#3498e0", 3: "#c8a010",
-    4: "#e08028", 5: "#7890a0", 0: "#e03838",
+    4: "#e08028", 5: "#7890a0", 6: "#e03838",
 }
 _TIER_LABELS = {
-    1: "T1 Excellent", 2: "T2 Strong", 3: "T3 Moderate",
-    4: "T4 Weak", 5: "T5 Uncertain", 0: "T0 Rejected",
+    1: "T1 all lines met", 2: "T2 at most one unmet", 3: "T3 at most two unmet",
+    4: "T4 some met", 5: "T5 none met", 6: "T6 flagged",
 }
 
 # Dark matplotlib style
@@ -177,9 +178,34 @@ _DARK_STYLE = {
 }
 
 
+def _cell_text_color(mappable, value) -> str:
+    """Black or white in-cell text, chosen from the luminance of the colour the cell is drawn in."""
+    from ..export_theme import text_color_on_cell
+    try:
+        return text_color_on_cell(mappable.cmap(mappable.norm(float(value))))
+    except Exception:
+        return "black"
+
+
 # ─── Data helpers ─────────────────────────────────────────────────────────────
 
 _KINGDOM_RANKS = {"kingdom", "superkingdom", "domain"}
+
+# Community Analysis tab is DETACHED for v1 (audit 2026-11-26: taxon-table
+# builder / filters give wrong results on real data).  All code is retained
+# (community_panel.py, community_engine.py); only the tab entry point is gated.
+# Developers can re-enable with FILLET_ENABLE_COMMUNITY=1 or by setting this
+# flag to True.
+COMMUNITY_ANALYSIS_ENABLED = False
+
+
+def community_analysis_enabled() -> bool:
+    """True when the Community Analysis tab should be shown."""
+    import os as _os
+    if COMMUNITY_ANALYSIS_ENABLED:
+        return True
+    return _os.environ.get("FILLET_ENABLE_COMMUNITY", "").strip().lower() in (
+        "1", "true", "yes", "on")
 
 
 def _walk_tree(node: dict, out: list, include_internal: bool = False,
@@ -213,12 +239,23 @@ def _node_reads(node: dict) -> int:
 
 def _node_damage(node: dict) -> float:
     m = node.get("metrics") or {}
-    d = float(m.get("mean_damage_score") or 0)
-    if d == 0:
-        by_s = m.get("by_sample") or {}
-        vals = [float((sm or {}).get("mean_damage_score") or 0) for sm in by_s.values()]
-        d = sum(vals) / len(vals) if vals else 0.0
-    return d
+    # W44: one shared definition (own value, else hard_reads-weighted over NON-BLANK samples), not an unweighted mean.
+    from ..authenticity_spokes import node_mean_damage_score
+    return node_mean_damage_score(m)
+
+
+def _weighted_nonblank_mean(by_s: dict, getter) -> float:
+    """W44: hard_reads-weighted mean of getter(sample_metrics) over non-blank samples (all samples if every one is a
+    blank control); falls back to a plain mean over that pool when no sample carries hard_reads."""
+    items = [(sm or {}) for sm in by_s.values()]
+    use = [sm for sm in items if not sm.get("is_negative_control")] or items
+    if not use:
+        return 0.0
+    vals = [(float(getter(sm) or 0), float(sm.get("hard_reads") or sm.get("cumulative_hard_reads") or 0)) for sm in use]
+    tw = sum(w for _, w in vals)
+    if tw > 0:
+        return sum(v * w for v, w in vals) / tw
+    return sum(v for v, _ in vals) / len(vals)
 
 
 def _node_breadth(node: dict) -> float:
@@ -230,17 +267,21 @@ def _node_breadth(node: dict) -> float:
     b = float(m.get("best_reference_breadth") or m.get("breadth_of_coverage") or 0)
     if b == 0:
         by_s = m.get("by_sample") or {}
-        vals = [
-            float((sm or {}).get("best_reference_breadth") or (sm or {}).get("breadth_of_coverage") or 0)
-            for sm in by_s.values()
-        ]
-        b = sum(vals) / len(vals) if vals else 0.0
+        b = _weighted_nonblank_mean(
+            by_s, lambda sm: sm.get("best_reference_breadth") or sm.get("breadth_of_coverage") or 0)
     return b
+
+
+from ..figure_export import heatmap_label  # noqa: E402  (W34: shared row-label shortener)
 
 
 def _node_tier(node: dict) -> Optional[int]:
     t = (node.get("metrics") or {}).get("authenticity_tier")
-    return int(t) if t is not None else None
+    if t is None:
+        return None
+    # W24: flagged is tier 6 under scheme c6 and tier 0 in files made with c5 / legacy; the charts have ONE flagged
+    # class (T6), so an old tier 0 is plotted as T6 (same meaning, same colour).
+    return 6 if int(t) == 0 else int(t)
 
 
 def _node_posterior(node: dict) -> float:
@@ -418,7 +459,8 @@ _R_METRIC_COL_MAP: Dict[str, str] = {
 }
 
 
-def _build_export_rows(nodes: List[dict], samples: List[str]) -> Tuple[List[str], List[list]]:
+def _build_export_rows(nodes: List[dict], samples: List[str],
+                       color_fn=None) -> Tuple[List[str], List[list]]:
     """Shared by _export_csv() and _export_reproducible() -- one row per
     active node: taxon-level aggregates plus per-sample reads_<sid> AND
     dmg_<sid> columns (the latter needed for the "Sample Damage" chart's R
@@ -434,15 +476,20 @@ def _build_export_rows(nodes: List[dict], samples: List[str]) -> Tuple[List[str]
         + [f"reads_{sid}" for sid in samples]
         + [f"dmg_{sid}" for sid in samples]
     )
+    if color_fn is not None:
+        header = header + ["taxon_color"]   # W34: the colour the viewer draws this taxon in
     rows = []
     for i, n in enumerate(nodes):
         t = _node_tier(n)
         dmg_by_sample = _node_damage_by_sample(n, samples)
-        rows.append([
+        row = [
             n.get("name", ""), n.get("taxid", ""), n.get("rank", ""),
             t if t is not None else "", _node_damage(n), _node_breadth(n),
             _node_posterior(n), _node_reads(n),
-        ] + list(mat[i]) + [dmg_by_sample.get(sid, 0.0) for sid in samples])
+        ] + list(mat[i]) + [dmg_by_sample.get(sid, 0.0) for sid in samples]
+        if color_fn is not None:
+            row.append(color_fn(n, i))
+        rows.append(row)
     return header, rows
 
 
@@ -456,14 +503,46 @@ _R_PREAMBLE_TEMPLATE = '''\
 
 suppressMessages(library(ggplot2))
 
+# Page colour: white by default (publication); set dark <- TRUE for the dark-page variant.
+dark <- __DARK_BOOL__
 samples <- __SAMPLES_VEC__
 tier_colors <- __TIER_COLORS_VEC__
+sample_colors <- __SAMPLE_COLORS_VEC__
+tier_labels <- __TIER_LABELS_VEC__
+count_cmap <- __COUNT_CMAP_VEC__
+global_scale <- __GLOBAL_SCALE__   # "Linear" | "Log" | "Sqrt" (the on-screen Scale option)
 
+if (dark) {
+  ink <- "#e6edf3"; page <- "#0d1220"; grid_col <- "#2c3a4a"
+} else {
+  ink <- "#111111"; page <- "#ffffff"; grid_col <- "#cccccc"
+}
+fillet_theme <- function() {
+  theme_minimal() +
+    theme(plot.background = element_rect(fill = page, colour = NA),
+          panel.background = element_rect(fill = page, colour = NA),
+          text = element_text(colour = ink), axis.text = element_text(colour = ink),
+          plot.title = element_text(colour = ink), legend.text = element_text(colour = ink),
+          legend.title = element_text(colour = ink),
+          panel.grid = element_line(colour = grid_col))
+}
+
+# Data: the FINAL gated per-taxon summary as shown in the Fillet viewer (see README.txt for provenance)
 df <- read.csv("data.csv", stringsAsFactors = FALSE, check.names = FALSE)
 reads_cols <- paste0("reads_", samples)
 mat <- as.matrix(df[, reads_cols, drop = FALSE])
 mode(mat) <- "numeric"
 rownames(mat) <- df$taxon
+if (is.null(df$taxon_color)) df$taxon_color <- NA_character_
+if (!length(sample_colors)) {
+  sample_colors <- setNames(scales::hue_pal()(length(samples)), samples)
+}
+scale_counts <- function(x) {
+  if (global_scale == "Log") log1p(x) else if (global_scale == "Sqrt") sqrt(x) else x
+}
+scale_label <- function(what) {
+  if (global_scale == "Log") paste0("log(", what, " + 1)") else if (global_scale == "Sqrt") paste0("sqrt(", what, ")") else what
+}
 
 tier_color_for <- function(t) {
   key <- as.character(t)
@@ -471,6 +550,10 @@ tier_color_for <- function(t) {
   unname(tier_colors[[key]])
 }
 df$tier_color <- vapply(df$tier, tier_color_for, character(1))
+# taxon -> on-screen colour (per-taxon override / palette / tier colour, as drawn in the viewer)
+df$taxon_color <- ifelse(is.na(df$taxon_color) | df$taxon_color == "", df$tier_color, df$taxon_color)
+taxon_cols <- setNames(df$taxon_color, df$taxon)
+taxon_cols <- taxon_cols[!duplicated(names(taxon_cols))]
 
 dmg_cols <- paste0("dmg_", samples)
 dmg_mat <- as.matrix(df[, dmg_cols, drop = FALSE])
@@ -479,8 +562,8 @@ mode(dmg_mat) <- "numeric"
 '''
 
 _R_TRAILER_TEMPLATE = '''
-ggsave("plot.png", plot = p, width = __FIG_W__, height = __FIG_H__, dpi = 300, bg = "white")
-ggsave("plot.svg", plot = p, width = __FIG_W__, height = __FIG_H__, bg = "white")
+ggsave("plot.png", plot = p, width = __FIG_W__, height = __FIG_H__, dpi = 300, bg = page)
+ggsave("plot.svg", plot = p, width = __FIG_W__, height = __FIG_H__, bg = page)
 cat("Saved plot.png and plot.svg\\n")
 '''
 
@@ -488,31 +571,114 @@ cat("Saved plot.png and plot.svg\\n")
 # everything else assumes the preamble's df/mat/samples/tier_colors/dmg_mat.
 _R_CHART_BODIES: Dict[str, str] = {
     "Heatmap": '''\
-long <- do.call(rbind, lapply(seq_len(nrow(mat)), function(i) {
-  data.frame(taxon = rownames(mat)[i], sample = samples, reads = as.numeric(mat[i, ]),
-             stringsAsFactors = FALSE)
+use_log <- __HM_LOG__          # on-screen "Scale: Log" (the global Scale option also applies)
+normalize <- __HM_NORM__       # on-screen "Normalise" (per-sample column maximum)
+annotate_cells <- __HM_ANNOT__
+tier_strip <- __HM_TIER__
+hm <- mat
+if (use_log && global_scale == "Linear") hm <- log1p(hm) else hm <- scale_counts(hm)
+if (normalize) { cm <- apply(hm, 2, max); cm[cm == 0] <- 1; hm <- sweep(hm, 2, cm, "/") }
+fill_name <- if (normalize) "normalised" else if (use_log || global_scale == "Log") "log(reads+1)" else if (global_scale == "Sqrt") "sqrt(reads)" else "reads"
+n_tax <- nrow(mat); n_smp <- length(samples)
+fs <- __HM_FS__                 # on-screen font size (Settings); labels fs-1, title fs+1, cell values max(4, fs-4)
+show_legend <- __HM_LEGEND__
+fig_h <- __FIG_H__
+# Row labels: shortened to 32 characters with an ellipsis (as in the viewer), coloured by tier
+# (white page: tier colours darkened to contrast >= 4.5 on white, exactly as the viewer's Light export does)
+elide <- function(x, limit = 32) ifelse(nchar(x) > limit, paste0(sub("\\\\s+$", "", substr(x, 1, limit - 1)), "\\u2026"), x)
+tax_lab <- elide(rownames(mat))
+label_tier_cols <- if (dark) __HM_LABEL_DARK__ else __HM_LABEL_LIGHT__
+lab_cols <- vapply(df$tier, function(t) {
+  k <- as.character(t)
+  if (is.na(t) || !(k %in% names(label_tier_cols))) ink else unname(label_tier_cols[[k]])
+}, character(1))
+# Colour scale: the viewer's colormap interpolated in RGB (matplotlib), 256 steps
+ramp256 <- colorRampPalette(count_cmap, space = "rgb")(256)
+lum <- function(col) {
+  v <- as.numeric(col2rgb(col)) / 255
+  lin <- ifelse(v <= 0.03928, v / 12.92, ((v + 0.055) / 1.055)^2.4)
+  sum(c(0.2126, 0.7152, 0.0722) * lin)
+}
+long <- do.call(rbind, lapply(seq_len(n_tax), function(i) {
+  data.frame(row = i, xpos = seq_len(n_smp), value = as.numeric(hm[i, ]), reads = as.numeric(mat[i, ]),
+             panel = "heat", stringsAsFactors = FALSE)
 }))
-long$taxon <- factor(long$taxon, levels = rev(rownames(mat)))
-long$sample <- factor(long$sample, levels = samples)
-p <- ggplot(long, aes(x = sample, y = taxon, fill = reads)) +
-  geom_tile(color = "grey20") +
-  scale_fill_gradient(low = "#132038", high = "#3fa0ff", name = "Reads") +
+long$y <- factor(long$row, levels = rev(seq_len(n_tax)))        # first taxon on top, as in the viewer
+long$panel <- factor(long$panel, levels = c("Tier", "heat"))
+vmin <- min(long$value); vmax <- max(long$value)
+frac <- if (vmax > vmin) (long$value - vmin) / (vmax - vmin) else rep(0, nrow(long))
+long$txt_col <- vapply(ramp256[pmin(floor(frac * 256), 255) + 1], function(cl) if (lum(cl) > 0.4) "black" else "white", character(1))
+long$lbl <- format(long$reads, scientific = FALSE, trim = TRUE, big.mark = "")
+sw <- 0.028 * n_smp   # tier strip width (fraction of the heatmap width, as in the viewer)
+p <- ggplot() +
+  geom_tile(data = long, aes(x = xpos, y = y, fill = value), colour = NA) +
+  scale_fill_gradientn(colours = ramp256, name = fill_name) +
+  scale_y_discrete(labels = rev(tax_lab), expand = c(0, 0)) +
+  scale_x_continuous(expand = c(0, 0),
+                     breaks = function(lim) if (lim[1] < 0) numeric(0) else seq_len(n_smp),
+                     labels = function(b) if (length(b)) samples[round(b)] else character(0)) +
+  geom_rect(data = data.frame(xmin = 0.5, xmax = n_smp + 0.5, ymin = 0.5, ymax = n_tax + 0.5,
+                              panel = factor("heat", levels = c("Tier", "heat"))),
+            aes(xmin = xmin, xmax = xmax, ymin = ymin, ymax = ymax), fill = NA, colour = if (dark) "#2c3a4a" else "#333333", linewidth = 0.75) +
   labs(title = "Read-count heatmap", x = NULL, y = NULL) +
-  theme_minimal() +
-  theme(axis.text.x = element_text(angle = 35, hjust = 1))
+  fillet_theme() +
+  theme(plot.title = element_text(size = fs + 1, hjust = if (tier_strip) (sw / n_smp + 0.5) / (sw / n_smp + 1) else 0.5,
+                                  margin = margin(b = 3)),
+        plot.title.position = "panel",
+        plot.margin = margin(12, 12, 12, 12, "pt"),
+        axis.text.y = suppressWarnings(element_text(size = fs - 1, colour = rev(lab_cols), margin = margin(r = 3))),
+        axis.text.x = element_text(size = fs - 1, angle = 35, hjust = 1, vjust = 1, colour = ink),
+        axis.ticks.x = element_line(colour = ink, linewidth = 0.4),
+        axis.ticks.length.x = unit(3.5, "pt"),
+        axis.ticks.y = element_blank(),
+        panel.grid = element_blank(), panel.spacing.x = unit(2, "pt"),
+        strip.background = element_blank(), strip.clip = "off",
+        strip.text =element_text(size = fs - 2, colour = ink, margin = margin(b = 3)),
+        legend.title = element_text(size = fs, angle = 90, hjust = 0.5, colour = ink),
+        legend.title.position = "right",
+        legend.text = element_text(size = 10, colour = ink),
+        legend.key.width = unit(0.12, "in"), legend.key.height = unit(0.1 * fig_h, "in"),   # colour bars are drawn 5x the key height: 0.5 x figure height
+        legend.frame = element_rect(colour = if (dark) "#2c3a4a" else "#333333", fill = NA, linewidth = 0.4),
+        legend.ticks = element_line(colour = ink, linewidth = 0.4))
+if (!show_legend) p <- p + guides(fill = "none")
+if (annotate_cells && n_tax <= 25 && n_smp <= 12) {
+  p <- p + geom_text(data = long, aes(x = xpos, y = y, label = lbl), colour = long$txt_col,
+                     size = max(4, fs - 4) / ggplot2::.pt)
+}
+if (tier_strip) {
+  # tier colour strip directly left of the heatmap (row 1 at the top), taxon labels to its left, "Tier" above it
+  strip_df <- data.frame(xpos = -sw / 2, y = factor(seq_len(n_tax), levels = rev(seq_len(n_tax))),
+                         panel = factor("Tier", levels = c("Tier", "heat")))
+  p <- p +
+    geom_tile(data = strip_df, aes(x = xpos, y = y), width = sw, height = 1, fill = df$tier_color, colour = NA) +
+    facet_grid(. ~ panel, scales = "free_x", space = "free_x", labeller = as_labeller(c(Tier = "Tier", heat = "")))
+}
 ''',
     "Stacked Bar": '''\
-long <- do.call(rbind, lapply(seq_len(nrow(mat)), function(i) {
-  data.frame(taxon = rownames(mat)[i], sample = samples, reads = as.numeric(mat[i, ]),
+max_taxa <- __SB_MAX__           # the viewer shows the first N taxa of the list
+proportional <- __SB_PROP__
+keep <- seq_len(min(nrow(mat), max_taxa))
+sm <- mat[keep, , drop = FALSE]
+if (proportional) {
+  cs <- colSums(sm); cs[cs == 0] <- 1
+  sm <- sweep(sm, 2, cs, "/") * 100
+} else if (global_scale == "Sqrt") {
+  sm <- sqrt(sm)
+}
+long <- do.call(rbind, lapply(seq_len(nrow(sm)), function(i) {
+  data.frame(taxon = rownames(sm)[i], sample = samples, reads = as.numeric(sm[i, ]),
              stringsAsFactors = FALSE)
 }))
-long$taxon <- factor(long$taxon, levels = rownames(mat))
+long$taxon <- factor(long$taxon, levels = rev(rownames(sm)))   # first taxon at the bottom of the stack
 long$sample <- factor(long$sample, levels = samples)
+y_lab <- if (proportional) "%" else if (global_scale == "Sqrt") "sqrt(Reads)" else "Reads"
 p <- ggplot(long, aes(x = sample, y = reads, fill = taxon)) +
-  geom_col(color = "grey10", linewidth = 0.2) +
-  labs(title = "Taxonomic composition — stacked bar", x = NULL, y = "Reads") +
-  theme_minimal() +
+  geom_col(color = if (dark) "#0d1220" else "#ffffff", linewidth = 0.2, alpha = 0.92) +
+  scale_fill_manual(values = taxon_cols, breaks = rownames(sm), name = NULL) +
+  labs(title = "Taxonomic composition — stacked bar", x = NULL, y = y_lab) +
+  fillet_theme() +
   theme(axis.text.x = element_text(angle = 30, hjust = 1))
+if (!proportional && global_scale == "Log") p <- p + scale_y_log10()
 ''',
     "Bubble Plot": '''\
 long <- do.call(rbind, lapply(seq_len(nrow(mat)), function(i) {
@@ -520,26 +686,35 @@ long <- do.call(rbind, lapply(seq_len(nrow(mat)), function(i) {
              stringsAsFactors = FALSE)
 }))
 long <- long[long$reads > 0, ]
+by_tier <- __BB_TIER__          # on-screen "Colour by tier" (else one colour per sample)
+use_log <- __BB_LOG__
+long$size_val <- if (use_log || global_scale == "Log") log1p(long$reads) else if (global_scale == "Sqrt") sqrt(long$reads) else long$reads
 long$taxon <- factor(long$taxon, levels = rev(rownames(mat)))
 long$sample <- factor(long$sample, levels = samples)
-p <- ggplot(long, aes(x = sample, y = taxon, size = reads, color = taxon)) +
+long$col <- if (by_tier) taxon_cols[as.character(long$taxon)] else sample_colors[as.character(long$sample)]
+p <- ggplot(long, aes(x = sample, y = taxon, size = size_val, color = col)) +
   geom_point(alpha = 0.7) +
-  scale_size_area(max_size = 14, name = "Reads") +
-  guides(color = "none") +
+  scale_color_identity() +
+  scale_size_area(max_size = 14, name = scale_label("Reads")) +
   labs(title = "Bubble plot — read counts", x = NULL, y = NULL) +
-  theme_minimal() +
+  fillet_theme() +
   theme(axis.text.x = element_text(angle = 30, hjust = 1))
 ''',
     "Bar Chart": '''\
+sort_mode <- __BAR_SORT__       # "List order" | "By reads" | "Alphabetical"
+use_log <- __BAR_LOG__
 df$reads_total_calc <- rowSums(mat)
-df_sorted <- df[order(-df$reads_total_calc), ]
-df_sorted$taxon <- factor(df_sorted$taxon, levels = rev(df_sorted$taxon))
-p <- ggplot(df_sorted, aes(x = taxon, y = reads_total_calc, fill = tier_color)) +
+ord <- if (sort_mode == "By reads") order(-df$reads_total_calc) else if (sort_mode == "Alphabetical") order(df$taxon) else seq_len(nrow(df))
+df_sorted <- df[ord, ][seq_len(min(nrow(df), 40)), ]     # the viewer shows at most 40 bars
+df_sorted$taxon <- factor(df_sorted$taxon, levels = rev(unique(df_sorted$taxon)))   # first bar on top
+df_sorted$val <- if (use_log) df_sorted$reads_total_calc else if (global_scale == "Sqrt") sqrt(df_sorted$reads_total_calc) else df_sorted$reads_total_calc
+p <- ggplot(df_sorted, aes(x = taxon, y = val, fill = taxon_color)) +
   geom_col() +
   scale_fill_identity() +
   coord_flip() +
-  labs(title = "Read counts per taxon", x = NULL, y = "Reads") +
-  theme_minimal()
+  labs(title = "Read counts per taxon", x = NULL, y = if (global_scale == "Sqrt" && !use_log) "sqrt(Reads)" else "Reads") +
+  fillet_theme()
+if (use_log || global_scale == "Log") p <- p + scale_y_log10()
 ''',
     "Pie Chart": '''\
 pie_col <- __PIE_COL__
@@ -547,19 +722,24 @@ df$reads_total_calc <- rowSums(mat)
 pie_df <- df[df[[pie_col]] > 0, c("taxon", pie_col)]
 names(pie_df)[2] <- "value"
 pie_df <- pie_df[order(-pie_df$value), ]
-MAX_SLICES <- 12
+MAX_SLICES <- __PIE_MAX__
 if (nrow(pie_df) > MAX_SLICES) {
   top <- pie_df[1:(MAX_SLICES - 1), ]
   other <- data.frame(taxon = "Other", value = sum(pie_df$value[MAX_SLICES:nrow(pie_df)]))
   pie_df <- rbind(top, other)
 }
+pie_cols <- c(taxon_cols, Other = count_cmap[1])
 pie_df$taxon <- factor(pie_df$taxon, levels = pie_df$taxon)
 pie_df$pct <- pie_df$value / sum(pie_df$value) * 100
 p <- ggplot(pie_df, aes(x = "", y = value, fill = taxon)) +
-  geom_col(width = 1, color = "grey10", linewidth = 0.2) +
+  geom_col(width = 1, color = page, linewidth = 0.3) +
+  geom_text(aes(label = sprintf("%.1f%%", pct)), position = position_stack(vjust = 0.5), size = 2.6,
+            colour = "#1a1a1a") +
+  scale_fill_manual(values = pie_cols, breaks = levels(pie_df$taxon), name = NULL) +
   coord_polar(theta = "y") +
-  labs(title = "Composition", fill = NULL, x = NULL, y = NULL) +
-  theme_void()
+  labs(title = if (pie_col == "reads_total_calc") "Composition (all samples merged)" else paste0("Composition — ", sub("^reads_", "", pie_col)),
+       fill = NULL, x = NULL, y = NULL) +
+  fillet_theme() + theme(axis.text = element_blank(), panel.grid = element_blank())
 ''',
     "Rank Abundance": '''\
 df$reads_total_calc <- rowSums(mat)
@@ -568,9 +748,10 @@ ra_df <- data.frame(rank = seq_along(ra), reads = ra)
 p <- ggplot(ra_df, aes(x = rank, y = reads)) +
   geom_point(color = "#3498e0") +
   geom_line(color = "#3498e0", alpha = 0.6) +
-  scale_x_log10() + scale_y_log10() +
-  labs(title = "Rank-abundance (Whittaker) plot", x = "Rank (log)", y = "Reads (log)") +
-  theme_minimal()
+  scale_x_log10() +
+  labs(title = "Rank-abundance (Whittaker) plot", x = "Rank (log)", y = if (__RA_LOG__) "Reads (log)" else "Reads") +
+  fillet_theme()
+if (__RA_LOG__) p <- p + scale_y_log10()
 ''',
     "PCoA": '''\
 dist_method <- __DIST_METHOD__
@@ -603,10 +784,11 @@ var_exp <- mds$eig / sum(abs(mds$eig)) * 100
 p <- ggplot(coords, aes(x = PC1, y = PC2, color = sample, label = sample)) +
   geom_point(size = 4) +
   geom_text(vjust = -1, size = 3, show.legend = FALSE) +
+  scale_color_manual(values = sample_colors) +
   labs(title = paste0("PCoA — ", ifelse(dist_method == "jaccard", "Jaccard", "Bray-Curtis")),
        x = sprintf("PC1 (%.1f%%)", var_exp[1]),
        y = sprintf("PC2 (%.1f%%)", if (length(var_exp) > 1) var_exp[2] else 0)) +
-  theme_minimal()
+  fillet_theme()
 ''',
     "PCA": '''\
 X <- t(mat)
@@ -627,10 +809,11 @@ scores$sample <- samples
 p <- ggplot(scores, aes(x = PC1, y = PC2, color = sample, label = sample)) +
   geom_point(size = 4) +
   geom_text(vjust = -1, size = 3, show.legend = FALSE) +
+  scale_color_manual(values = sample_colors) +
   labs(title = "PCA — taxa × samples matrix",
        x = sprintf("PC1 (%.1f%%)", var_exp[1]),
        y = sprintf("PC2 (%.1f%%)", if (length(var_exp) > 1) var_exp[2] else 0)) +
-  theme_minimal()
+  fillet_theme()
 ''',
     "Alpha Diversity": '''\
 metric_name <- __ALPHA_METRIC__
@@ -651,9 +834,10 @@ values <- apply(mat, 2, metric_fn)
 div_df <- data.frame(sample = factor(samples, levels = samples), value = values)
 p <- ggplot(div_df, aes(x = sample, y = value, fill = sample)) +
   geom_col(show.legend = FALSE) +
-  geom_text(aes(label = sprintf("%.2f", value)), vjust = -0.3, size = 3) +
+  geom_text(aes(label = sprintf("%.2f", value)), vjust = -0.3, size = 3, colour = ink) +
+  scale_fill_manual(values = sample_colors) +
   labs(title = paste0("Alpha diversity — ", metric_name), x = NULL, y = metric_name) +
-  theme_minimal() +
+  fillet_theme() +
   theme(axis.text.x = element_text(angle = 30, hjust = 1))
 ''',
     "Rarefaction Curves": '''\
@@ -675,8 +859,9 @@ curves <- do.call(rbind, lapply(seq_along(samples), function(j) {
 }))
 p <- ggplot(curves, aes(x = depth, y = richness, color = sample)) +
   geom_line() + geom_point(size = 1) +
+  scale_color_manual(values = sample_colors) +
   labs(title = "Rarefaction curves", x = "Sequencing depth (reads)", y = "Observed richness") +
-  theme_minimal()
+  fillet_theme()
 ''',
     "Sample Correlation": '''\
 method <- __CORR_METHOD__
@@ -691,7 +876,7 @@ p <- ggplot(long, aes(x = sample_x, y = sample_y, fill = r)) +
   scale_fill_gradient2(low = "#e03838", mid = "#1c2536", high = "#50b840",
                        midpoint = 0, limits = c(-1, 1), name = "r") +
   labs(title = paste0(tools::toTitleCase(method), " correlation — samples"), x = NULL, y = NULL) +
-  theme_minimal() +
+  fillet_theme() +
   theme(axis.text.x = element_text(angle = 35, hjust = 1))
 ''',
     "Scatter Plot": '''\
@@ -703,7 +888,7 @@ p <- ggplot(df, aes(x = .data[[x_col]], y = .data[[y_col]], color = tier_color, 
   scale_color_identity() +
   geom_text(vjust = -1, size = 2.5, show.legend = FALSE) +
   labs(title = paste0("Scatter: ", x_col, " vs ", y_col), x = x_col, y = y_col) +
-  theme_minimal()
+  fillet_theme()
 ''',
     "Box / Violin": '''\
 plot_type <- __BOX_TYPE__
@@ -728,8 +913,9 @@ if (plot_type == "Violin") {
 } else {
   p <- p + geom_boxplot(show.legend = FALSE)
 }
-p <- p + labs(title = paste0(plot_type, " — ", metric, " distribution per sample"), x = NULL, y = metric) +
-  theme_minimal() + theme(axis.text.x = element_text(angle = 30, hjust = 1))
+p <- p + scale_fill_manual(values = sample_colors) +
+  labs(title = paste0(plot_type, " — ", metric, " distribution per sample"), x = NULL, y = metric) +
+  fillet_theme() + theme(axis.text.x = element_text(angle = 30, hjust = 1))
 ''',
     "Damage vs Reads": '''\
 df$reads_total_calc <- rowSums(mat)
@@ -740,7 +926,7 @@ p <- ggplot(df, aes(x = reads_total_calc, y = damage, color = tier_color, label 
   geom_hline(yintercept = 0.05, linetype = "dashed", color = "#c8a010") +
   geom_hline(yintercept = 0.15, linetype = "dashed", color = "#50b840") +
   labs(title = "Damage vs reads — authenticity fingerprint", x = "Reads (symlog)", y = "CT-damage score") +
-  theme_minimal()
+  fillet_theme()
 ''',
     "Damage vs Breadth": '''\
 df$reads_total_calc <- rowSums(mat)
@@ -749,7 +935,7 @@ p <- ggplot(df, aes(x = breadth, y = damage, color = tier_color, size = reads_to
   scale_color_identity() +
   scale_size_continuous(range = c(2, 10), name = "Reads") +
   labs(title = "Damage vs breadth of coverage", x = "Breadth of coverage", y = "CT-damage score") +
-  theme_minimal()
+  fillet_theme()
 ''',
     "Tier Summary": '''\
 stacked <- __STACKED_BOOL__
@@ -767,17 +953,17 @@ if (stacked && length(samples) > 1) {
   long$tier <- factor(long$tier, levels = tier_levels)
   p <- ggplot(long, aes(x = sample, y = count, fill = tier)) +
     geom_col() +
-    scale_fill_manual(values = tier_colors[tier_levels]) +
-    labs(title = "Authenticity tier counts per sample", x = NULL, y = "Number of taxa") +
-    theme_minimal() + theme(axis.text.x = element_text(angle = 30, hjust = 1))
+    scale_fill_manual(values = tier_colors[tier_levels], labels = tier_labels[tier_levels]) +
+    labs(title = "Evidence tier counts per sample", x = NULL, y = "Number of taxa") +
+    fillet_theme() + theme(axis.text.x = element_text(angle = 30, hjust = 1))
 } else {
   counts <- sapply(tier_levels, function(t) sum(as.character(df$tier) == t, na.rm = TRUE))
   tsum <- data.frame(tier = factor(tier_levels, levels = tier_levels), count = counts)
   p <- ggplot(tsum, aes(x = tier, y = count, fill = tier)) +
     geom_col(show.legend = FALSE) +
-    scale_fill_manual(values = tier_colors[tier_levels]) +
-    labs(title = "Authenticity tier counts", x = NULL, y = "Number of taxa") +
-    theme_minimal()
+    scale_fill_manual(values = tier_colors[tier_levels], labels = tier_labels[tier_levels]) +
+    labs(title = "Evidence tier counts", x = NULL, y = "Number of taxa") +
+    fillet_theme()
 }
 ''',
     "Sample Damage": '''\
@@ -794,15 +980,37 @@ if (plot_type == "Violin") {
 } else {
   p <- p + geom_boxplot(show.legend = FALSE)
 }
-p <- p + geom_hline(yintercept = 0.05, linetype = "dashed", color = "#c8a010") +
+p <- p + scale_fill_manual(values = sample_colors) +
+  geom_hline(yintercept = 0.05, linetype = "dashed", color = "#c8a010") +
   labs(title = "Per-sample CT-damage distribution", x = NULL, y = "CT-damage score") +
-  theme_minimal() + theme(axis.text.x = element_text(angle = 30, hjust = 1))
+  fillet_theme() + theme(axis.text.x = element_text(angle = 30, hjust = 1))
 ''',
 }
 
 
+def _heatmap_label_colors(theme: str) -> Dict[int, str]:
+    """Tier -> colour of the heatmap row label as the viewer's Export theme draws it (same rule as
+    export_theme.apply_export_theme: tier hue kept, lightness moved until WCAG contrast >= 4.5 on the page)."""
+    import matplotlib.colors as mc
+    from ..export_theme import THEMES, normalise_theme, luminance, ensure_contrast
+    t = THEMES[normalise_theme(theme)]
+    bg = mc.to_rgb(t["fig_bg"])
+    dark_target = luminance(bg) < 0.5
+    out: Dict[int, str] = {}
+    for tier, col in _TIER_COLORS.items():
+        rgb = mc.to_rgb(col)
+        chrome = (luminance(rgb) > 0.6) if not dark_target else (luminance(rgb) < 0.15)
+        out[tier] = t["fg"] if chrome else mc.to_hex(ensure_contrast(rgb, bg))
+    return out
+
+
+def _rbool(v: object) -> str:
+    return "TRUE" if v else "FALSE"
+
+
 def _build_r_script(chart: str, opts: Dict[str, object], samples: List[str],
-                     tier_colors: Dict[int, str], fig_w: float = 8.0, fig_h: float = 5.0) -> str:
+                     tier_colors: Dict[int, str], fig_w: float = 8.0, fig_h: float = 5.0,
+                     sample_colors: Optional[Dict[str, str]] = None, dark: bool = False) -> str:
     """Assemble a complete, standalone R script for *chart* -- preamble (data
     loading/prep, shared by every chart type) + this chart's body (a real
     ggplot2 snippet, individually verified via `Rscript` during development)
@@ -814,10 +1022,34 @@ def _build_r_script(chart: str, opts: Dict[str, object], samples: List[str],
         .replace("__CHART_TITLE__", chart)
         .replace("__SAMPLES_VEC__", _r_char_vec(samples))
         .replace("__TIER_COLORS_VEC__", _r_named_color_vec(tier_colors))
+        .replace("__TIER_LABELS_VEC__", _r_named_color_vec({k: v for k, v in _TIER_LABELS.items()}))
+        .replace("__DARK_BOOL__", _rbool(dark))
+        .replace("__SAMPLE_COLORS_VEC__",
+                 ("c(" + ", ".join(f"{_r_string(s)}={_r_string(c)}" for s, c in (sample_colors or {}).items()
+                                   if s in samples) + ")") if sample_colors else "character(0)")
+        .replace("__COUNT_CMAP_VEC__", _r_char_vec(_COUNT_CMAP_COLORS))
+        .replace("__GLOBAL_SCALE__", _r_string(opts.get("global_scale", "Linear")))
     )
     body = _R_CHART_BODIES.get(chart, _R_CHART_BODIES["Stacked Bar"])
     body = (
         body
+        .replace("__HM_LOG__", _rbool(opts.get("log_scale", False)))
+        .replace("__HM_NORM__", _rbool(opts.get("normalize", False)))
+        .replace("__HM_ANNOT__", _rbool(opts.get("annotate", False)))
+        .replace("__HM_TIER__", _rbool(opts.get("tier_strip", True)))
+        .replace("__HM_FS__", str(int(opts.get("font_size", 9))))
+        .replace("__HM_LEGEND__", _rbool(opts.get("show_legend", True)))
+        .replace("__HM_LABEL_LIGHT__", _r_named_color_vec(_heatmap_label_colors("light")))
+        .replace("__HM_LABEL_DARK__", _r_named_color_vec(_heatmap_label_colors("dark")))
+        .replace("__FIG_H__", str(fig_h))
+        .replace("__SB_MAX__", str(int(opts.get("sb_max", 15))))
+        .replace("__SB_PROP__", _rbool(opts.get("sb_prop", False)))
+        .replace("__BB_TIER__", _rbool(opts.get("bb_tier", True)))
+        .replace("__BB_LOG__", _rbool(opts.get("bb_log", False)))
+        .replace("__BAR_SORT__", _r_string(opts.get("bar_sort", "List order")))
+        .replace("__BAR_LOG__", _rbool(opts.get("bar_log", False)))
+        .replace("__PIE_MAX__", str(int(opts.get("pie_max", 12))))
+        .replace("__RA_LOG__", _rbool(opts.get("ra_log", True)))
         .replace("__PIE_COL__", _r_string(opts.get("pie_col", "reads_total_calc")))
         .replace("__DIST_METHOD__", _r_string(opts.get("dist_method", "bray")))
         .replace("__ALPHA_METRIC__", _r_string(opts.get("alpha_metric", "Shannon H'")))
@@ -953,7 +1185,7 @@ class _TaxaSelector(QWidget):
             self._palette_combo.addItem(name)
         self._palette_combo.setToolTip(
             "Choose a colour palette for taxa in charts.\n"
-            "'Tier (auth.)' colours by authenticity tier (default).\n"
+            "'Tier (evidence)' colours by evidence tier (default; a yes/no tally of evidence lines, not an authenticity verdict).\n"
             "Other palettes cycle through distinct colours per taxon."
         )
         palette_row.addWidget(self._palette_combo)
@@ -1392,7 +1624,7 @@ class AnalysisPanel(QWidget):
         self._fig = None
         # Per-taxon color overrides (taxid str → hex color str); empty = use palette/tier
         self._taxa_colors: Dict[str, str] = {}
-        self._active_palette: str = "Tier (auth.)"
+        self._active_palette: str = "Tier (evidence)"
         # Global options (apply to all charts)
         self._global_show_labels = True
         self._global_show_legend = True
@@ -1401,7 +1633,8 @@ class AnalysisPanel(QWidget):
         self._global_show_support = True   # tier symbols on/off
         self._global_fig_w: float = 8.0
         self._global_fig_h: float = 5.0
-        self._pub_mode: bool = False   # True while rendering a publication export
+        self._pub_mode: bool = False   # True while rendering a throw-away export figure
+        self._export_theme_active: Optional[str] = None   # 'light'/'dark' while a throw-away export renders
         self._build_ui()
 
     # ── Public API ────────────────────────────────────────────────────────────
@@ -1423,9 +1656,9 @@ class AnalysisPanel(QWidget):
         self._sample_sel.populate(self._all_samples, self._sample_colors, active_samples=active_samples)
         self._rebuild_pie_sample_combo()
         # Re-apply active palette after populate (populate always uses tier colors).
-        if self._active_palette != "Tier (auth.)" or self._taxa_colors:
+        if self._active_palette != "Tier (evidence)" or self._taxa_colors:
             color_map = self._rebuild_taxon_color_map()
-            if self._active_palette != "Tier (auth.)":
+            if self._active_palette != "Tier (evidence)":
                 self._taxa_colors.clear()
                 self._taxa_colors.update(color_map)
             self._taxa_sel.update_taxon_colors(color_map)
@@ -1445,6 +1678,7 @@ class AnalysisPanel(QWidget):
 
     def set_db_path(self, db_path: str) -> None:
         """Forward db_path to panels that query the SQLite database directly."""
+        self._export_db_path = db_path   # W34: recorded in the reproducible-code README (provenance)
         if getattr(self, "_assembly_panel", None) is not None:
             self._assembly_panel.set_db_path(db_path)
         if getattr(self, "_read_fate_panel", None) is not None:
@@ -1467,31 +1701,133 @@ class AnalysisPanel(QWidget):
                 self._chart_list.setCurrentItem(item)
                 return
 
-    def export_all_charts(self, folder: str) -> None:
-        """Render and save all charts as PNG files to *folder*."""
-        import os
-        self._init_canvas()
-        current = self._current_chart
-        for name in _CHART_NAMES:
-            self.select_chart(name)
-            fname = name.lower().replace(" ", "_").replace("/", "_") + ".png"
-            try:
-                self._fig.savefig(
-                    os.path.join(folder, fname), dpi=150,
-                    facecolor=self._fig.get_facecolor(), bbox_inches="tight",
-                )
-            except Exception:
-                pass
-        self.select_chart(current)
+    # ── Export theme (W28): every export defaults to a white page ─────────────
 
-    def copy_to_clipboard(self) -> None:
-        """Copy the current chart to the system clipboard as a PNG image."""
+    def export_theme(self) -> str:
+        """The export theme ('light' default | 'dark'), persisted in QSettings 'export/theme'."""
+        from ..export_theme import get_export_theme
+        return get_export_theme()
+
+    def _renderer_for(self, name: str):
+        return {
+            "Heatmap":            self._render_heatmap,
+            "Stacked Bar":        self._render_stacked_bar,
+            "Bubble Plot":        self._render_bubble,
+            "Bar Chart":          self._render_bar,
+            "Pie Chart":          self._render_pie,
+            "Rank Abundance":     self._render_rank_abundance,
+            "PCoA":               self._render_pcoa,
+            "PCA":                self._render_pca,
+            "Alpha Diversity":    self._render_alpha,
+            "Rarefaction Curves": self._render_rarefaction,
+            "Sample Correlation": self._render_sample_corr,
+            "Scatter Plot":       self._render_scatter,
+            "Box / Violin":       self._render_box_violin,
+            "Damage vs Reads":    self._render_dmg_reads,
+            "Damage vs Breadth":  self._render_dmg_breadth,
+            "Tier Summary":       self._render_tier_summary,
+            "Sample Damage":      self._render_sample_damage,
+        }.get(name)
+
+    def _render_export_figure(self, theme: Optional[str] = None, *, w: Optional[float] = None,
+                              h: Optional[float] = None, font_size: Optional[int] = None,
+                              extra_rc: Optional[dict] = None, axes_bg: Optional[str] = None):
+        """Render the CURRENT chart into a throw-away Figure on the export theme (white by default) and
+        return it.  The on-screen figure, canvas and rcParams are untouched."""
+        import matplotlib
+        from matplotlib.figure import Figure
+        from matplotlib.backends.backend_agg import FigureCanvasAgg
+        from ..export_theme import rc_for, apply_export_theme, normalise_theme, get_export_theme
+        from ..figure_export import apply_vector_defaults, VECTOR_RC
+        apply_vector_defaults()  # Type 42 / <text> fonts, vector colorbars: Illustrator-editable
+        theme = normalise_theme(theme) if theme else get_export_theme()
+        rc = dict(rc_for(theme))
+        rc.update(VECTOR_RC)
+        if font_size:
+            rc.update({"font.size": font_size, "axes.titlesize": font_size + 1, "axes.labelsize": font_size,
+                       "xtick.labelsize": font_size - 1, "ytick.labelsize": font_size - 1,
+                       "legend.fontsize": font_size - 1})
+        rc.update(extra_rc or {})
+        w = w or self._global_fig_w
+        h = h or self._global_fig_h
+        saved = (self._fig, self._canvas, self._pub_mode, self._global_font_size, self._export_theme_active)
+        try:
+            with matplotlib.rc_context(rc):
+                fig = Figure(figsize=(w, h), facecolor=rc["figure.facecolor"])
+                canvas = FigureCanvasAgg(fig)
+                self._fig, self._canvas = fig, canvas
+                self._pub_mode = True
+                self._export_theme_active = theme
+                if font_size:
+                    self._global_font_size = font_size
+                nodes, samples, sample_colors = self._get_active()
+                renderer = self._renderer_for(self._current_chart)
+                if renderer and nodes and samples:
+                    try:
+                        renderer(nodes, samples, sample_colors)
+                    except Exception as exc:
+                        ax = fig.add_subplot(111)
+                        ax.text(0.5, 0.5, f"Render error:\n{exc}", ha="center", va="center",
+                                transform=ax.transAxes, color="#880000", fontsize=9)
+                        ax.set_axis_off()
+                if axes_bg:
+                    for ax in fig.get_axes():
+                        ax.set_facecolor(axes_bg)
+                try:
+                    fig.tight_layout(pad=1.2)
+                except Exception:
+                    pass
+                canvas.draw()
+                apply_export_theme(fig, theme)
+                if axes_bg:
+                    for ax in fig.get_axes():
+                        ax.set_facecolor(axes_bg)
+        finally:
+            (self._fig, self._canvas, self._pub_mode, self._global_font_size,
+             self._export_theme_active) = saved
+        return fig
+
+    def _save_export(self, path, theme: Optional[str] = None, *, dpi: int = 150, **render_kw) -> None:
+        """Render the current chart on the export theme and write it (PNG/SVG/PDF/EPS by extension)."""
+        from ..export_theme import THEMES, normalise_theme, get_export_theme
+        theme = normalise_theme(theme) if theme else get_export_theme()
+        fig = self._render_export_figure(theme, **render_kw)
+        fmt = str(path).lower().rsplit(".", 1)[-1] if "." in str(path) else "png"
+        fig.savefig(path, format=fmt, dpi=dpi, bbox_inches="tight",
+                    facecolor=THEMES[theme]["fig_bg"], edgecolor="none")
+
+    def export_all_charts(self, folder: str, theme: Optional[str] = None) -> List[Tuple[str, str]]:
+        """Render and save all charts as PNG files to *folder* (export theme: white by default).
+
+        W44: failures are no longer swallowed: each is logged and collected; the list of
+        (chart name, error text) is returned so the caller can show ONE summary message."""
+        import os
+        current = self._current_chart
+        failures: List[Tuple[str, str]] = []
+        try:
+            for name in _CHART_NAMES:
+                self._current_chart = name
+                fname = name.lower().replace(" ", "_").replace("/", "_") + ".png"
+                try:
+                    self._save_export(os.path.join(folder, fname), theme, dpi=150)
+                except Exception as exc:
+                    _gui_log.warning("export_all_charts: %r failed: %s", name, exc, exc_info=True)
+                    failures.append((name, f"{type(exc).__name__}: {exc}"))
+        finally:
+            self._current_chart = current
+        return failures
+
+    def copy_to_clipboard(self, theme: Optional[str] = None) -> None:
+        """Copy the current chart to the system clipboard as a PNG image (export theme: white by default)."""
         if self._fig is None:
             return
         import io
         buf = io.BytesIO()
-        self._fig.savefig(buf, format="png", dpi=150,
-                          facecolor=self._fig.get_facecolor(), bbox_inches="tight")
+        from ..export_theme import THEMES, normalise_theme, get_export_theme
+        th = normalise_theme(theme) if theme else get_export_theme()
+        fig = self._render_export_figure(th)
+        fig.savefig(buf, format="png", dpi=150, bbox_inches="tight",
+                    facecolor=THEMES[th]["fig_bg"], edgecolor="none")
         buf.seek(0)
         from qtpy.QtGui import QImage
         from qtpy.QtWidgets import QApplication
@@ -1734,6 +2070,9 @@ class AnalysisPanel(QWidget):
         eb.setContentsMargins(6, 2, 6, 2)
         eb.setSpacing(6)
         eb.addStretch()
+        from ..export_theme import make_export_theme_combo
+        self._export_theme_combo = make_export_theme_combo()
+        eb.addWidget(self._export_theme_combo)
         for label, fmt, tip in [
             ("PNG", "png", "Export chart as PNG image"),
             ("SVG", "svg", "Export chart as SVG vector image"),
@@ -1766,11 +2105,15 @@ class AnalysisPanel(QWidget):
         self._main_tabs.addTab(_explore_w, "Exploratory")
 
         # ── Community Analysis tab ────────────────────────────────────────────
-        try:
+        self._community_panel = None
+        if not community_analysis_enabled():
+            pass   # detached for v1: no tab, no eager per-load computation
+        else:
+          try:
             from .community_panel import CommunityAnalysisPanel
             self._community_panel = CommunityAnalysisPanel()
             self._main_tabs.addTab(self._community_panel, "Community Analysis")
-        except Exception as _ce:
+          except Exception as _ce:
             from qtpy.QtWidgets import QLabel as _QL
             _ph = _QL(f"Community Analysis unavailable:\n{_ce}")
             _ph.setAlignment(Qt.AlignCenter)
@@ -1843,20 +2186,14 @@ class AnalysisPanel(QWidget):
     def _init_canvas(self) -> None:
         if self._canvas is not None:
             return
-        import matplotlib
-        style = dict(_DARK_STYLE)
-        try:
-            from fillet.gui.colours_dialog import get_chart_rcparams
-            style.update(get_chart_rcparams())
-        except Exception:
-            pass
-        matplotlib.rcParams.update(style)
+        style = self._screen_style()   # kept per-panel: NEVER written to the global rcParams (no leak)
         from matplotlib.figure import Figure
         from matplotlib.backends.backend_qtagg import (
             FigureCanvasQTAgg as FigureCanvas,
             NavigationToolbar2QT as NavToolbar,
         )
         fig_bg = style.get("figure.facecolor", "#0d1220")
+        self._canvas_container.setStyleSheet(f"background: {fig_bg};")   # follows the app theme
         # figsize here is just an initial hint — the canvas fills the widget via
         # Qt's resizeEvent, so this only matters for the very first paint.
         self._fig = Figure(figsize=(self._global_fig_w, self._global_fig_h))
@@ -1885,22 +2222,64 @@ class AnalysisPanel(QWidget):
         self._canvas_layout.addWidget(self._nav)
         self._canvas_layout.addWidget(self._scroll_area, 1)
 
-    def update_chart_colours(self) -> None:
-        """Re-apply saved chart colour overrides and redraw (called after Colours dialog)."""
-        import matplotlib
+    def _screen_style(self) -> dict:
+        """On-screen chart rcParams: _DARK_STYLE as the base, recoloured from the live app theme (C_* palette,
+        so Light themes get a light chart), then the user's Colours-dialog overrides.  Applied with
+        ``matplotlib.rc_context`` around chart creation only -- never to the global rcParams."""
         style = dict(_DARK_STYLE)
         try:
-            from fillet.gui.colours_dialog import get_chart_rcparams
-            style.update(get_chart_rcparams())
+            from .main_window import C_BG, C_PANEL, C_BORDER, C_TEXT
+            style.update({
+                "figure.facecolor": C_BG.name(), "axes.facecolor": C_PANEL.name(),
+                "axes.edgecolor": C_BORDER.name(), "grid.color": C_BORDER.name(),
+                "axes.labelcolor": C_TEXT.name(), "axes.titlecolor": C_TEXT.name(),
+                "xtick.color": C_TEXT.name(), "ytick.color": C_TEXT.name(), "text.color": C_TEXT.name(),
+            })
         except Exception:
             pass
-        matplotlib.rcParams.update(style)
+        try:
+            # only the colours the user EXPLICITLY saved in the Colours dialog override the theme-derived
+            # style (get_chart_rcparams() fills every key with the dark default, which would defeat the theme)
+            from fillet.gui.colours_dialog import _load_saved
+            saved = _load_saved() or {}
+            for key, rc_keys in (
+                ("chart_bg", ("figure.facecolor",)), ("chart_axes_bg", ("axes.facecolor",)),
+                ("chart_edge", ("axes.edgecolor",)), ("chart_grid", ("grid.color",)),
+                ("chart_text", ("axes.labelcolor", "axes.titlecolor", "xtick.color", "ytick.color", "text.color")),
+            ):
+                if saved.get(key):
+                    for rk in rc_keys:
+                        style[rk] = saved[key]
+        except Exception:
+            pass
+        return style
+
+    def _screen_is_light(self) -> bool:
+        import matplotlib.colors as mc
+        from ..export_theme import luminance
+        try:
+            return luminance(mc.to_rgb(self._screen_style()["figure.facecolor"])) > 0.5
+        except Exception:
+            return False
+
+    def update_chart_colours(self) -> None:
+        """Re-apply saved chart colour overrides and redraw (called after Colours dialog)."""
+        style = self._screen_style()
         if self._fig is not None:
             bg = style.get("figure.facecolor", "#0d1220")
             axes_bg = style.get("axes.facecolor", "#131a28")
             self._fig.set_facecolor(bg)
             for ax in self._fig.get_axes():
                 ax.set_facecolor(axes_bg)
+            self._canvas_container.setStyleSheet(f"background: {bg};")
+            if self._canvas is not None:   # widget surround follows the theme too
+                from qtpy.QtGui import QPalette as _QPalette
+                pal = self._canvas.palette()
+                pal.setColor(_QPalette.Window, QColor(bg))
+                self._canvas.setPalette(pal)
+                self._canvas.setStyleSheet(f"background: {bg};")
+                if self._scroll_area is not None:
+                    self._scroll_area.setStyleSheet(f"QScrollArea {{ border: none; background: {bg}; }}")
         self._refresh_chart()
 
     def _show_chart_colours(self) -> None:
@@ -1960,7 +2339,14 @@ class AnalysisPanel(QWidget):
 
         theme_combo = QComboBox()
         theme_combo.addItems(["White (journal standard)", "Light grey axes", "Minimal"])
-        form.addRow("Theme:", theme_combo)
+        form.addRow("Axes style:", theme_combo)
+
+        page_combo = QComboBox()
+        page_combo.addItems(["Light (white page, default)", "Dark (navy page)"])
+        page_combo.setCurrentIndex(1 if self.export_theme() == "dark" else 0)
+        page_combo.setToolTip("Background of ALL exported figures (remembered; also set in the chart "
+                              "toolbar 'Export theme' menu).")
+        form.addRow("Export theme:", page_combo)
 
         font_spin = QSpinBox()
         font_spin.setRange(6, 20)
@@ -1996,117 +2382,40 @@ class AnalysisPanel(QWidget):
         if not path:
             return
 
+        from ..export_theme import set_export_theme
+        page = set_export_theme("dark" if page_combo.currentIndex() == 1 else "light")
         self._pub_export(
             path, ext,
             w=w_spin.value(), h=h_spin.value(),
             dpi=dpi_spin.value(),
             theme=theme_combo.currentIndex(),
             font_size=font_spin.value(),
+            page=page,
         )
 
     def _pub_export(self, path: str, fmt: str, *, w: float, h: float,
-                    dpi: int, theme: int, font_size: int) -> None:
-        """Render the current chart in a light publication theme and save."""
-        import matplotlib
-        from matplotlib.figure import Figure
-        from matplotlib.backends.backend_agg import FigureCanvasAgg
-
-        bg_color = "white"
-        axes_bg = "white" if theme == 0 else ("#f5f5f5" if theme == 1 else "white")
-        text_color = "#111111"
-        spine_color = "#333333" if theme < 2 else "#999999"
-        grid_alpha = 0.15 if theme < 2 else 0.0
-
-        pub_style = {
-            "figure.facecolor": bg_color,
-            "axes.facecolor": axes_bg,
-            "text.color": text_color,
-            "axes.labelcolor": text_color,
-            "xtick.color": text_color,
-            "ytick.color": text_color,
-            "axes.edgecolor": spine_color,
-            "grid.color": "#cccccc",
+                    dpi: int, theme: int, font_size: int, page: Optional[str] = None) -> None:
+        """Render the current chart on the export theme (``page``: 'light' = white default | 'dark') with the
+        chosen axes style (``theme`` index: 0 white, 1 light-grey axes, 2 minimal) and save it."""
+        from ..export_theme import THEMES, normalise_theme, get_export_theme
+        page = normalise_theme(page) if page else get_export_theme()
+        light = page == "light"
+        axes_bg = None
+        if light and theme == 1:
+            axes_bg = "#f5f5f5"
+        spine_color = ("#333333" if theme < 2 else "#999999") if light else THEMES["dark"]["spine"]
+        extra = {
             "axes.grid": False,
+            "axes.edgecolor": spine_color,
             "font.family": "sans-serif",
-            "font.sans-serif": ["Helvetica Neue", "Arial", "Liberation Sans", "sans-serif"],
-            "font.size": font_size,
-            "axes.titlesize": font_size + 1,
-            "axes.labelsize": font_size,
-            "xtick.labelsize": font_size - 1,
-            "ytick.labelsize": font_size - 1,
-            "legend.fontsize": font_size - 1,
+            "font.sans-serif": ["DejaVu Sans", "Helvetica Neue", "Arial", "Liberation Sans"],
         }
-
-        saved_rcparams = {k: matplotlib.rcParams[k] for k in pub_style if k in matplotlib.rcParams}
-        saved_font_size = self._global_font_size
-        saved_pub = self._pub_mode
-
-        try:
-            matplotlib.rcParams.update(pub_style)
-            self._pub_mode = True
-            self._global_font_size = font_size
-
-            pub_fig = Figure(figsize=(w, h), facecolor=bg_color)
-            pub_fig.set_facecolor(bg_color)
-            pub_canvas = FigureCanvasAgg(pub_fig)
-
-            saved_fig = self._fig
-            saved_canvas = self._canvas
-            self._fig = pub_fig
-            self._canvas = pub_canvas
-
-            nodes, samples, sample_colors = self._get_active()
-            renderer = {
-                "Heatmap":            self._render_heatmap,
-                "Stacked Bar":        self._render_stacked_bar,
-                "Bubble Plot":        self._render_bubble,
-                "Bar Chart":          self._render_bar,
-                "Pie Chart":          self._render_pie,
-                "Rank Abundance":     self._render_rank_abundance,
-                "PCoA":               self._render_pcoa,
-                "PCA":                self._render_pca,
-                "Alpha Diversity":    self._render_alpha,
-                "Rarefaction Curves": self._render_rarefaction,
-                "Sample Correlation": self._render_sample_corr,
-                "Scatter Plot":       self._render_scatter,
-                "Box / Violin":       self._render_box_violin,
-                "Damage vs Reads":    self._render_dmg_reads,
-                "Damage vs Breadth":  self._render_dmg_breadth,
-                "Tier Summary":       self._render_tier_summary,
-                "Sample Damage":      self._render_sample_damage,
-            }.get(self._current_chart)
-
-            if renderer and nodes and samples:
-                try:
-                    renderer(nodes, samples, sample_colors)
-                except Exception as exc:
-                    ax = pub_fig.add_subplot(111)
-                    ax.text(0.5, 0.5, f"Render error:\n{exc}",
-                            ha="center", va="center", transform=ax.transAxes,
-                            color="#880000", fontsize=9)
-                    ax.set_axis_off()
-
-            # Fix up all axes facecolor and spine colors in pub mode
-            for ax in pub_fig.get_axes():
-                ax.set_facecolor(axes_bg)
-                for sp in ax.spines.values():
-                    sp.set_color(spine_color)
-
-            try:
-                pub_fig.tight_layout(pad=1.2)
-            except Exception:
-                pass
-
-            pub_canvas.draw()
-            pub_fig.savefig(path, format=fmt, dpi=dpi, bbox_inches="tight",
-                            facecolor=bg_color, edgecolor="none")
-
-        finally:
-            self._fig = saved_fig
-            self._canvas = saved_canvas
-            self._pub_mode = saved_pub
-            self._global_font_size = saved_font_size
-            matplotlib.rcParams.update(saved_rcparams)
+        fig = self._render_export_figure(page, w=w, h=h, font_size=font_size, extra_rc=extra, axes_bg=axes_bg)
+        for ax in fig.get_axes():
+            for sp in ax.spines.values():
+                sp.set_color(spine_color)
+        fig.savefig(path, format=fmt, dpi=dpi, bbox_inches="tight",
+                    facecolor=THEMES[page]["fig_bg"], edgecolor="none")
 
         from qtpy.QtWidgets import QMessageBox
         QMessageBox.information(self, "Pub Export", f"Saved to:\n{path}")
@@ -2125,7 +2434,7 @@ class AnalysisPanel(QWidget):
         palette = _TAXA_PALETTES.get(palette_name, [])
         if palette:
             return palette[index % len(palette)]
-        # "Tier (auth.)" sentinel — fall back to tier color
+        # "Tier (evidence)" sentinel — fall back to tier color
         t = _node_tier(node)
         if t is not None:
             return _TIER_COLORS.get(t, _COUNT_CMAP_COLORS[index % len(_COUNT_CMAP_COLORS)])
@@ -2157,7 +2466,7 @@ class AnalysisPanel(QWidget):
         color_map = self._rebuild_taxon_color_map()
         # Pre-store colors keyed by taxid so chart + checklist use identical
         # assignments regardless of which subset/order get_active_nodes() returns.
-        if palette_name != "Tier (auth.)":
+        if palette_name != "Tier (evidence)":
             self._taxa_colors.update(color_map)
         self._taxa_sel.update_taxon_colors(color_map)
         self._refresh_chart()
@@ -2175,10 +2484,19 @@ class AnalysisPanel(QWidget):
     # ── Options bar builders ──────────────────────────────────────────────────
 
     def _clear_opts(self) -> None:
+        dead = []
         while self._opts_layout.count():
             item = self._opts_layout.takeAt(0)
             if item.widget():
+                dead.append(item.widget())
                 item.widget().deleteLater()
+        # W34: drop the Python attributes that still point at the widgets just scheduled for deletion
+        # (self._pcoa_dist etc.): every reader uses getattr(self, name, None), so a stale reference to a
+        # deleted C++ object ("wrapped C/C++ object ... has been deleted") can no longer be read.
+        if dead:
+            ids = {id(w) for w in dead}
+            for name in [k for k, v in vars(self).items() if id(v) in ids]:
+                setattr(self, name, None)
 
     def _build_opts_heatmap(self) -> None:
         self._clear_opts()
@@ -2473,9 +2791,13 @@ class AnalysisPanel(QWidget):
 
     def _rebuild_pie_sample_combo(self) -> None:
         """Refresh pie sample combo when samples change (if pie opts are visible)."""
-        if not hasattr(self, "_pie_sample"):
+        if getattr(self, "_pie_sample", None) is None:
             return
-        cur = self._pie_sample.currentData()
+        try:
+            cur = self._pie_sample.currentData()
+        except RuntimeError:      # widget already deleted (chart switched)
+            self._pie_sample = None
+            return
         self._pie_sample.blockSignals(True)
         self._pie_sample.clear()
         self._pie_sample.addItem("All (merged)", "__all__")
@@ -2541,6 +2863,12 @@ class AnalysisPanel(QWidget):
     def _refresh_chart(self) -> None:
         if not self.isVisible():
             return
+        import matplotlib
+        # rc_context: the dark/themed screen style applies to THIS chart only (no global rcParams leak)
+        with matplotlib.rc_context(self._screen_style()):
+            self._refresh_chart_impl()
+
+    def _refresh_chart_impl(self) -> None:
         self._init_canvas()
         # Do NOT call set_size_inches here — the figure automatically fills the
         # canvas widget via Qt's resizeEvent.  Manually overriding the size here
@@ -2597,6 +2925,12 @@ class AnalysisPanel(QWidget):
             self._fig.tight_layout(pad=1.2)
         except Exception:
             pass
+        if self._screen_is_light():
+            # Light app theme: renderers hard-code light-on-dark colours (legend frames, tier labels,
+            # halos); run the shared recolour pass so the on-screen chart is legible too.
+            from ..export_theme import apply_export_theme
+            apply_export_theme(self._fig, "light")
+            self._fig.set_facecolor(fig_bg)
         self._canvas.draw()
         self._canvas.flush_events()
         self._canvas.update()   # force Qt repaint so no stale area remains
@@ -2604,24 +2938,23 @@ class AnalysisPanel(QWidget):
     # ── Matplotlib helpers ────────────────────────────────────────────────────
 
     def _ax_style(self, ax) -> None:
+        # Colours come from the style of the figure being drawn: the export theme while a throw-away export
+        # figure is rendered (_pub_mode), otherwise the on-screen chart style (follows the app theme).
         if getattr(self, "_pub_mode", False):
-            ax.set_facecolor("white")
-            for spine in ax.spines.values():
-                spine.set_color("#333333")
-            fs = getattr(self, '_global_font_size', 9)
-            ax.tick_params(colors="#222222", labelsize=fs - 1)
-            ax.xaxis.label.set_color("#111111")
-            ax.yaxis.label.set_color("#111111")
-            ax.title.set_color("#111111")
+            from ..export_theme import THEMES, normalise_theme
+            t = THEMES[normalise_theme(getattr(self, "_export_theme_active", None))]
+            bg, spine, ink = t["axes_bg"], t["spine"], t["fg"]
         else:
-            ax.set_facecolor("#131a28")
-            for spine in ax.spines.values():
-                spine.set_color("#2c3a4a")
-            fs = getattr(self, '_global_font_size', 9)
-            ax.tick_params(colors="#e6edf3", labelsize=fs - 1)
-            ax.xaxis.label.set_color("#e6edf3")
-            ax.yaxis.label.set_color("#e6edf3")
-            ax.title.set_color("#e6edf3")
+            st = self._screen_style()
+            bg, spine, ink = st["axes.facecolor"], st["axes.edgecolor"], st["text.color"]
+        ax.set_facecolor(bg)
+        for sp in ax.spines.values():
+            sp.set_color(spine)
+        fs = getattr(self, '_global_font_size', 9)
+        ax.tick_params(colors=ink, labelsize=fs - 1)
+        ax.xaxis.label.set_color(ink)
+        ax.yaxis.label.set_color(ink)
+        ax.title.set_color(ink)
         ax.xaxis.label.set_size(fs)
         ax.yaxis.label.set_size(fs)
         ax.title.set_size(fs + 1)
@@ -2682,28 +3015,36 @@ class AnalysisPanel(QWidget):
             col_max[col_max == 0] = 1
             data = data / col_max
 
-        if show_tier:
-            gs = GridSpec(1, 2, width_ratios=[0.04, 0.96], wspace=0.01,
-                          figure=self._fig)
-            ax_tier = self._fig.add_subplot(gs[0])
-            ax_main = self._fig.add_subplot(gs[1])
-        else:
-            ax_main = self._fig.add_subplot(111)
+        # W34: the tier strip sits directly LEFT of the heatmap and the taxon labels go on the STRIP axes
+        # (to its left), so a label can never run under the strip; the old layout drew the labels of the
+        # main axes into the strip and put the "Tier" axis label on top of them.
+        use_strip = bool(show_tier and show_support)
+        cax = None
+        ax_main = self._fig.add_subplot(111)
+        if use_strip:
+            # The strip is a child (inset) axes just left of the heatmap: tight_layout then reserves the room
+            # for its taxon labels (a GridSpec with wspace is not tight_layout compatible and the labels ran
+            # off the figure).
+            ax_tier = ax_main.inset_axes([-0.034, 0.0, 0.028, 1.0])
 
         self._ax_style(ax_main)
 
-        im = ax_main.imshow(data, aspect="auto", cmap=self._count_cmap(),
-                            interpolation="nearest")
+        from ..figure_export import vector_matrix
+        im = vector_matrix(ax_main, data, cmap=self._count_cmap())  # vector cells (no bitmap)
         if show_legend:
-            self._fig.colorbar(im, ax=ax_main, shrink=0.7, pad=0.02,
-                               label="sqrt(reads)" if log_scale == 'sqrt'
+            _cb_kw = dict(cax=cax) if cax is not None else dict(ax=ax_main, shrink=0.7, pad=0.02)
+            self._fig.colorbar(im, label="sqrt(reads)" if log_scale == 'sqrt'
                                else "log(reads+1)" if log_scale
-                               else "normalised" if normalize else "reads")
+                               else "normalised" if normalize else "reads", **_cb_kw)
 
         # Y labels coloured by tier
-        n_names = [nm[:32] for nm in names]
-        ax_main.set_yticks(range(len(n_names)))
-        ytick_labels = ax_main.set_yticklabels(n_names, fontsize=fs - 1)
+        n_names = [heatmap_label(nm) for nm in names]
+        ax_lab = ax_tier if use_strip else ax_main
+        ax_lab.set_yticks(range(len(n_names)))
+        ytick_labels = ax_lab.set_yticklabels(n_names, fontsize=fs - 1)
+        if use_strip:
+            ax_main.set_yticks([])
+            ax_lab.tick_params(axis="y", length=0, pad=3)
         for i, (lbl, node) in enumerate(zip(ytick_labels, nodes)):
             t = _node_tier(node)
             lbl.set_color(_TIER_COLORS.get(t, "#e6edf3") if t is not None else "#e6edf3")
@@ -2715,11 +3056,14 @@ class AnalysisPanel(QWidget):
         if annotate and len(nodes) <= 25 and len(samples) <= 12:
             for i in range(data.shape[0]):
                 for j in range(data.shape[1]):
+                    # in-cell value: black/white chosen from the luminance of the cell actually drawn (the old
+                    # data-fraction rule was inverted for this colormap); gid keeps the export-theme
+                    # recolour pass from overriding it.
                     ax_main.text(j, i, str(mat[i, j]), ha="center", va="center",
-                                 fontsize=max(4, fs - 4),
-                                 color="white" if data[i, j] < data.max() * 0.6 else "black")
+                                 fontsize=max(4, fs - 4), gid="on_cell",
+                                 color=_cell_text_color(im, data[i, j]))
 
-        if show_tier and show_support:
+        if use_strip:
             self._ax_style(ax_tier)
             tier_colors = [[_TIER_COLORS.get(_node_tier(n), "#7890a0") if _node_tier(n) is not None else "#7890a0"]
                            for n in nodes]
@@ -2728,10 +3072,20 @@ class AnalysisPanel(QWidget):
                 ax_tier.add_patch(mpatches.Rectangle(
                     (0, i - 0.5), 1, 1, color=row_c[0]))
             ax_tier.set_xlim(0, 1)
-            ax_tier.set_ylim(-0.5, len(nodes) - 0.5)
-            ax_tier.set_yticks([])
+            # row 0 at the TOP, like the heatmap (its y axis is inverted); the old (-0.5, n-0.5) order drew the
+            # tier colours bottom-up, i.e. reversed relative to the taxon labels
+            ax_tier.set_ylim(len(nodes) - 0.5, -0.5)
+            # re-assert the label ticks after _ax_style / set_ylim, keep the tier colour of each label
+            ax_tier.set_yticks(range(len(n_names)))
+            ax_tier.set_yticklabels(n_names, fontsize=fs - 1)
+            ax_tier.tick_params(axis="y", length=0, pad=3)
+            for lbl, node in zip(ax_tier.get_yticklabels(), nodes):
+                t = _node_tier(node)
+                lbl.set_color(_TIER_COLORS.get(t, "#e6edf3") if t is not None else "#e6edf3")
             ax_tier.set_xticks([])
-            ax_tier.set_ylabel("Tier", fontsize=fs - 2)
+            # "Tier" caption ABOVE the strip (title slot): it cannot meet the taxon labels, which lie inside the
+            # strip's vertical extent
+            ax_tier.set_title("Tier", fontsize=fs - 2, pad=3)
             for spine in ax_tier.spines.values():
                 spine.set_visible(False)
 
@@ -2814,7 +3168,7 @@ class AnalysisPanel(QWidget):
         ax = self._fig.add_subplot(111)
         self._ax_style(ax)
         vmax = data.max() or 1
-        use_palette = (self._active_palette != "Tier (auth.)"
+        use_palette = (self._active_palette != "Tier (evidence)"
                        or bool(self._taxa_colors))
         col_list = list(sample_colors.values())
         for i, (name, node) in enumerate(zip(names, nodes)):
@@ -2884,7 +3238,7 @@ class AnalysisPanel(QWidget):
         ax = self._fig.add_subplot(111)
         self._ax_style(ax)
 
-        use_palette = (self._active_palette != "Tier (auth.)" or bool(self._taxa_colors))
+        use_palette = (self._active_palette != "Tier (evidence)" or bool(self._taxa_colors))
         if use_palette:
             colors = [self._taxa_color_for(n, i) for i, n in enumerate(disp_nodes)]
         elif color_mode == "By tier":
@@ -2938,7 +3292,7 @@ class AnalysisPanel(QWidget):
     def _render_pie(self, nodes, samples, sample_colors) -> None:
         sid = None
         max_slices = 12
-        if hasattr(self, "_pie_sample"):
+        if getattr(self, "_pie_sample", None) is not None and getattr(self, "_pie_max", None) is not None:
             sid = self._pie_sample.currentData()
             max_slices = self._pie_max.value()
 
@@ -3202,7 +3556,8 @@ class AnalysisPanel(QWidget):
         self._ax_style(ax)
         import matplotlib.colors as mc
         cmap = mc.LinearSegmentedColormap.from_list("corr", ["#e03838", "#1c2536", "#50b840"])
-        im = ax.imshow(R_arr, vmin=-1, vmax=1, cmap=cmap, aspect="auto")
+        from ..figure_export import vector_matrix
+        im = vector_matrix(ax, R_arr, cmap=cmap, vmin=-1, vmax=1)  # vector cells (no bitmap)
         self._fig.colorbar(im, ax=ax, shrink=0.7, label="r")
         # Global options
         show_labels = getattr(self, '_global_show_labels', True)
@@ -3210,14 +3565,14 @@ class AnalysisPanel(QWidget):
 
         ax.set_xticks(range(n))
         ax.set_yticks(range(n))
-        ax.set_xticklabels(samples, rotation=35, ha="right", fontsize=fs - 1)
-        ax.set_yticklabels(samples, fontsize=fs - 1)
+        ax.set_xticklabels([heatmap_label(s_, 24) for s_ in samples], rotation=35, ha="right", fontsize=fs - 1)
+        ax.set_yticklabels([heatmap_label(s_, 24) for s_ in samples], fontsize=fs - 1)
         ax.set_title(f"{method} correlation — samples")
         if show_v and show_labels and n <= 12:
             for i in range(n):
                 for j in range(n):
-                    ax.text(j, i, f"{R_arr[i,j]:.2f}", ha="center", va="center",
-                            fontsize=max(4, fs - 3), color="white")
+                    ax.text(j, i, f"{R_arr[i,j]:.2f}", ha="center", va="center", gid="on_cell",
+                            fontsize=max(4, fs - 3), color=_cell_text_color(im, R_arr[i, j]))
 
     def _render_scatter(self, nodes, samples, sample_colors) -> None:
         from ..authenticity_spokes import tier_rank
@@ -3454,7 +3809,7 @@ class AnalysisPanel(QWidget):
             ax.set_xticks(x)
             ax.set_xticklabels(samples, rotation=30, ha="right", fontsize=fs - 1)
             ax.set_ylabel("Number of taxa")
-            ax.set_title("Authenticity tier counts per sample")
+            ax.set_title("Evidence tier counts per sample")
             if show_legend:
                 ax.legend(fontsize=max(5, fs - 2), framealpha=0.25, facecolor="#1c2536", edgecolor="#2c3a4a")
         else:
@@ -3475,7 +3830,7 @@ class AnalysisPanel(QWidget):
             colors = [_TIER_COLORS[t] for t in all_tiers]
             bars = ax.bar(labels, counts, color=colors, edgecolor="#0d1220", linewidth=0.4)
             ax.set_ylabel("Number of taxa")
-            ax.set_title("Authenticity tier summary")
+            ax.set_title("Evidence tier summary")
             ax.tick_params(axis="x", labelsize=fs - 2)
             if show_labels:
                 for bar, cnt in zip(bars, counts):
@@ -3549,13 +3904,9 @@ class AnalysisPanel(QWidget):
             ext_filter,
         )
         if path:
-            orig_w, orig_h = self._fig.get_size_inches()
-            self._fig.set_size_inches(self._global_fig_w, self._global_fig_h)
-            try:
-                self._fig.savefig(path, dpi=150, facecolor=self._fig.get_facecolor(),
-                                  bbox_inches="tight")
-            finally:
-                self._fig.set_size_inches(orig_w, orig_h)
+            # Throw-away figure on the export theme (white page by default; 'Export: Dark' option);
+            # SVG keeps <text> (figure_export vector defaults); the on-screen chart is untouched.
+            self._save_export(path, None, dpi=150)
 
     def _export_csv(self) -> None:
         import csv
@@ -3577,17 +3928,29 @@ class AnalysisPanel(QWidget):
         methods already use, so the exported R script matches what's on
         screen (which sample the Pie chart is sliced to, which two metrics
         the Scatter plot compares, etc.)."""
+        # W34: every widget read is guarded. The per-chart option widgets are rebuilt (and the old ones
+        # deleteLater'd) whenever the chart changes, so a Python attribute can reference a deleted C++
+        # object; reading it raises RuntimeError. A control that cannot be read falls back to its default.
         def _text(name, default):
-            w = getattr(self, name, None)
-            return w.currentText() if w is not None else default
+            try:
+                w = getattr(self, name, None)
+                return w.currentText() if w is not None else default
+            except (RuntimeError, AttributeError):
+                return default
 
         def _checked(name, default):
-            w = getattr(self, name, None)
-            return w.isChecked() if w is not None else default
+            try:
+                w = getattr(self, name, None)
+                return w.isChecked() if w is not None else default
+            except (RuntimeError, AttributeError):
+                return default
 
         opts: Dict[str, object] = {}
-        pie_sid = getattr(self, "_pie_sample", None)
-        pie_sid = pie_sid.currentData() if pie_sid is not None else None
+        try:
+            pie_sid = getattr(self, "_pie_sample", None)
+            pie_sid = pie_sid.currentData() if pie_sid is not None else None
+        except (RuntimeError, AttributeError):
+            pie_sid = None
         opts["pie_col"] = f"reads_{pie_sid}" if pie_sid and pie_sid != "__all__" else "reads_total_calc"
         opts["dist_method"] = "jaccard" if _text("_pcoa_dist", "Bray-Curtis") == "Jaccard" else "bray"
         opts["alpha_metric"] = _text("_alpha_metric", "Shannon H'")
@@ -3599,6 +3962,33 @@ class AnalysisPanel(QWidget):
         opts["box_metric"] = box_metric if box_metric in ("reads", "damage", "breadth") else "reads"
         opts["stacked"] = _checked("_tier_stacked", False)
         opts["sdmg_type"] = _text("_sdmg_type", "Violin")
+        # on-screen options that change what the chart shows (W34: carried into the script)
+        opts["log_scale"] = _text("_hm_scale", "Linear") == "Log"
+        opts["normalize"] = _checked("_hm_norm", False)
+        opts["annotate"] = _checked("_hm_annot", False)
+        opts["tier_strip"] = _checked("_hm_tier", True) and bool(getattr(self, "_global_show_support", True))
+
+        def _value(name, default):
+            try:
+                w = getattr(self, name, None)
+                return int(w.value()) if w is not None else default
+            except (RuntimeError, AttributeError, TypeError, ValueError):
+                return default
+
+        opts["sb_max"] = _value("_sb_max", 15)
+        opts["sb_prop"] = _checked("_sb_norm", False)
+        opts["bb_tier"] = _checked("_bb_color_tier", True)
+        opts["bb_log"] = _checked("_bb_log", False)
+        opts["bar_sort"] = _text("_bar_sort", "List order")
+        opts["bar_log"] = _checked("_bar_log", False)
+        opts["pie_max"] = _value("_pie_max", 12)
+        opts["ra_log"] = _checked("_ra_log", True)
+        opts["global_scale"] = str(getattr(self, "_global_scale", "Linear") or "Linear")
+        try:
+            opts["font_size"] = int(getattr(self, "_global_font_size", 9))
+        except (TypeError, ValueError):
+            opts["font_size"] = 9
+        opts["show_legend"] = bool(getattr(self, "_global_show_legend", True))
         return opts
 
     def _export_reproducible(self) -> None:
@@ -3624,39 +4014,97 @@ class AnalysisPanel(QWidget):
         if not path:
             return
 
-        header, rows = _build_export_rows(nodes, samples)
-        csv_buf = io.StringIO()
-        import csv as _csv
-        w = _csv.writer(csv_buf)
-        w.writerow(header)
-        w.writerows(rows)
-        csv_bytes = csv_buf.getvalue().encode("utf-8")
-
-        opts = self._gather_chart_options()
-        script = _build_r_script(
-            chart, opts, samples, dict(_TIER_COLORS),
-            fig_w=getattr(self, "_global_fig_w", 8.0), fig_h=getattr(self, "_global_fig_h", 5.0),
-        )
-
+        files = self._build_reproducible_bundle(chart, nodes, samples, sample_colors)
         with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-            zf.writestr("data.csv", csv_bytes)
-            zf.writestr("plot.R", script.encode("utf-8"))
-            readme = (
-                f"Fillet reproducible export — {chart}\n"
-                "Files:\n"
-                "  data.csv — taxon × sample read/metric matrix (reads_<sample>,\n"
-                "             dmg_<sample> per-sample columns; tier/damage/breadth/\n"
-                "             posterior are taxon-level aggregates)\n"
-                "  plot.R   — standalone R script that reproduces this chart, no\n"
-                "             Fillet installation required\n\n"
-                "Requirements: R with the ggplot2 package\n"
-                "  install.packages(\"ggplot2\")\n"
-                "Usage: Rscript plot.R   (run from this directory)\n"
-            )
-            zf.writestr("README.txt", readme.encode("utf-8"))
+            for name, blob in files.items():
+                zf.writestr(name, blob)
 
         from qtpy.QtWidgets import QMessageBox
         QMessageBox.information(self, "Code Export", f"Saved reproducible archive to:\n{path}")
+
+    def _provenance_lines(self) -> List[str]:
+        """Where the exported numbers come from (best effort, never raises)."""
+        lines: List[str] = []
+        db = getattr(self, "_export_db_path", None)
+        try:
+            lines.append(f"Source file: {db}" if db else "Source file: (not recorded)")
+            if db:
+                import sqlite3
+                con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+                try:
+                    params = {k: v for k, v in con.execute(
+                        "SELECT param_key, param_value FROM pipeline_params WHERE stage='classify'")}
+                finally:
+                    con.close()
+                for k in ("fillet_version", "composite_version", "min_composite_authenticity",
+                          "min_composite_authenticity_v2", "min_composite_authenticity_v2_leaf",
+                          "tier_scheme", "last_whole_read", "udg_treatment", "run_timestamp"):
+                    if params.get(k) not in (None, ""):
+                        lines.append(f"  classify {k}: {params[k]}")
+        except Exception:
+            pass
+        return lines
+
+    def _build_reproducible_bundle(self, chart: str, nodes: List[dict], samples: List[str],
+                                   sample_colors: Optional[Dict[str, str]] = None,
+                                   dark: Optional[bool] = None) -> Dict[str, bytes]:
+        """{filename: bytes} of the reproducible-code archive (data.csv, plot.R, README.txt).
+        Never raises on stale option widgets (W34): unreadable controls fall back to their defaults.
+
+        data.csv is the same FINAL gated per-taxon table the viewer draws from (the classifier's gated
+        summary: tiers, damage, reads after the final gating), plus the on-screen colour of each taxon; the
+        script is white-page by default (`dark <- TRUE` for the dark variant, following the Export theme)."""
+        import csv as _csv
+        import io
+        try:
+            opts = self._gather_chart_options()
+        except Exception:      # belt and braces: the export must never fail on a control
+            opts = {}
+        if dark is None:
+            try:
+                from ..export_theme import get_export_theme
+                dark = get_export_theme() == "dark"
+            except Exception:
+                dark = False
+
+        def _colour(node, i):
+            try:
+                return self._taxa_color_for(node, i)
+            except Exception:
+                return ""
+
+        header, rows = _build_export_rows(nodes, samples, color_fn=_colour)
+        csv_buf = io.StringIO()
+        w = _csv.writer(csv_buf)
+        w.writerow(header)
+        w.writerows(rows)
+        script = _build_r_script(
+            chart, opts, samples, dict(_TIER_COLORS),
+            fig_w=getattr(self, "_global_fig_w", 8.0), fig_h=getattr(self, "_global_fig_h", 5.0),
+            sample_colors=sample_colors, dark=bool(dark),
+        )
+        readme = (
+            f"Fillet reproducible export — {chart}\n"
+            "Files:\n"
+            "  data.csv — taxon × sample read/metric matrix (reads_<sample>, dmg_<sample> per-sample\n"
+            "             columns; tier/damage/breadth/posterior are taxon-level aggregates;\n"
+            "             taxon_color = the colour the viewer draws the taxon in)\n"
+            "             Columns: " + ", ".join(header) + "\n"
+            "             Rows are in the order shown in the viewer (top to bottom for the Heatmap).\n"
+            "  plot.R   — standalone R script that reproduces this chart (same colours, ordering,\n"
+            "             labels and the on-screen options at export time); no Fillet installation needed\n"
+            "             (ggplot2 >= 3.5; the Heatmap legend/frame theme needs it)\n\n"
+            "Data provenance: the numbers are the FINAL gated classification summary shown in the Fillet\n"
+            "viewer (not raw LCA output); only taxa/samples ticked in the Analysis panel are included.\n"
+            + "\n".join(self._provenance_lines()) + "\n\n"
+            "Page colour: white by default; set `dark <- TRUE` at the top of plot.R for the dark variant"
+            f" (this export used the {'dark' if dark else 'light'} Export theme).\n\n"
+            "Requirements: R with the ggplot2 and scales packages\n"
+            "  install.packages(c(\"ggplot2\", \"scales\"))\n"
+            "Usage: Rscript plot.R   (run from this directory)\n"
+        )
+        return {"data.csv": csv_buf.getvalue().encode("utf-8"), "plot.R": script.encode("utf-8"),
+                "README.txt": readme.encode("utf-8")}
 
     # ── Visibility ────────────────────────────────────────────────────────────
 

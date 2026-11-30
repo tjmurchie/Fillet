@@ -37,13 +37,16 @@ class TestTierBadgeVisibility:
         panel = AuthenticationPanel()
         panel.load_node(_node(tier=0))
         assert panel._tier_badge.isHidden() is False
-        assert panel._tier_badge.text() == "T0 Rejected"
+        assert panel._tier_badge.text().startswith("✕ T0")
+        assert "flagged" in panel._tier_badge.text() and "Rejected" not in panel._tier_badge.text()
 
     def test_tier_one_shows_badge(self):
         panel = AuthenticationPanel()
         panel.load_node(_node(tier=1))
         assert panel._tier_badge.isHidden() is False
-        assert panel._tier_badge.text() == "T1 Excellent"
+        assert panel._tier_badge.text().startswith("★ T1")
+        assert "Excellent" not in panel._tier_badge.text()
+        assert "lines)" in panel._tier_badge.text()   # n/N (legacy fixture: n/7)
 
     def test_no_tier_data_hides_badge(self):
         panel = AuthenticationPanel()
@@ -64,10 +67,15 @@ class TestPanelLevelTooltips:
     def test_canvas_has_a_tooltip_explaining_both_scatters(self):
         panel = AuthenticationPanel()
         panel.load_node(_node(tier=2))
-        tip = panel._canvas.toolTip()
-        assert "Classification Evidence" in tip
+        # W67: the canvas has NO widget tooltip (a single tooltip owner answers dot vs empty-area); the plot-level help
+        # is the card's help text / '?' icon
+        from fillet.gui.auth_plot_cards import plot_help_text
+        assert panel._canvas.toolTip() == ""
+        tip = " ".join(plot_help_text(c.spec, c.cfg) for c in panel.slots)
+        assert "Classification evidence" in tip
         assert "Authentication" in tip
-        assert "Modern/contaminant" in tip
+        assert "Modern/contaminant" not in tip and "Authentic" not in tip.replace("Authentication", "")
+        assert "not a verdict" in tip
 
 
 class TestTierTooltipMatchesRealLogic:
@@ -93,8 +101,11 @@ class TestTierTooltipMatchesRealLogic:
         tip = panel._tier_badge.toolTip()
         for snippet in self._OLD_FICTIONAL_SNIPPETS:
             assert snippet not in tip, f"stale fictional tooltip text still present: {snippet!r}"
-        assert "support line" in tip
-        assert "damage floor" in tip or "tier-1 floor" in tip
+        # default (no file loaded): the shipped c5 scheme, labelled provisional, never the retired names
+        assert "evidence line" in tip and "provisional" in tip
+        assert "Coverage" in tip and "NOT an authenticity verdict" in tip
+        for retired in ("Authentication tier", "Excellent", "Uncertain", "Rejected"):
+            assert retired not in tip
 
     def test_details_row_tier_tooltip_describes_evidence_line_count(self):
         panel = AuthenticationPanel()
@@ -109,14 +120,15 @@ class TestTierTooltipMatchesRealLogic:
             if row_lay.count() < 2:
                 continue
             lbl_widget = row_lay.itemAt(0).widget()
-            if lbl_widget is not None and lbl_widget.text() == "Tier:":
+            if lbl_widget is not None and lbl_widget.text() == "Evidence tier:":
                 tip = lbl_widget.toolTip()
                 break
-        assert tip is not None, "no 'Tier' row found in Details metrics"
+        assert tip is not None, "no 'Evidence tier' row found in Details metrics"
         for snippet in self._OLD_FICTIONAL_SNIPPETS:
             assert snippet not in tip, f"stale fictional tooltip text still present: {snippet!r}"
-        assert "support line" in tip
-        assert "damage floor" in tip or "tier-1 floor" in tip
+        # a node without a recorded scheme is a legacy-scheme file: the tooltip says so and counts seven lines
+        assert "evidence line" in tip and "legacy" in tip
+        assert "This taxon: tier 2" in tip
 
 
 def _multi_sample_node(by_sample, taxid="1", name="TestTaxon"):
@@ -198,7 +210,7 @@ class TestAuthScatterPerSampleTerminusCT:
         }
         panel = AuthenticationPanel()
         panel.load_node(_multi_sample_node(by_sample))
-        ax2 = panel._fig.axes[1]
+        ax2 = panel.slots[1].figure.axes[0]
         ys = [pt[1] for pt in ax2.collections[0].get_offsets()]
         assert ys == pytest.approx([0.01, 0.18])
 
@@ -211,17 +223,20 @@ class TestAuthScatterPerSampleTerminusCT:
         }
         panel = AuthenticationPanel()
         panel.load_node(_multi_sample_node(by_sample))
-        # Live DmgWorker pos-1 rates differ per sample -- the bug broadcast
+        # Live DmgWorker rates differ per sample -- the bug broadcast
         # max(values())==0.18 (or whichever arrived last) to BOTH points.
+        # W23: the STORED pooled 5-position rate wins over the live preview value (which is
+        # only a fallback for a sample without a stored rate), so the points stay per-sample.
         panel.update_terminus_ct({"low_signal": 0.005, "high_damage": 0.18}, 0.0)
-        ax2 = panel._fig.axes[1]
+        ax2 = panel.slots[1].figure.axes[0]
         ys = [pt[1] for pt in ax2.collections[0].get_offsets()]
-        assert ys == pytest.approx([0.005, 0.18])
+        assert ys == pytest.approx([0.01, 0.18])
         assert ys[0] != ys[1]
 
     def test_live_terminus_falls_back_to_per_sample_precomputed_when_missing(self):
-        # A sample not covered by the live DmgWorker dict falls back to its OWN
-        # pre-computed terminus_ct_5p, not the other sample's live value.
+        # A sample not covered by the live DmgWorker dict uses its OWN pre-computed
+        # terminus_ct_5p, not the other sample's live value. W23: the stored pooled value
+        # also wins for the sample that HAS a live value.
         by_sample = {
             "no_live_data": {"hard_reads": 200, "best_reference_breadth": 0.85,
                               "mean_posterior": 0.95, "terminus_ct_5p": 0.15},
@@ -231,6 +246,19 @@ class TestAuthScatterPerSampleTerminusCT:
         panel = AuthenticationPanel()
         panel.load_node(_multi_sample_node(by_sample))
         panel.update_terminus_ct({"has_live_data": 0.19}, 0.0)
-        ax2 = panel._fig.axes[1]
+        ax2 = panel.slots[1].figure.axes[0]
         ys = [pt[1] for pt in ax2.collections[0].get_offsets()]
-        assert ys == pytest.approx([0.15, 0.19])
+        assert ys == pytest.approx([0.15, 0.18])
+
+    def test_live_value_is_used_only_without_a_stored_rate(self):
+        by_sample = {
+            "stored": {"hard_reads": 200, "best_reference_breadth": 0.85,
+                        "mean_posterior": 0.95, "terminus_ct_5p": 0.15},
+            "no_stored": {"hard_reads": 500, "best_reference_breadth": 0.92,
+                           "mean_posterior": 0.98, "terminus_ct_5p": 0.0},
+        }
+        panel = AuthenticationPanel()
+        panel.load_node(_multi_sample_node(by_sample))
+        panel.update_terminus_ct({"no_stored": 0.07}, 0.0)
+        ys = [pt[1] for pt in panel.slots[1].figure.axes[0].collections[0].get_offsets()]
+        assert ys == pytest.approx([0.15, 0.07])

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "fillet"
-version = "1.0.0"
+version = "1.1.0"
 description = "TackleBox: Fillet — RELIC-LCA metagenomics pipeline and interactive browser for ancient environmental DNA."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -54,7 +54,7 @@ Repository = "https://github.com/tjmurchie/fillet"
 where = ["src"]
 
 [tool.setuptools.package-data]
-fillet = ["data/*.toml", "data/*.html", "data/*.train", "data/palaeo_db/*.sqlite", "data/palaeo_db/*.tsv", "data/plausibility/*.tsv", "gui/resources/*"]
+fillet = ["_build_info.json", "data/*.toml", "data/*.html", "data/*.train", "data/palaeo_db/*.sqlite", "data/palaeo_db/*.tsv", "data/palaeo_db/*.json", "data/plausibility/*.tsv", "data/reference/*.txt", "gui/resources/*", "gui/resources/skull_icons/*.png"]
 
 # Matches TackleBox/ruff.toml's rule selection -- see that file's comments for rationale
 # (in particular, why UP/pyupgrade is deliberately left out of the baseline).

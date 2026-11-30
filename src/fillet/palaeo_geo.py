@@ -1208,8 +1208,9 @@ def builtin_raw_records(db_path: str | Path) -> List[RawRecord]:
     """Every row of the bundled palaeo database as :class:`RawRecord`. Presence extents
     wider than 90 degrees of longitude or 60 of latitude are dropped (they cannot place
     a taxon anywhere useful)."""
-    from .palaeo_db import read_builtin_palaeo_db
+    from .palaeo_db import read_builtin_palaeo_db, warn_builtin_db_missing
 
+    warn_builtin_db_missing(db_path)     # W97: loud (once per run), still degrades to no palaeo records
     out: List[RawRecord] = []
     for rec in read_builtin_palaeo_db(db_path):
         extent = None

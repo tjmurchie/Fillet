@@ -117,7 +117,7 @@ class TestDetailPanelTierZero:
             "metrics": {"authenticity_tier": 0, "authenticity_badge": "X", "by_sample": {}},
         }
         panel.show_node(node)
-        assert "Authenticity" in panel._field_labels
+        assert "Evidence tier" in panel._field_labels
 
     def test_tier_one_still_shows_authenticity_row(self):
         panel = TaxonDetailPanel()
@@ -126,7 +126,7 @@ class TestDetailPanelTierZero:
             "metrics": {"authenticity_tier": 1, "authenticity_badge": "★", "by_sample": {}},
         }
         panel.show_node(node)
-        assert "Authenticity" in panel._field_labels
+        assert "Evidence tier" in panel._field_labels
 
     def test_no_tier_data_and_no_damage_omits_authenticity_row(self):
         panel = TaxonDetailPanel()
@@ -135,7 +135,7 @@ class TestDetailPanelTierZero:
             "metrics": {"by_sample": {}},
         }
         panel.show_node(node)
-        assert "Authenticity" not in panel._field_labels
+        assert "Evidence tier" not in panel._field_labels
 
 
 class TestDetailPanelPerSampleTierFallback:
@@ -159,7 +159,7 @@ class TestDetailPanelPerSampleTierFallback:
             }},
         }
         panel.show_node(node)
-        assert self._authenticity_text(panel) == "✕  tier 0"
+        assert self._authenticity_text(panel).startswith("✕  tier 0  (") and self._authenticity_text(panel).endswith(" lines)")
 
     def test_weakest_real_tier_wins_with_its_own_badge(self):
         panel = TaxonDetailPanel()
@@ -171,7 +171,7 @@ class TestDetailPanelPerSampleTierFallback:
             }},
         }
         panel.show_node(node)
-        assert self._authenticity_text(panel) == "◇  tier 4"
+        assert self._authenticity_text(panel).startswith("◇  tier 4  (") and self._authenticity_text(panel).endswith(" lines)")
 
     def test_tree_node_uses_the_same_rule(self):
         from fillet.gui.tree_graphics import _LayoutNode
@@ -702,6 +702,10 @@ def _shortcut_collisions(win):
         seq = shortcut.key()
         if seq.isEmpty():
             continue
+        # W41a: attach_explainer() gives each widget its own F1 with Qt.WidgetShortcut context (active only while
+        # that widget has focus), so those can never be ambiguous with a window-level shortcut or each other.
+        if shortcut.context() == Qt.WidgetShortcut:
+            continue
         _record(seq.toString(), f"QShortcut({seq.toString()!r})")
 
     return collisions
@@ -1160,7 +1164,7 @@ class TestColorLegendPanelTracksActiveMode:
     def test_defaults_to_authenticity_tier_legend(self):
         panel = ColorLegendPanel()
         txt = panel._text.toPlainText()
-        assert "Authenticity badges" in txt
+        assert "Evidence-tier badges" in txt
         assert "Simulation truth" not in txt
 
     def test_switching_to_simulation_mode_swaps_the_legend_content(self):
@@ -1170,14 +1174,14 @@ class TestColorLegendPanelTracksActiveMode:
         assert "Simulation truth" in txt
         assert "Exact species match" in txt  # TP_exact label
         assert "different phylum/kingdom" in txt  # FP_severe label
-        assert "Authenticity badges" not in txt
+        assert "Evidence-tier badges" not in txt
 
     def test_switching_back_to_tier_restores_authenticity_legend(self):
         panel = ColorLegendPanel()
         panel.set_color_mode("simulation")
         panel.set_color_mode("tier")
         txt = panel._text.toPlainText()
-        assert "Authenticity badges" in txt
+        assert "Evidence-tier badges" in txt
         assert "Simulation truth" not in txt
 
     def test_threshold_modes_get_their_own_legend(self):
@@ -1185,14 +1189,15 @@ class TestColorLegendPanelTracksActiveMode:
         panel.set_color_mode("damage")
         txt = panel._text.toPlainText()
         assert "Strong aDNA damage signal" in txt
-        assert "Authenticity badges" not in txt
+        assert "pooled C->T 5' >= 10%" in txt          # W51 N15: the legend quotes the thresholds
+        assert "Evidence-tier badges" not in txt
 
     def test_sample_mode_shows_no_redundant_second_section(self):
         panel = ColorLegendPanel()
         panel.update_legend({"S1": QColor("#3498e0")}, {})
         panel.set_color_mode("sample")
         txt = panel._text.toPlainText()
-        assert "Authenticity badges" not in txt
+        assert "Evidence-tier badges" not in txt
         assert "Simulation truth" not in txt
 
     def test_same_mode_set_twice_is_a_cheap_noop(self):
@@ -1877,7 +1882,38 @@ class TestExportHtmlReportUsesCanonicalTierColors:
             ],
         }
 
+    def test_light_default_is_white_page_with_legible_tier_red(self, tmp_path, monkeypatch):
+        # W28: the HTML report defaults to a white page; tier colours keep their hue but reach >= 4.5:1.
+        import re
+        import matplotlib.colors as mc
+        from fillet.export_theme import contrast
+        from fillet.gui.main_window import FilletMainWindow
+        monkeypatch.delenv("FILLET_EXPORT_THEME", raising=False)
+        monkeypatch.setattr("fillet.export_theme.get_export_theme", lambda settings=None: "light")
+        win = FilletMainWindow()
+        try:
+            win._tree_data = self._make_tree()
+            win._samples = ["S1"]
+            win._merged_sources = [str(tmp_path / "sample.fillet")]
+            out_path = tmp_path / "report.html"
+            monkeypatch.setattr("fillet.gui.main_window.QFileDialog.getSaveFileName",
+                                lambda *a, **kw: (str(out_path), ""))
+            monkeypatch.setattr("fillet.gui.main_window.QMessageBox.information", lambda *a, **kw: None)
+            win.export_html_report()
+            html = out_path.read_text(encoding="utf-8")
+            assert "body{background:#ffffff;color:#111111" in html
+            m = re.search(r'style="color:(#[0-9a-f]{6});">✕', html)
+            assert m, "tier 0 cell must still carry a (legible-red) colour"
+            assert contrast(mc.to_rgb(m.group(1)), (1, 1, 1)) >= 4.5
+            r, g, b = mc.to_rgb(m.group(1))
+            assert r > g and r > b            # still red, never gold
+        finally:
+            win.close()
+            win.deleteLater()
+
     def test_tier_0_renders_canonical_red_not_gold(self, tmp_path, monkeypatch):
+        # canonical (undarkened) palette is what the explicit dark export option writes (W28)
+        monkeypatch.setenv("FILLET_EXPORT_THEME", "dark")
         from fillet.gui.main_window import FilletMainWindow
         from fillet.gui.tree_graphics import _AUTH_TIER_COLORS
 

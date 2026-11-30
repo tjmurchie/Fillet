@@ -17,6 +17,8 @@ from qtpy.QtWidgets import (
 from qtpy.QtCore import Qt, QThread, Signal, QSize  # noqa: F401 (QSize used in sizeHint)
 from qtpy.QtGui import QColor, QFont
 
+from .explainer_widgets import ExplainerButton   # W41a
+
 # ── Tier display ──────────────────────────────────────────────────────────────
 _TIER_COLORS: Dict[str, str] = {
     "A": "#2ecc71",
@@ -45,9 +47,12 @@ _KINGDOM_FILTER_MAP: Dict[str, str] = {
 # "mito"/"chloroplast"/"bacteria"/"nuclear" -- an earlier version of this list
 # had "cp" instead of "chloroplast", which never matched any real candidate.
 _GENOME_TYPE_OPTIONS = ["All types", "bacteria", "mito", "chloroplast", "nuclear"]
-_MIN_TIER_OPTIONS = ["Any tier", "A only", "A or B", "A, B, or C"]
+# "Assembly readiness" (A-D) is a different thing from the evidence tier (the T badge, tiers 1-6): it says whether a taxon
+# has enough reads to try assembling a genome, not how strong the evidence for the call is.
+_MIN_TIER_OPTIONS = ["Any readiness", "A only", "A or B", "A, B, or C"]
 _MIN_TIER_MAP = {
-    "Any tier": "D",
+    "Any readiness": "D",
+    "Any tier": "D",   # legacy label
     "A only": "A",
     "A or B": "B",
     "A, B, or C": "C",
@@ -59,7 +64,7 @@ _COLUMNS = [
     ("Rank",           "taxon_rank",                70, Qt.AlignCenter),
     ("Kingdom",        "kingdom",                   90, Qt.AlignCenter),
     ("Genome type",    "genome_type",               85, Qt.AlignCenter),
-    ("Tier",           "tier",                      55, Qt.AlignCenter),
+    ("Readiness",      "tier",                      70, Qt.AlignCenter),
     ("Direct reads",   "direct_reads",              90, Qt.AlignRight),
     ("Est. depth",     "est_depth",                 80, Qt.AlignRight),
     ("Est. breadth%",  "est_breadth_pct",           90, Qt.AlignRight),
@@ -105,10 +110,12 @@ _COLUMN_TOOLTIPS: Dict[str, str] = {
                "(bacteria/archaea/fungi/plants/animals).",
     "Genome type": "Genome compartment this candidate's reads/reference map to: "
                    "mito, chloroplast, bacteria, or nuclear.",
-    "Tier": "Assembly-readiness tier, worst to best: D (de novo-ready: high depth "
-            "+ breadth) > A (strong: reads/windows/stacking all pass) > B (looser "
-            "thresholds than A) > C (some direct reads, below B) > ? (no direct reads). "
-            "Hover a Tier cell for the specific reason THIS candidate got its tier.",
+    "Readiness": "Assembly readiness (A-D): can a genome be assembled from this taxon's reads? Not the evidence tier "
+                 "(T badge, tiers 1-6), which rates the evidence for the call. Judged from the exact base-level coverage of the primary "
+                 "reference (all of this taxon's direct reads): A = at least 80% of the reference covered "
+                 "at >=3x depth; B = >=80% at >=1x or >=50% at >=3x (not A); C = >=50% at >=1x (not A or B); "
+                 "D = less than 50% at >=1x (not a candidate); ? = coverage not evaluated. "
+                 "Hover a Readiness cell for the specific numbers THIS candidate got.",
     "Direct reads": "Reads assigned directly to this taxon (not via a broader "
                     "ancestor/LCA call).",
     "Est. depth": "Estimated mean sequencing depth (coverage ×) across the "
@@ -120,9 +127,9 @@ _COLUMN_TOOLTIPS: Dict[str, str] = {
     "Stk conc.": "Stack concentration: fraction of reads piled at the single most "
                 "covered position. High values suggest reads are stacked at one "
                 "locus rather than spread across the reference (possible false positive).",
-    "Comp. auth.": "Composite authenticity score for this candidate "
-                   "(combines breadth, damage, posterior, and other signals).",
-    "Notes": "The specific reason this candidate received its tier (thresholds it "
+    "Comp. auth.": "Composite evidence score for this candidate "
+                   "(combines breadth, damage, posterior, and other signals). A guide, not a verdict on whether the DNA is ancient.",
+    "Notes": "The specific reason this candidate received its readiness grade (thresholds it "
              "did or didn't meet), plus any competitive-mapping or DB-scope caveats.",
 }
 
@@ -132,10 +139,10 @@ _COLUMN_TOOLTIPS: Dict[str, str] = {
 # reads naturally as a single-tier tooltip instead of re-deriving new wording
 # that could drift out of sync with the per-candidate/per-column text.
 _TIER_SUMMARY_TOOLTIPS: Dict[str, str] = {
-    "A": "Tier A -- strong: reads, windows, and stacking concentration all pass thresholds.",
-    "B": "Tier B -- looser thresholds than A, but still assembly-viable.",
-    "C": "Tier C -- some direct reads, but below Tier B's thresholds.",
-    "D": "Tier D -- de novo assembly-ready: high sequencing depth and reference breadth.",
+    "A": "Assembly readiness A: >=80% of the reference covered at >=3x depth.",
+    "B": "Assembly readiness B: >=80% of the reference at >=1x, or >=50% at >=3x (not A).",
+    "C": "Assembly readiness C: >=50% of the reference at >=1x (not A/B).",
+    "D": "Assembly readiness D: <50% of the reference covered at >=1x (not a candidate).",
     "COMPETITIVE": "Competitive mapping: multiple species in the same genus compete for "
                    "reads -- do not assemble independently.",
 }
@@ -144,6 +151,10 @@ _TIER_SUMMARY_TOOLTIPS: Dict[str, str] = {
 # ── Background loader ─────────────────────────────────────────────────────────
 class _LoadWorker(QThread):
     finished = Signal(list, str)  # candidates list, error message
+    # W59: cache state (before the load), lazy-path progress and streamed rows.
+    cache_state = Signal(dict)
+    progress = Signal(int, int, str)        # done, total, note
+    rows_ready = Signal(list, str)          # candidates, stage ("provisional" | "refined")
 
     def __init__(self, db_path: str, sample_id: Optional[str],
                  kingdom: Optional[str], genome_type: Optional[str],
@@ -154,10 +165,21 @@ class _LoadWorker(QThread):
         self._kingdom = kingdom
         self._genome_type = genome_type
         self._min_tier = min_tier
+        self._cancelled = False
+
+    def cancel(self) -> None:
+        """Cooperative cancel (W56): polled by the SQL progress handler."""
+        self._cancelled = True
 
     def run(self) -> None:
         try:
-            from fillet.assembly_readiness import get_assembly_candidates
+            from fillet.assembly_readiness import (
+                get_assembly_candidates, LoadCancelled, assembly_cache_status)
+            # W59: tell the panel at once whether a precomputed cache is available (banner).
+            try:
+                self.cache_state.emit(assembly_cache_status(self._db))
+            except Exception:
+                self.cache_state.emit({"state": "absent", "reason": "cache state unavailable"})
             candidates = get_assembly_candidates(
                 self._db,
                 sample_id=self._sample_id,
@@ -169,10 +191,47 @@ class _LoadWorker(QThread):
                 # non-species rows (e.g. plant clade "lamiids") leak into the
                 # candidate list (2026-07-23).
                 species_only=True,
+                cancel_check=lambda: self._cancelled,
+                progress_cb=lambda d, t, n: self.progress.emit(d, t, n),
+                row_cb=lambda rows, stage: self.rows_ready.emit(rows, stage),
             )
             self.finished.emit(candidates, "")
+        except Exception as exc:  # incl. LoadCancelled (stale result is ignored by the panel)
+            self.finished.emit([], f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__)
+
+
+class _BuildCacheWorker(QThread):
+    """Runs the same builder as `fillet add-gui-cache FILE --only assembly` (sidecar) in the background."""
+    progress = Signal(int, int, str)
+    done = Signal(str, str)     # status ("built"/"skipped"/"error"/...), message
+
+    def __init__(self, db_path: str, force: bool = True):
+        super().__init__()
+        self._db = db_path
+        self._force = force
+        import threading
+        self._cancel = threading.Event()
+
+    def cancel(self) -> None:
+        self._cancel.set()
+
+    def run(self) -> None:
+        try:
+            from fillet import gui_cache
+            rep = gui_cache.build_assembly_from_file(
+                self._db, gui_cache.BuildOptions(threads=2, force=self._force),
+                progress=lambda d, t, n: self.progress.emit(d, t, n), cancel=self._cancel)
+            if rep.status == "built" and not self._cancel.is_set():
+                # the Alignment tab's top-500 lists are index-only and cheap: build them in the same click
+                try:
+                    gui_cache.build_topn_from_file(
+                        self._db, gui_cache.BuildOptions(force=self._force),
+                        progress=lambda d, t, n: self.progress.emit(d, t, n), cancel=self._cancel)
+                except Exception:
+                    pass
+            self.done.emit(rep.status, rep.message)
         except Exception as exc:
-            self.finished.emit([], str(exc))
+            self.done.emit("error", f"{type(exc).__name__}: {exc}")
 
 
 class _LineageLoadWorker(QThread):
@@ -230,6 +289,9 @@ class AssemblyPanel(QWidget):
         # with "QThread: Destroyed while thread is still running" the moment
         # the orphaned wrapper is garbage-collected -- reproduced directly).
         self._workers: List[_LoadWorker] = []
+        from .load_guard import LoadSlot
+        self._slot = LoadSlot()  # W56: supersede/cancel bookkeeping
+        self._loading = False
         self._current_sample_id: Optional[str] = None
         # Cache of the full (unfiltered-by-kingdom/genome_type/min_tier)
         # per-sample candidate list, keyed by sample_id -- those 3 filters
@@ -254,9 +316,31 @@ class AssemblyPanel(QWidget):
         # faster). The callback checks its captured generation against the
         # current one and no-ops if the tree has since moved on.
         self._tree_generation: int = 0
+        # W59: cache banner + streaming state.
+        self._cache_state: Dict = {}
+        self._stream_items: Dict[str, object] = {}
+        self._streaming = False
+        self._build_worker: Optional[_BuildCacheWorker] = None
+        self._build_workers: List[_BuildCacheWorker] = []
         self._build_ui()
         # Prevent the wide table from forcing the right dock to expand on first load.
         self.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Preferred)
+
+    def shutdown(self) -> None:
+        """Cancel every in-flight load and wait briefly (teardown/tests)."""
+        self._slot.cancel_all()
+        self._slot.wait_all(3000)
+        for w in list(self._build_workers):
+            try:
+                w.cancel()
+                w.wait(3000)
+            except Exception:
+                pass
+        for w in list(self._lineage_workers):
+            try:
+                w.wait(3000)
+            except Exception:
+                pass
 
     def sizeHint(self):
         # Was 340px -- too narrow for the filter/summary row to lay out without
@@ -335,8 +419,9 @@ class AssemblyPanel(QWidget):
         self._min_tier_combo = QComboBox()
         for opt in _MIN_TIER_OPTIONS:
             self._min_tier_combo.addItem(opt)
-        self._min_tier_combo.setToolTip("Only show candidates at or above this assembly-readiness tier.")
+        self._min_tier_combo.setToolTip("Only show candidates at or above this assembly readiness (A is best; see the Readiness column header).")
         filter_row.addWidget(self._min_tier_combo)
+        filter_row.addWidget(ExplainerButton("assembly.readiness"))      # W41a
 
         self._refresh_btn = QPushButton("Refresh")
         self._refresh_btn.setFixedWidth(70)
@@ -352,6 +437,25 @@ class AssemblyPanel(QWidget):
 
         lay.addLayout(filter_row)
 
+        # ── Cache banner (W59) ────────────────────────────────────────────────
+        self._cache_banner = QFrame()
+        self._cache_banner.setFrameShape(QFrame.StyledPanel)
+        self._cache_banner.setStyleSheet("QFrame { background: #3a3320; } QLabel { color: #f0d890; }")
+        _bl = QHBoxLayout(self._cache_banner)
+        _bl.setContentsMargins(8, 4, 8, 4)
+        self._cache_banner_lbl = QLabel("")
+        self._cache_banner_lbl.setWordWrap(True)
+        _bl.addWidget(self._cache_banner_lbl, 1)
+        self._build_cache_btn = QPushButton("Build cache (sidecar)")
+        self._build_cache_btn.setToolTip(
+            "Precompute this tab's table once (same as `fillet add-gui-cache FILE`) into a "
+            "'<file>.guicache' sidecar next to the .fillet. The original file is not modified; "
+            "next time this tab opens instantly.")
+        self._build_cache_btn.clicked.connect(self._on_build_cache_clicked)
+        _bl.addWidget(self._build_cache_btn)
+        lay.addWidget(self._cache_banner)
+        self._cache_banner.hide()
+
         # ── Summary strip ─────────────────────────────────────────────────────
         self._summary_frame = QFrame()
         self._summary_frame.setFrameShape(QFrame.StyledPanel)
@@ -360,7 +464,7 @@ class AssemblyPanel(QWidget):
         summary_lay.setSpacing(16)
         self._tier_labels: Dict[str, QLabel] = {}
         for tier in _TIER_ORDER:
-            lbl = QLabel(f"Tier {tier}: —")
+            lbl = QLabel(f"{'COMP' if tier == 'COMPETITIVE' else 'Readiness ' + tier}: —")
             lbl.setFont(QFont("monospace", 10))
             color = _TIER_COLORS.get(tier, "#aaaaaa")
             lbl.setStyleSheet(f"color: {color}; font-weight: bold;")
@@ -426,8 +530,10 @@ class AssemblyPanel(QWidget):
     def _refresh(self) -> None:
         if not self._db_path:
             return
-        if self._worker and self._worker.isRunning():
-            return
+        # W56: NEVER bail out because an older worker is still running (that
+        # made Refresh a silent no-op after an abandoned long load).  A
+        # refresh always supersedes: the old worker is cancelled (cooperative,
+        # SQL progress handler) and its late result is ignored by token.
 
         sample_text = self._sample_combo.currentText()
         sample_id = None if sample_text == "All samples" else sample_text
@@ -449,13 +555,24 @@ class AssemblyPanel(QWidget):
         # in memory instead of re-dispatching the worker; only a genuinely
         # new sample_id needs a real re-fetch (M23, 2026-09-12).
         if sample_id in self._full_candidates_by_sample:
+            if self._loading:
+                self._loading = False
+                # A load for another selection is still in flight: abandon it
+                # (W56) so its late result can't repaint over this cached view.
+                self._slot.cancel_all()
+                self._worker = None
+                self._refresh_btn.setEnabled(True)
+                self.load_finished.emit()
             self._apply_filters_and_display(
                 self._full_candidates_by_sample[sample_id], kingdom, genome_type, min_tier
             )
             return
 
         self._status_lbl.setText("Loading…")
-        self._refresh_btn.setEnabled(False)
+        self._status_lbl.setToolTip("Large files can take a few minutes. Refresh restarts the load; "
+                                    "switching samples or tabs does not lose it.")
+        # Refresh stays ENABLED (W56): clicking it restarts a fresh load.
+        self._refresh_btn.setEnabled(True)
         self.load_started.emit()
         QApplication.processEvents()
 
@@ -469,6 +586,8 @@ class AssemblyPanel(QWidget):
         )
         self._worker = worker
         self._workers.append(worker)
+        self._slot.begin(worker)  # cancels the previous worker, bumps the token
+        self._loading = True
         # Captures THIS dispatch's own sample_id/worker instead of relying on
         # `self._on_loaded` reading back `self._pending_sample_id`/
         # `self._worker` later -- both are shared, mutable instance state
@@ -486,20 +605,154 @@ class AssemblyPanel(QWidget):
             lambda candidates, error, _sample_id=sample_id, _worker=worker:
                 self._on_loaded(candidates, error, _sample_id, _worker)
         )
+        # W59: cache state / progress / streamed rows -- all ignored unless THIS worker is still the
+        # current one (a superseded load must never repaint).
+        self._stream_items = {}
+        self._streaming = False
+        worker.cache_state.connect(lambda st, _w=worker: self._on_cache_state(st, _w))
+        worker.progress.connect(lambda d, t, n, _w=worker: self._on_progress(d, t, n, _w))
+        worker.rows_ready.connect(lambda rows, stage, _w=worker: self._on_stream_rows(rows, stage, _w))
         worker.start()
+
+    # ── W59: cache banner, progress, streaming ────────────────────────────────
+
+    def _on_cache_state(self, st: dict, worker=None) -> None:
+        if worker is not None and worker is not self._worker:
+            return
+        self._cache_state = dict(st or {})
+        state = self._cache_state.get("state")
+        if state == "present":
+            self._cache_banner.hide()
+            where = "in the file" if self._cache_state.get("where") == "main" else "sidecar"
+            self._status_lbl.setToolTip(f"Precomputed assembly cache ({where}): instant load.")
+            return
+        reason = self._cache_state.get("reason") or ""
+        extra = f" ({reason})" if state in ("stale", "partial") and reason else ""
+        self._cache_banner_lbl.setText(
+            f"No precomputed assembly cache for this file{extra}: computing... "
+            "taxa appear as they are read, largest first.")
+        self._build_cache_btn.setText("Build cache (sidecar)")
+        self._build_cache_btn.setEnabled(True)
+        self._cache_banner.show()
+
+    def _on_progress(self, done: int, total: int, note: str, worker=None) -> None:
+        if worker is not None and worker is not self._worker:
+            return
+        if self._cache_banner.isVisible() and self._build_worker is None:
+            self._cache_banner_lbl.setText(
+                f"No precomputed assembly cache for this file: computing... {note} {done:,}/{total:,} taxa. "
+                "Refresh restarts; the whole table is re-sorted when the load completes.")
+
+    def _passes_current_filters(self, cand, pending_ok: bool = False) -> bool:
+        from fillet.assembly_readiness import _passes_min_tier
+        if pending_ok and cand.tier == "?":
+            min_tier_ok = True
+        else:
+            min_tier_ok = None
+        kingdom_text = self._kingdom_combo.currentText()
+        kingdom = _KINGDOM_FILTER_MAP.get(kingdom_text) if kingdom_text != "All kingdoms" else None
+        gtype_text = self._genome_type_combo.currentText()
+        genome_type = None if gtype_text == "All types" else gtype_text
+        min_tier = _MIN_TIER_MAP.get(self._min_tier_combo.currentText(), "D")
+        if min_tier_ok is None:
+            min_tier_ok = _passes_min_tier(cand.tier, min_tier)
+        return ((not kingdom or cand.kingdom == kingdom) and (not genome_type or cand.genome_type == genome_type)
+                and min_tier_ok)
+
+    def _on_stream_rows(self, rows: list, stage: str, worker=None) -> None:
+        """Partial results while the lazy path runs: "provisional" = every taxon at once from the summary
+        table (tier only where the file stores coverage), then "refined" batches as each taxon's reference and
+        exact coverage are read (largest first).  Upserts rows in place; the final result replaces the table."""
+        if worker is not None and worker is not self._worker:
+            return
+        if stage == "provisional" or not self._streaming:
+            self._tree_generation += 1
+            self._table.setSortingEnabled(False)
+            self._table.clear()
+            self._stream_items = {}
+            self._streaming = True
+        taxon_col = [i for i, (_, attr, _, _) in enumerate(_COLUMNS) if attr == "taxon_name"][0]
+        self._placeholder.hide()
+        self._table.show()
+        for cand in rows:
+            if not self._passes_current_filters(cand, pending_ok=(stage == "provisional")):
+                it = self._stream_items.pop(cand.taxon_id, None)
+                if it is not None:
+                    idx = self._table.indexOfTopLevelItem(it)
+                    if idx >= 0:
+                        self._table.takeTopLevelItem(idx)
+                continue
+            item = self._stream_items.get(cand.taxon_id)
+            if item is None:
+                item = self._add_candidate_item(cand)
+                self._stream_items[cand.taxon_id] = item
+            else:
+                self._populate_tree_item(item, cand)
+        n = len(self._stream_items)
+        self._status_lbl.setText(f"{n} candidate{'s' if n != 1 else ''} so far "
+                                 f"({'provisional' if stage == 'provisional' else 'refining'}...)")
+
+    def _on_build_cache_clicked(self) -> None:
+        """Build (or cancel building) the sidecar cache in a worker, then reload."""
+        if not self._db_path:
+            return
+        if self._build_worker is not None:
+            self._build_worker.cancel()
+            self._build_cache_btn.setEnabled(False)
+            return
+        w = _BuildCacheWorker(self._db_path, force=True)
+        self._build_worker = w
+        self._build_workers.append(w)
+        self._build_cache_btn.setText("Cancel build")
+        self._cache_banner_lbl.setText("Building the assembly cache (sidecar)... 0%")
+        w.progress.connect(self._on_build_progress)
+        w.done.connect(lambda status, msg, _w=w: self._on_build_done(status, msg, _w))
+        self.load_started.emit()
+        w.start()
+
+    def _on_build_progress(self, done: int, total: int, note: str) -> None:
+        pct = 100.0 * done / max(1, total)
+        self._cache_banner_lbl.setText(f"Building the assembly cache (sidecar)... {note} {pct:.0f}%")
+
+    def _on_build_done(self, status: str, message: str, worker=None) -> None:
+        if worker in self._build_workers:
+            self._build_workers.remove(worker)
+        if worker is self._build_worker:
+            self._build_worker = None
+        self.load_finished.emit()
+        self._build_cache_btn.setEnabled(True)
+        self._build_cache_btn.setText("Build cache (sidecar)")
+        if status == "built":
+            self._cache_banner.hide()
+            self._full_candidates_by_sample = {}
+            self._refresh()          # now reads the cache: instant
+        else:
+            self._cache_banner_lbl.setText(f"Cache build {status}: {message}")
+            self._cache_banner.show()
 
     def _on_loaded(self, candidates: list, error: str,
                     sample_id: Optional[str] = None,
                     worker: Optional[_LoadWorker] = None) -> None:
         if worker is not None and worker in self._workers:
             self._workers.remove(worker)
-        self._refresh_btn.setEnabled(True)
-        self.load_finished.emit()
         # `sample_id`/`worker` are what THIS callback was actually dispatched
         # for (captured in _refresh() above) -- unlike reading back
         # `self._pending_sample_id`/`self._worker`, this stays correct even
         # if a newer _refresh() call has since superseded this one.
         is_current = worker is None or worker is self._worker
+        if worker is not None:
+            self._slot.release(worker)
+            if not is_current:
+                # Superseded/cancelled load: ignore its result entirely.  The
+                # newest load owns the status label, the button and the
+                # load_finished signal (W56).  A clean, complete result still
+                # pre-warms the per-sample cache.
+                if not error:
+                    self._full_candidates_by_sample.setdefault(sample_id, candidates)
+                return
+        self._loading = False
+        self._refresh_btn.setEnabled(True)
+        self.load_finished.emit()
         if error:
             if is_current:
                 self._status_lbl.setText(f"Error: {error}")
@@ -576,7 +829,7 @@ class AssemblyPanel(QWidget):
                 item.setFont(col, f)
                 reason = getattr(cand, "tier_reason", "")
                 if reason:
-                    item.setToolTip(col, f"Tier {tier}: {reason}")
+                    item.setToolTip(col, f"Assembly readiness {tier}: {reason}")
 
             # Competitive flag: prefix taxon name
             if attr == "taxon_name" and getattr(cand, "competitive_flag", False):
@@ -594,8 +847,27 @@ class AssemblyPanel(QWidget):
                 if notes:
                     item.setToolTip(col, "\n".join(notes))
 
+    def _add_candidate_item(self, cand):
+        """Create one top-level species row (shared by the final table and the W59 streaming path)."""
+        taxon_col = [i for i, (_, attr, _, _) in enumerate(_COLUMNS) if attr == "taxon_name"][0]
+        item = _NumericTreeItem(self._table)
+        self._populate_tree_item(item, cand)
+        # Species candidate's own taxid, for the lazy genus/family fetch on
+        # expand -- distinct from the lineage sub-rows' own data below.
+        item.setData(taxon_col, Qt.UserRole, cand.taxon_id)
+        item.setData(taxon_col, Qt.UserRole + 1, "species")
+        # A dummy child makes the expand arrow appear without eagerly
+        # querying genus/family stats for every candidate up front --
+        # real data replaces it the first time this row is expanded.
+        dummy = QTreeWidgetItem(["Loading…"])
+        dummy.setData(taxon_col, Qt.UserRole + 1, "dummy")
+        item.addChild(dummy)
+        return item
+
     def _populate_table(self, candidates: list) -> None:
         self._tree_generation += 1
+        self._streaming = False
+        self._stream_items = {}
         self._table.setSortingEnabled(False)
         self._table.clear()
 
@@ -607,20 +879,8 @@ class AssemblyPanel(QWidget):
         self._placeholder.hide()
         self._table.show()
 
-        taxon_col = [i for i, (_, attr, _, _) in enumerate(_COLUMNS) if attr == "taxon_name"][0]
         for cand in candidates:
-            item = _NumericTreeItem(self._table)
-            self._populate_tree_item(item, cand)
-            # Species candidate's own taxid, for the lazy genus/family fetch on
-            # expand -- distinct from the lineage sub-rows' own data below.
-            item.setData(taxon_col, Qt.UserRole, cand.taxon_id)
-            item.setData(taxon_col, Qt.UserRole + 1, "species")
-            # A dummy child makes the expand arrow appear without eagerly
-            # querying genus/family stats for every candidate up front --
-            # real data replaces it the first time this row is expanded.
-            dummy = QTreeWidgetItem(["Loading…"])
-            dummy.setData(taxon_col, Qt.UserRole + 1, "dummy")
-            item.addChild(dummy)
+            self._add_candidate_item(cand)
 
         self._table.setSortingEnabled(True)
         self._table.sortByColumn(4, Qt.AscendingOrder)  # sort by tier
@@ -726,7 +986,7 @@ class AssemblyPanel(QWidget):
                 n_competitive += 1
         for tier, lbl in self._tier_labels.items():
             n = n_competitive if tier == "COMPETITIVE" else counts.get(tier, 0)
-            label = "COMP" if tier == "COMPETITIVE" else f"Tier {tier}"
+            label = "COMP" if tier == "COMPETITIVE" else f"Readiness {tier}"
             lbl.setText(f"{label}: {n}")
 
     # ── Export ────────────────────────────────────────────────────────────────

@@ -1039,6 +1039,76 @@ def write_tsv(path: str | Path, rows: Iterable[Dict[str, object]], fieldnames: S
             writer.writerow(row)
 
 
+# ── FINAL per-read classification file (naming + resolver) ──────────────────
+# The one per-read table meant for interpretation: what each read's call
+# collapses to after the taxon-level gates (read_fate.final_classification_rows).
+FINAL_CLASSIFICATIONS_SUFFIX = ".FINAL_read_classifications.tsv"
+LEGACY_FINAL_CLASSIFICATIONS_SUFFIX = ".final_classifications.tsv"
+# New (ALL-CAPS FINAL_*) header; raw/other columns keep their lower-case names.
+FINAL_CLASSIFICATION_FIELDS = [
+    "read_id", "sample_id", "raw_assigned_taxid", "raw_assigned_name",
+    "raw_assigned_rank", "FINAL_TAXID", "FINAL_NAME", "FINAL_RANK",
+    "was_filtered", "filter_reason", "posterior", "entropy", "damage_score",
+]
+# Pre-w16 header (kept byte-identical in the legacy-named copy for one release).
+LEGACY_FINAL_CLASSIFICATION_FIELDS = [
+    "read_id", "sample_id", "raw_assigned_taxid", "raw_assigned_name",
+    "raw_assigned_rank", "final_taxid", "final_name", "final_rank",
+    "was_filtered", "filter_reason", "posterior", "entropy", "damage_score",
+]
+_FINAL_CASE_MAP = {"final_taxid": "FINAL_TAXID", "final_name": "FINAL_NAME", "final_rank": "FINAL_RANK"}
+
+
+def final_rows_all_caps(rows: Iterable[Dict[str, object]]) -> Iterator[Dict[str, object]]:
+    """Rename final_taxid/final_name/final_rank -> FINAL_TAXID/FINAL_NAME/FINAL_RANK."""
+    for r in rows:
+        yield {_FINAL_CASE_MAP.get(k, k): v for k, v in r.items()}
+
+
+def final_classifications_path(analyses_dir: str | Path, prefix: str) -> Path:
+    """Path of the FINAL per-read classification file for *prefix*.
+
+    Prefers the new ``<prefix>.FINAL_read_classifications.tsv`` and falls back
+    to the legacy ``<prefix>.final_classifications.tsv`` (older runs). When
+    neither exists the new name is returned (where it would be written).
+    """
+    d = Path(analyses_dir)
+    new = d / f"{prefix}{FINAL_CLASSIFICATIONS_SUFFIX}"
+    if new.exists():
+        return new
+    old = d / f"{prefix}{LEGACY_FINAL_CLASSIFICATIONS_SUFFIX}"
+    return old if old.exists() else new
+
+
+def final_row_get(row: Dict[str, str], field: str, default: str = "") -> str:
+    """Read ``final_taxid``/``final_name``/``final_rank`` from a row of EITHER
+    the new (ALL-CAPS) or the legacy (lower-case) header."""
+    if field in row and row[field] is not None:
+        return row[field]
+    alt = field.upper() if field.islower() else field.lower()
+    v = row.get(alt)
+    return default if v is None else v
+
+
+def write_final_classification_files(
+    analyses_dir: str | Path, prefix: str, final_rows: List[Dict[str, object]],
+    legacy_copy: bool = True,
+) -> Tuple[Path, Optional[Path]]:
+    """Write ``<prefix>.FINAL_read_classifications.tsv`` (ALL-CAPS FINAL_* header)
+    and, for one release, the legacy-named ``<prefix>.final_classifications.tsv``
+    with the OLD lower-case header (a REAL copy, not a symlink: scripts that
+    index ``row["final_taxid"]`` keep working, and NAS/NFS symlinks are fragile).
+    """
+    d = Path(analyses_dir)
+    new = d / f"{prefix}{FINAL_CLASSIFICATIONS_SUFFIX}"
+    write_tsv(new, final_rows_all_caps(final_rows), FINAL_CLASSIFICATION_FIELDS)
+    old: Optional[Path] = None
+    if legacy_copy:
+        old = d / f"{prefix}{LEGACY_FINAL_CLASSIFICATIONS_SUFFIX}"
+        write_tsv(old, final_rows, LEGACY_FINAL_CLASSIFICATION_FIELDS)
+    return new, old
+
+
 class BarcodeIndex:
     """Maps reference accessions to barcode-locus type and reference length.
 

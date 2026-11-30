@@ -53,7 +53,8 @@ _TIER_COLORS: List[Tuple[str, str, str]] = [
     ("tier_3", "Tier 3 — Moderate",         "Moderate evidence; some ambiguity"),
     ("tier_4", "Tier 4 — Low",              "Weak evidence; treat with caution"),
     ("tier_5", "Tier 5 — Minimal",          "Minimal evidence; likely contaminant"),
-    ("tier_0", "Tier 0 — Flagged",          "Explicitly flagged / rejected"),
+    ("tier_6", "Tier 6 — Flagged",          "Explicitly flagged / blank-enriched (scheme c6)"),
+    ("tier_0", "Tier 0 — Flagged (older files)", "Flagged in files made with the c5 / legacy tier schemes"),
 ]
 
 _CHART_COLORS: List[Tuple[str, str, str]] = [
@@ -97,12 +98,12 @@ def _current_defaults() -> Dict[str, str]:
         from fillet.gui.main_window import (
             C_BG, C_PANEL, C_BORDER, C_TEXT, C_DIM,
             C_TREE_BG, C_TREE_TEXT, C_TREE_DIM,
-            SAMPLE_PALETTE, THEMES,
+            SAMPLE_PALETTE, THEMES, DEFAULT_THEME,
         )
         # Read active theme qt_high / qt_btn / qt_tip from settings
         s = QSettings("TackleBox", "Fillet")
-        theme_name = s.value("colours/base_theme", s.value("display/theme", "Dark Navy"))
-        t = THEMES.get(theme_name, THEMES["Dark Navy"])
+        theme_name = s.value("colours/base_theme", s.value("display/theme", DEFAULT_THEME))
+        t = THEMES.get(theme_name, THEMES[DEFAULT_THEME])
 
         out: Dict[str, str] = {
             "C_BG":      C_BG.name(),
@@ -130,6 +131,7 @@ def _current_defaults() -> Dict[str, str]:
         "tier_4": "#e08028",
         "tier_5": "#7890a0",
         "tier_0": "#e03838",
+        "tier_6": "#e03838",
     }
     out.update(_tier_defaults)
 
@@ -532,6 +534,14 @@ class ColoursDialog(QDialog):
 
 # ── Live application logic ────────────────────────────────────────────────────
 
+def alternate_base_for(base_hex: str, text_hex: str, amount: float = 0.07) -> QColor:
+    """Alternating-row colour for a custom Base/Text pair: Base nudged ``amount`` of the way toward Text, so it
+    is always a subtle step in the theme's own direction (darker-than-text rows on dark, tinted on light)."""
+    b, t = QColor(base_hex), QColor(text_hex)
+    mix = lambda x, y: int(round(x + (y - x) * amount))
+    return QColor(mix(b.red(), t.red()), mix(b.green(), t.green()), mix(b.blue(), t.blue()))
+
+
 def _apply_custom_colours(colours: Dict[str, str]) -> None:
     """Apply a colour dict to all live singletons and update the Qt palette."""
     try:
@@ -560,7 +570,7 @@ def _apply_custom_colours(colours: Dict[str, str]) -> None:
             import fillet.gui.tree_graphics as tg
             tier_map = {
                 "tier_1": 1, "tier_2": 2, "tier_3": 3,
-                "tier_4": 4, "tier_5": 5, "tier_0": 0,
+                "tier_4": 4, "tier_5": 5, "tier_0": 0, "tier_6": 6,
             }
             for key, idx in tier_map.items():
                 if key in colours and idx in tg._AUTH_TIER_COLORS:
@@ -586,6 +596,14 @@ def _apply_custom_colours(colours: Dict[str, str]) -> None:
             _update(QPalette.WindowText,    "C_TEXT")
             _update(QPalette.Text,          "C_TEXT")
             _update(QPalette.ButtonText,    "C_TEXT")
+            _update(QPalette.ToolTipText,   "C_TEXT")
+            # W55: AlternateBase was never touched here, so after Base/Text were overridden it kept the
+            # PREVIOUS theme's value (a near-white from "Light Classic") -> white alternating rows with pale
+            # text in every table/tree.  Derive it from the colours that were just applied.
+            if "qt_alt" in colours:
+                pal.setColor(QPalette.AlternateBase, QColor(colours["qt_alt"]))
+            elif "C_BG" in colours and "C_TEXT" in colours:
+                pal.setColor(QPalette.AlternateBase, alternate_base_for(colours["C_BG"], colours["C_TEXT"]))
             app.setPalette(pal)
 
     except Exception:

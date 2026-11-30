@@ -26,8 +26,28 @@ from qtpy.QtCore import Qt, QPointF, QRect, QRectF, QUrl, Signal, QTimeLine, QTi
 
 from .spider_widget import metrics_to_values as _spider_metrics_to_values
 from .spider_widget import _is_na as _spider_is_na
+from .spider_widget import _zone_solid as _spider_zone_solid
+
+# Run context (authenticity_spokes.SpokeContext) for the mini spider glyphs; set
+# once per opened .fillet by the main window. A 1-element list (not a bare
+# global) so set_spoke_context() can rebind it without a `global` statement.
+_SPOKE_CTX: list = [None]
+
+
+def set_spoke_context(ctx) -> None:
+    """Register the SpokeContext used by every mini spider glyph built after this call."""
+    _SPOKE_CTX[0] = ctx
 from .spider_widget import _NA_RADIUS_FRAC as _SPIDER_NA_RADIUS_FRAC
 from ..authenticity_spokes import worst_sample_tier_and_badge
+from ..authenticity_spokes import TIER_SHORT as _TIER_SHORT, TIER_GLYPHS as _TIER_GLYPHS
+from ..authenticity_spokes import tier_fraction_text as _tier_fraction_text, node_tier_scheme as _node_tier_scheme
+from ..authenticity_spokes import damage_counted as _spoke_damage_counted  # noqa: F401  (kept for importers)
+from ..authenticity_spokes import (
+    ca_scores as _ca_scores, spoke_angle_deg as _spoke_angle_deg, a_sector_deg as _a_sector_deg,
+    SPOKE_NAMES as _SPOKE_NAMES_T, SPOKE_DISPLAY_ORDER as _SPOKE_DISPLAY_ORDER_T,
+    GROUP_GAP_DEG as _GROUP_GAP_DEG_T, zone_for as _zone_for_t,
+)
+from ..authenticity_spokes import WEDGE_MIN_FRAC as _SPOKE_WEDGE_MIN_FRAC
 from .main_window import (
     C_BORDER, C_DIM, C_GREEN, C_YELLOW, C_ORANGE, C_RED,
     C_TREE_BG, C_TREE_DIM,
@@ -114,11 +134,8 @@ class _LayoutNode:
         )
         self.authenticity_badge: str = _top_badge
         # Pre-computed metric scalars for support filtering
-        _dmg = float(m.get("mean_damage_score") or 0)
-        if _dmg == 0:
-            by_s = m.get("by_sample") or {}
-            _vals = [float((sm or {}).get("mean_damage_score") or 0) for sm in by_s.values()]
-            _dmg = sum(_vals) / len(_vals) if _vals else 0
+        from ..authenticity_spokes import node_mean_damage_score   # W41b (B7): pooled, non-blank, hard-read-weighted
+        _dmg = node_mean_damage_score(m)
         self.mean_damage: float = _dmg
         self.mean_posterior: float = float(m.get("mean_posterior") or 0)
         self.breadth: float = float(m.get("best_reference_breadth") or 0)
@@ -582,7 +599,8 @@ _AUTH_TIER_COLORS = {
     3: QColor("#c8a010"),   # logo gold
     4: QColor("#e08028"),   # logo orange
     5: QColor("#7890a0"),   # blue-grey   — minimal evidence
-    0: QColor("#e03838"),   # logo red    — flagged
+    0: QColor("#e03838"),   # logo red    — flagged (c5 / legacy files)
+    6: QColor("#e03838"),   # logo red    — flagged (scheme c6, W24)
 }
 
 
@@ -648,26 +666,18 @@ def _metric_color(
     if color_by == "damage":
         if node.reads == 0:
             return C_BORDER
-        dmg = float(m.get("mean_damage_score") or 0)
-        if dmg == 0:
-            by_s = m.get("by_sample") or {}
-            vals = [float((sm or {}).get("mean_damage_score") or 0) for sm in by_s.values()]
-            dmg = sum(vals) / len(vals) if vals else 0
-        # Prefer pre-computed terminus_ct_5p (5-pos-avg CT, v0.9+ files).
-        # Override with _terminus_ct (pos-1 CT injected by DmgWorker after loading).
+        from ..authenticity_spokes import node_mean_damage_score   # W41b (B7)
+        dmg = node_mean_damage_score(m)
+        # W23: colour by the pre-computed POOLED terminus_ct_5p (first 5 aligned positions; v0.9+
+        # files). Position 1 is never used (a "_terminus_ct" pos-1 override used to take
+        # precedence here): it is 0 under -T 0 and ~1.5x the pooled rate under -T 1, so one set of
+        # thresholds could not serve both. The cut-offs are absolute pooled rates calibrated on
+        # whole-read data; the library-relative judgement is the Damage spoke.
         tc = float(m.get("terminus_ct_5p") or 0)
-        if m.get("_terminus_ct"):
-            # DmgWorker pos-1 result overrides (more precise); thresholds for pos-1 CT
-            pos1_ct = float(m["_terminus_ct"])
-            if pos1_ct >= 0.15: return C_GREEN
-            if pos1_ct >= 0.075: return C_YELLOW
-            if pos1_ct >= 0.03: return C_ORANGE
-            return C_RED
         if tc > 0:
-            # Pre-computed 5-pos-average terminus CT (thresholds ≈ ⅔ of pos-1 values)
-            if tc >= 0.10: return C_GREEN   # ≈15% pos-1
-            if tc >= 0.05: return C_YELLOW  # ≈7% pos-1
-            if tc >= 0.02: return C_ORANGE  # ≈3% pos-1
+            if tc >= 0.10: return C_GREEN
+            if tc >= 0.05: return C_YELLOW
+            if tc >= 0.02: return C_ORANGE
             return C_RED
         # Fallback: mean_damage_score for old files without terminus_ct_5p
         if dmg >= 0.04: return C_GREEN
@@ -692,11 +702,12 @@ def _metric_color(
         post = float(m.get("mean_posterior") or 0)
         if node.reads == 0:
             return C_BORDER
-        if post >= 0.9:
+        from ..posterior_zones import HIGH_MIN, MODERATE_MIN, LOW_MIN   # W55: the one posterior colour scheme
+        if post >= HIGH_MIN:
             return C_GREEN
-        if post >= 0.7:
+        if post >= MODERATE_MIN:
             return C_YELLOW
-        if post >= 0.4:
+        if post >= LOW_MIN:      # was 0.4 here while every other view used 0.5
             return C_ORANGE
         return C_RED
     if color_by in _SIM_COLOR_MODES:
@@ -783,7 +794,17 @@ class _NodeItem(QGraphicsEllipseItem):
 
         # Pre-compute spider spoke values (matches spider_widget's spoke set/order)
         m = layout_node.data.get("metrics") or {}
-        self._spider_vals: List[float] = _spider_metrics_to_values(m)
+        # (same shared authenticity_spokes code + the per-file run context the
+        # main window registers via set_spoke_context(), so the mini glyph agrees
+        # with the full spider chart and the PDF)
+        self._spider_vals: List[float] = _spider_metrics_to_values(m, _SPOKE_CTX[0])
+        # Damage measured but NOT scored (undamaged library): the mini glyph draws it
+        # in the same grey/hatched true-length style as the full chart, never red.
+        # C / A from the SAME shared function as the big chart and the PDF (never own maths).
+        self._spider_ca = _ca_scores(self._spider_vals, m, _SPOKE_CTX[0])
+        self._spider_dmg_muted: bool = bool(
+            self._spider_vals and not _spider_is_na(self._spider_vals[0])
+            and self._spider_ca.damage_state in ("no_reference", "mixed", "inconclusive", "na"))
 
         sample_counts = [(sid, cnt) for sid, cnt in layout_node.by_sample.items() if cnt > 0]
         self._is_pie = (color_by == "sample") and len(sample_counts) > 1 and bool(sample_colors)
@@ -834,10 +855,26 @@ class _NodeItem(QGraphicsEllipseItem):
             self.update()
 
     def _draw_spider_node(self, painter: "QPainter", r: float) -> None:
-        """Draw a mini spider/radar web node (replaces pie/coxcomb when display_mode='spider')."""
+        """Draw a mini spider/radar web node (replaces pie/coxcomb when display_mode='spider').
+
+        RELIC C/A (v4): spokes in DISPLAY order (Damage and Blank ctrl adjacent at the top, the
+        same angles as the big chart via authenticity_spokes.spoke_angle_deg); the tier-coloured
+        border circle is replaced by the split ring: an A arc over Damage + Blank ctrl and a C arc
+        over the other five spokes, each in its own zone colour (1.6 px at r >= 10, 1.2 px below;
+        10 degree gap + boundary ticks only at r >= 10; the arcs abut below that). Below r = 6 only
+        the C circle is drawn (too small for two arcs; the tooltip carries both). The polygon fill
+        keeps the authenticity-tier colour (the glyph's tier encoding). C/A come from
+        ca_scores() (the shared implementation), never from glyph-local maths."""
         n = len(self._spider_vals)
         if n == 0 or r < 4:
             return
+        names = list(_SPOKE_NAMES_T)
+        order = list(_SPOKE_DISPLAY_ORDER_T)
+        idx = [names.index(nm) for nm in order]
+
+        def ang(name: str) -> float:
+            return -math.pi / 2 + math.radians(_spoke_angle_deg(name))
+
         tier   = self._auth_tier or 0
         # Reuses the canonical tier palette (also used by auth_panel.py's
         # _TIER_COLORS) instead of a separate inline dict -- that dict had
@@ -849,22 +886,23 @@ class _NodeItem(QGraphicsEllipseItem):
         fill_col  = QColor(base_col); fill_col.setAlpha(70)
         edge_col  = QColor(base_col); edge_col.setAlpha(220)
 
-        # Web rings (0.33, 0.67, 1.0)
-        painter.setBrush(Qt.NoBrush)
-        painter.setPen(QPen(grid_col, 0.7))
-        for frac in (0.33, 0.67, 1.0):
-            ring = QPolygonF()
-            for i in range(n):
-                a = -math.pi / 2 + 2 * math.pi * i / n
-                ring.append(QPointF(frac * r * math.cos(a), frac * r * math.sin(a)))
-            ring.append(ring[0])
-            painter.drawPolygon(ring)
+        if r >= 6:
+            # Web rings (0.33, 0.67, 1.0)
+            painter.setBrush(Qt.NoBrush)
+            painter.setPen(QPen(grid_col, 0.7))
+            for frac in (0.33, 0.67, 1.0):
+                ring = QPolygonF()
+                for nm in order:
+                    a = ang(nm)
+                    ring.append(QPointF(frac * r * math.cos(a), frac * r * math.sin(a)))
+                ring.append(ring[0])
+                painter.drawPolygon(ring)
 
-        # Spokes
-        painter.setPen(QPen(grid_col, 0.6))
-        for i in range(n):
-            a = -math.pi / 2 + 2 * math.pi * i / n
-            painter.drawLine(QPointF(0, 0), QPointF(r * math.cos(a), r * math.sin(a)))
+            # Spokes
+            painter.setPen(QPen(grid_col, 0.6))
+            for nm in order:
+                a = ang(nm)
+                painter.drawLine(QPointF(0, 0), QPointF(r * math.cos(a), r * math.sin(a)))
 
         # Data polygon. NaN spoke values ("not applicable/unmeasurable" -- see
         # authenticity_spokes.metrics_to_values's docstring, e.g. Coverage on
@@ -876,8 +914,9 @@ class _NodeItem(QGraphicsEllipseItem):
         # the mini tree glyph and the full spider chart agree on what "N/A"
         # looks like.
         poly = QPolygonF()
-        for i, v in enumerate(self._spider_vals):
-            a   = -math.pi / 2 + 2 * math.pi * i / n
+        for nm, i in zip(order, idx):
+            v = self._spider_vals[i]
+            a = ang(nm)
             r_v = (_SPIDER_NA_RADIUS_FRAC if _spider_is_na(v) else max(0.05, v)) * r
             poly.append(QPointF(r_v * math.cos(a), r_v * math.sin(a)))
         poly.append(poly[0])
@@ -885,10 +924,55 @@ class _NodeItem(QGraphicsEllipseItem):
         painter.setPen(QPen(edge_col, 1.2))
         painter.drawPolygon(poly)
 
-        # Outer border circle
+        # Damage measured but not judged (no damaged reference): grey hatched wedge at
+        # its TRUE length (0% = sliver at the centre), same style as the full chart.
+        if getattr(self, "_spider_dmg_muted", False) and self._spider_vals:
+            half = math.pi / n
+            a0 = ang("Damage")
+            wr = max(_SPOKE_WEDGE_MIN_FRAC, self._spider_vals[0]) * r
+            wedge = QPolygonF()
+            wedge.append(QPointF(0, 0))
+            for k in range(7):
+                a = a0 - half + 2 * half * k / 6
+                wedge.append(QPointF(wr * math.cos(a), wr * math.sin(a)))
+            grey = QColor(124, 138, 152)
+            painter.setBrush(QBrush(grey, Qt.BDiagPattern))
+            painter.setPen(QPen(grey, 0.8))
+            painter.drawPolygon(wedge)
+
+        # Split ring (A arc + C arc) replaces the tier border circle.
+        ca = getattr(self, "_spider_ca", None)
+        rect = QRectF(-r, -r, r * 2, r * 2)
+        lw = 1.6 if r >= 10 else 1.2
         painter.setBrush(Qt.NoBrush)
-        painter.setPen(QPen(base_col.darker(130), 1.0))
-        painter.drawEllipse(QRectF(-r, -r, r * 2, r * 2))
+
+        def zone_col(score: float) -> QColor:
+            return _spider_zone_solid(score)
+
+        if ca is None or r < 6:
+            c = ca.C if ca is not None else float("nan")
+            painter.setPen(QPen(zone_col(c) if not _spider_is_na(c) else QColor(124, 138, 152), lw))
+            painter.drawEllipse(rect)
+            return
+        gap = _GROUP_GAP_DEG_T["glyph"] if r >= 10 else 0.0
+        a_lo, a_hi = _a_sector_deg()
+
+        def arc(t0: float, t1: float, score: float, partial: bool = False) -> None:
+            start16, span16 = int((90.0 - t0) * 16), int(-(t1 - t0) * 16)
+            if _spider_is_na(score):
+                painter.setPen(QPen(QColor(124, 138, 152), 0.8, Qt.DotLine, Qt.FlatCap))
+            else:
+                painter.setPen(QPen(zone_col(score), lw, Qt.DashLine if partial else Qt.SolidLine, Qt.FlatCap))
+            painter.drawArc(rect, start16, span16)
+
+        arc(a_lo + gap / 2, a_hi - gap / 2, ca.A)
+        arc(a_hi + gap / 2, 360 + a_lo - gap / 2, ca.C, partial=bool(getattr(ca, "c_partial", False)))
+        if r >= 10:
+            painter.setPen(QPen(QColor("#8A97A6"), 1.0))
+            for b in (a_lo, a_hi):
+                th = -math.pi / 2 + math.radians(b)
+                painter.drawLine(QPointF((r - 2) * math.cos(th), (r - 2) * math.sin(th)),
+                                 QPointF((r + 3) * math.cos(th), (r + 3) * math.sin(th)))
 
     def _draw_coxcomb(self, painter: "QPainter", r: float) -> None:
         """Draw equal-angle sectors whose radius is proportional to sqrt(count)."""
@@ -1037,7 +1121,7 @@ class _NodeItem(QGraphicsEllipseItem):
                 Qt.AlignCenter, _REVIEW_LABELS[self._review_mark]
             )
 
-        # Authenticity tier badge (bottom-left of node)
+        # Evidence tier badge (bottom-left of node)
         if self._auth_badge and self._auth_tier is not None:
             tier_color = _AUTH_TIER_COLORS.get(self._auth_tier, QColor("#7890a0"))
             badge_r = max(4.0, r * 0.42)
@@ -1310,6 +1394,7 @@ class TaxonGraphicsTree(QGraphicsView):
     rerun_requested = Signal()                # open RunAnalysisDialog
     bookmark_requested = Signal(str, str)     # taxid, name — add to bookmarks
     reclassify_requested = Signal(list, str)  # [taxids], taxon_name — re-classify subtree
+    open_alignment_requested = Signal(str, str)   # W41a: taxid, name — open the large alignment window
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -1405,6 +1490,34 @@ class TaxonGraphicsTree(QGraphicsView):
 
     # ─── Overlay buttons ───────────────────────────────────────────────────────
 
+    @staticmethod
+    def _overlay_stylesheet() -> str:
+        """Style of the floating tree-toolbar overlay. Dark themes keep the original dark chips; on a LIGHT theme the
+        panel and buttons follow the page colours (W41a: they used to stay dark navy on every theme)."""
+        from . import main_window as _mw
+        bg, panel, brd, txt, dim = _mw.C_BG, _mw.C_PANEL, _mw.C_BORDER, _mw.C_TEXT, _mw.C_DIM
+        if (0.299 * bg.red() + 0.587 * bg.green() + 0.114 * bg.blue()) <= 140:
+            return (
+                "_OverlayPanel { background: rgba(10,15,28,218); border-radius: 6px; }"
+                "QPushButton { background: rgba(30,45,65,200); color: #dde8f0; "
+                "              border: 1px solid #2a4060; font-size: 9px; border-radius: 3px; }"
+                "QPushButton:hover  { color: #ffffff; background: rgba(50,80,110,220); }"
+                "QPushButton:pressed{ background: rgba(0,150,200,140); }"
+                "QLabel { color: #5a7898; font-size: 7pt; background: transparent; border: none; }"
+            )
+        btn = panel.darker(106)
+        hov = brd.darker(105)
+        edge = brd.darker(140)
+        return (
+            f"_OverlayPanel {{ background: rgba({panel.red()},{panel.green()},{panel.blue()},235); border-radius: 6px; "
+            f"border: 1px solid {brd.name()}; }}"
+            f"QPushButton {{ background: {btn.name()}; color: {txt.name()}; border: 1px solid {edge.name()}; "
+            "font-size: 9px; border-radius: 3px; }"
+            f"QPushButton:hover  {{ color: {txt.name()}; background: {hov.name()}; }}"
+            "QPushButton:pressed{ background: rgba(0,150,200,140); }"
+            f"QLabel {{ color: {dim.name()}; font-size: 7pt; background: transparent; border: none; }}"
+        )
+
     def _setup_overlay_buttons(self) -> None:
         """Floating overlay: Spacing d-pad + Pan/Zoom d-pad + action row + legend."""
         from qtpy.QtWidgets import (QPushButton, QGridLayout, QHBoxLayout,
@@ -1423,16 +1536,9 @@ class TaxonGraphicsTree(QGraphicsView):
         self._zoom_hold_factor = 1.0
         self._zoom_hold_timer.timeout.connect(self._zoom_hold_tick)
 
-        SS = (
-            "_OverlayPanel { background: rgba(10,15,28,218); border-radius: 6px; }"
-            "QPushButton { background: rgba(30,45,65,200); color: #dde8f0; "
-            "              border: 1px solid #2a4060; font-size: 9px; border-radius: 3px; }"
-            "QPushButton:hover  { color: #ffffff; background: rgba(50,80,110,220); }"
-            "QPushButton:pressed{ background: rgba(0,150,200,140); }"
-            "QLabel { color: #5a7898; font-size: 7pt; background: transparent; border: none; }"
-        )
         panel = _OverlayPanel(self.viewport())
-        panel.setStyleSheet(SS)
+        self._overlay_panel = panel
+        panel.setStyleSheet(self._overlay_stylesheet())
         outer = QVBoxLayout(panel)
         outer.setContentsMargins(6, 6, 6, 6)
         outer.setSpacing(4)
@@ -1803,6 +1909,9 @@ class TaxonGraphicsTree(QGraphicsView):
     def refresh_theme(self) -> None:
         """Re-apply current global theme colors to background and redraw scene."""
         self.setBackgroundBrush(QBrush(C_TREE_BG))
+        _op = getattr(self, "_overlay_panel", None)
+        if _op is not None:                       # W41a: the floating toolbar follows light/dark themes
+            _op.setStyleSheet(self._overlay_stylesheet())
         if self._root is not None:
             self._rebuild_scene()
 
@@ -2176,10 +2285,17 @@ class TaxonGraphicsTree(QGraphicsView):
                 ann_fm = QFontMetrics(ann_font)
                 ann_h = ann_fm.height()
                 if self._ltr_layout:
-                    ann_item.setPos(px + radius + 2, py + radius + 2)
+                    ann_x, ann_y = px + radius + 2, py + radius + 2
                 else:
-                    ann_item.setPos(px - ann_fm.horizontalAdvance(ann_text) / 2,
-                                   py + radius + 2)
+                    ann_x, ann_y = px - ann_fm.horizontalAdvance(ann_text) / 2, py + radius + 2
+                # W55: nodes of a chain sit a few px apart, so their "↳ child NN%" hints stacked on top of each
+                # other (and on the labels).  A hint that would overlap a label / another hint is left out (the
+                # same text is in the node's tooltip); the ones that are drawn are registered so labels avoid them.
+                ann_rect = QRectF(ann_x, ann_y, ann_fm.horizontalAdvance(ann_text) + 6, ann_h)
+                if any(ann_rect.intersects(r) for r in self._placed_label_rects):
+                    return
+                self._placed_label_rects.append(ann_rect)
+                ann_item.setPos(ann_x, ann_y)
                 ann_item.setFlag(QGraphicsItem.ItemIsSelectable, False)
                 ann_item.setAcceptedMouseButtons(Qt.NoButton)
                 ann_item.setToolTip(
@@ -2205,13 +2321,11 @@ class TaxonGraphicsTree(QGraphicsView):
             return len(flags) > 0
         return True
 
-    _TIER_LABELS = {
-        1: "★★★ Tier 1 — High-confidence ancient DNA with strong damage signal",
-        2: "★★☆ Tier 2 — Authentic ancient with moderate damage",
-        3: "★☆☆ Tier 3 — Probable ancient, low or no damage detected",
-        4: "◎  Tier 4 — Modern-like or uncertain authenticity",
-        5: "○  Tier 5 — Low support / insufficient evidence",
-    }
+    # Wording is about EVIDENCE LINES (a yes/no tally over the lines assessable for the taxon, scheme c5),
+    # deliberately not "authentic"/"modern": the authenticity read-out is the spider chart's A score.
+    # The glyph is NOT part of the label: the tooltip prints the node's own badge glyph first (the same
+    # glyph as the legend and the on-tree badge: star, circle, diamond, triangle, hollow circle, cross).
+    _TIER_LABELS = {t: f"Evidence tier {t} — {_TIER_SHORT[t]}" for t in (1, 2, 3, 4, 5, 6, 0)}
     # Descriptions for every flag summarize_assignments() (relic_lca.py) can
     # actually write into TaxonSummary.flags. Keep this in sync with that
     # function's `flags.append(...)` calls -- a stale/renamed key here just
@@ -2239,11 +2353,9 @@ class TaxonGraphicsTree(QGraphicsView):
             return _build_virtual_tooltip(node)
         m = node.data.get("metrics") or {}
         by_sample = m.get("by_sample") or {}
-        dmg = float(m.get("mean_damage_score") or 0)
-        if dmg == 0 and by_sample:
-            dmg_vals = [float((sm or {}).get("mean_damage_score") or 0) for sm in by_sample.values()]
-            dmg = sum(dmg_vals) / len(dmg_vals) if dmg_vals else 0
-        wt = float(m.get("weighted_reads") or 0)
+        from ..authenticity_spokes import node_mean_damage_score   # W41b (B7)
+        dmg = node_mean_damage_score(m)
+        wt =float(m.get("weighted_reads") or 0)
         post = float(m.get("mean_posterior") or 0)
         blank = float(m.get("blank_fraction") or 0)
         breadth = float(m.get("best_reference_breadth") or 0)
@@ -2278,11 +2390,27 @@ class TaxonGraphicsTree(QGraphicsView):
             _row("Posterior", f"{post:.3f}"),
         ]
 
-        # Authenticity tier with full description
+        # Evidence tier with full description (glyph = the legend/badge glyph for this tier)
         if auth_tier is not None:
-            tier_label = TaxonGraphicsTree._TIER_LABELS.get(auth_tier, f"Tier {auth_tier}")
-            badge_str = f"{auth_badge}  {tier_label}" if auth_badge else tier_label
-            rows.append(_row("Authenticity", badge_str))
+            tier_label = TaxonGraphicsTree._TIER_LABELS.get(auth_tier, f"Evidence tier {auth_tier}")
+            _glyph = auth_badge or _TIER_GLYPHS.get(auth_tier, "")
+            try:
+                _frac = _tier_fraction_text(m, _SPOKE_CTX[0])
+                _sch = _node_tier_scheme(m, _SPOKE_CTX[0])
+                if _sch == "legacy":
+                    from ..authenticity_spokes import TIER_WORDING_LEGACY as _TWL
+                    tier_label = _TWL.get(auth_tier, tier_label)
+                elif _sch == "c5":
+                    from ..authenticity_spokes import TIER_SHORT_C5 as _TS5
+                    tier_label = f"Evidence tier {auth_tier} — {_TS5.get(auth_tier, '')}"
+                else:   # W41b (A1/B11): c6 label + the actual reason (cap / unmet line); blank rows say 'blank control (not graded)'
+                    from ..authenticity_spokes import node_tier_short as _nts
+                    tier_label = f"Evidence tier {auth_tier} — {_nts(dict(m, authenticity_tier=auth_tier), _SPOKE_CTX[0])}"
+                tier_label +=f" ({_frac} lines met" + (", provisional scheme" if _sch in ("c5", "c6") else ", legacy scheme") + ")"
+            except Exception:
+                pass
+            badge_str = f"{_glyph}  {tier_label}" if _glyph else tier_label
+            rows.append(_row("Evidence tier", badge_str))
 
         # Coverage / breadth
         if breadth > 0:
@@ -2533,6 +2661,10 @@ class TaxonGraphicsTree(QGraphicsView):
         if hasattr(self, '_shortcuts_overlay') and self._shortcuts_overlay.isVisible():
             self._shortcuts_overlay.reposition(self.viewport().size())
 
+    def _show_review_marks_help(self) -> None:
+        from .explainer_widgets import ExplainerHub
+        ExplainerHub.instance().show("review.marks", near=self)
+
     def contextMenuEvent(self, event: QContextMenuEvent) -> None:
         scene_pos = self.mapToScene(event.pos())
         item = self._scene.itemAt(scene_pos, QTransform())
@@ -2613,6 +2745,12 @@ class TaxonGraphicsTree(QGraphicsView):
                 lambda: self._emit_extract(self._collect_subtree_taxids(node))
             )
             menu.addAction(act_extract_sub)
+            if node.reads > 0:     # W41a: the large, resizable alignment window for this taxon
+                act_aln = QAction("Open large alignment window", self)
+                act_aln.triggered.connect(
+                    lambda _c=False, tid=node.taxid, nm=node.name: self.open_alignment_requested.emit(tid, nm)
+                )
+                menu.addAction(act_aln)
             menu.addSeparator()
 
             act_copy_name = QAction("Copy name", self)
@@ -2683,6 +2821,9 @@ class TaxonGraphicsTree(QGraphicsView):
                 )
                 mark_menu.addAction(act_clear)
             menu.addMenu(mark_menu)
+            act_marks_help = QAction("What do review marks mean?", self)    # W41a
+            act_marks_help.triggered.connect(self._show_review_marks_help)
+            menu.addAction(act_marks_help)
             menu.addSeparator()
 
             # ── Select submenu ────────────────────────────────────────────────
@@ -2852,11 +2993,8 @@ class TaxonGraphicsTree(QGraphicsView):
         if self._label_mode == "name":
             return node.name
         if self._label_mode == "name_damage":
-            dmg = float(m.get("mean_damage_score") or 0)
-            if dmg == 0:
-                by_s = m.get("by_sample") or {}
-                vals = [float((sm or {}).get("mean_damage_score") or 0) for sm in by_s.values()]
-                dmg = sum(vals) / len(vals) if vals else 0
+            from ..authenticity_spokes import node_mean_damage_score   # W41b (B7)
+            dmg = node_mean_damage_score(m)
             if node.reads > 0 and dmg > 0:
                 return f"{node.name}  ({dmg:.2f})"
             return node.name

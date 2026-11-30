@@ -357,6 +357,44 @@ outside_best_hit_floor = true
 # -53%) but lost 1,249 / 1,629 / 4,173 / 4,461 exact species calls, so it is only
 # an opt-in alternative.
 outside_best_hit_floor_min_score_margin = 5.0
+# ABOVE-GENUS OUTSIDE-BEST-HIT FLOOR MARGIN. What it does: the same outside-best-hit floor as above,
+# but with its own margin for calls above genus (family/order/class/clade ... rows). Default 0.0:
+# a high-level call that excludes an equally good (tied) alignment is raised to the LCA of the call
+# and all tied outside hits, while species and genus calls keep the 5.0 margin above, so species-level
+# recall is not affected. -1 = use the margin above for every rank (switches the separate margin off).
+# Why: with whole-read alignment (lastal -T 1) a read can tie against hundreds of references in
+# another lineage (e.g. Mylodon reads that the weighted walk called Laurasiatheria next to hundreds
+# of tied bat references); a call that rests on a plurality while an equally good hit lies outside
+# the called clade is not supported, so the call moves up to the LCA that contains both.
+# Interaction: works together with [summary] min_composite_authenticity_v2_high_rank (0.60) and
+# composite_high_rank_min_lca_above_fraction (0.25); this floor removes the reads whose best hit is
+# outside the call, the gate removes internal high-rank rows that still mostly collect plurality
+# calls. Calibration: on ten simulated libraries FP_moderate fell 7,442 -> 3,337 (Patagonia
+# 2,986 -> 347) with no loss of exact calls, and correct-or-near reads increased in all four
+# validation regions. See FILLET_MANUAL.md, "Calibrated defaults for whole-read alignment".
+# These two settings are calibrated for whole-read LAST (-T 1), Fillet's default alignment mode.
+outside_best_hit_floor_above_genus_min_score_margin = 0.0
+# Placeholder-call lift (OFF by default): a read called on an NCBI placeholder node
+# ('Camelidae sp. PDM-2021', children of 'unclassified X', 'X sp. ...') is relabelled to the
+# nearest non-placeholder ancestor at the end of classification. "off" | "unplaced" (only when
+# that ancestor is above genus, i.e. the placeholder has no genus placement) | "all".
+placeholder_lift = "off"
+# Containment guard (OFF by default): after the final call (and the outside-best-hit lift) a call that
+# is not an ancestor-or-equal of ANY taxon in the read's tied top-hit set (candidate hits within
+# containment_guard_score_margin bitscore of the best hit) is raised to the nearest ancestor that
+# contains at least one top-hit taxon (unclassified/lca_too_broad if that is root/domain level) and
+# the status gets ';containment_guard:A->B'. "off" | "above_genus" (only calls above genus) | "all".
+# Raise-only; posterior/entropy/evidence and the composite gates are untouched. Diagnosis (Yukon
+# garg_varlen FP_moderate, 2026-11): nearly every wrong-branch call already CONTAINS a top-hit taxon
+# (1,023 / 1,025 sampled reads), so the guard is a safety net, not the cure for those FPs.
+containment_guard = "off"
+containment_guard_score_margin = 5.0
+# Short-read rank ceiling (OFF by default): reads shorter than short_read_rank_ceiling_bp (0 = off)
+# may not be assigned finer than short_read_max_resolution_rank (any NCBI rank name, e.g. "genus",
+# "family", "order", "class"); the call is raised to the nearest ancestor at or above that rank
+# (unranked clade nodes count at their nearest ranked ancestor's level). Status ';short_read_ceiling:A->B'.
+short_read_rank_ceiling_bp = 0
+short_read_max_resolution_rank = ""
 # EM pass: only re-classify reads whose initial posterior is below this threshold
 # (or that are flagged conflicted). Set to 1.0 to re-classify everything.
 em_reclass_posterior_threshold = 0.80
@@ -404,6 +442,117 @@ em_coherence_max_lca_level = 20
 # Rank levels: subfamily=10, family=11, order=16, class=20.
 # Use when the sample is expected to contain only one target taxon.
 max_assignment_rank_level = 0
+
+# ── Evidence tier (T0-T5) ───────────────────────────────────────────────────────────────
+# The tier is a DISPLAY and OUTPUT-SELECTION number only (GUI badge/colour, taxon_summary
+# authenticity_tier, which taxa get damage/coverage PDFs, "select tier 1-2" in the GUI,
+# community presets). NOTHING in classification or gating reads it: changing any key in this
+# section never changes which reads or taxa are called. It is separate from the RELIC scores
+# C and A. Old files keep the tier they were written with (re-summarise to recompute).
+#
+# tier_scheme:
+#   "c6"     (default) T1 (strongest evidence of being ancient) .. T5, T6 = FLAGGED.
+#            Evidence lines mirror the RELIC spokes (Damage, Coverage incl. the stacking check,
+#            Posterior, Reads, Blank ctrl, Robustness, Identity at species rank) plus Ecological
+#            plausibility; a line that cannot be assessed is left out. T1 = every assessable line
+#            met AND at least c6_min_lines_for_t1 (5) lines assessable; T2 = at most one unmet and
+#            at least 3 met and NO unmet line except possibly a moderate Coverage shortfall (the
+#            Coverage spoke value must still be >= c6_t2_min_coverage; any other unmet line or a
+#            deeper coverage shortfall gives T3; a stacking warning (stacked-locus or high-SES
+#            warning) always makes the Coverage line unmet, so it is never T1: at species rank and
+#            below it also excludes T2 (T3 at best), above species rank it is allowed in T2, see
+#            c6_stack_above_species_t2); T3 = at most two unmet and
+#            at least 2 met; T4 = at least one met; T5 = none. Plain meanings: T1 strongly
+#            supported; T2 very likely present; T3 likely present (T2/T3 are reason-neutral: the
+#            tier can also be set by the damage cap, undamaged/UDG library cap 2, inconclusive
+#            damage cap 3); T4 potentially present; T5 possibly present, low support, interpret
+#            cautiously; T6 flagged as likely contamination / blank-associated.
+#            The c5 damage caps apply unchanged; c6 shares the c5_* thresholds below and adds
+#            c6_min_robustness / c6_min_identity (spoke values, chosen from the benchmark data:
+#            chosen from the simulated benchmark data). Provisional until validated on real data.
+#            Observed precision (simulated libraries, FINAL scoring): across 12 libraries 1 of 361 T1
+#            taxa was a false positive (a sister-species call with every assessable line met), 0 of 190 T2,
+#            3 of 467 T3; the 9 calibration libraries: 0 of 235 / 0 of 147 / 1 of 308 (in-sample); the 2
+#            libraries not used for tuning (NZ, EAfrica): T1 1 of 88. T1 is "strongly supported", not a guarantee.
+#   "c5"     the previous recalibrated tier (T0-T5, flagged = T0) (provisional: calibrated on simulated benchmark
+#            data; validate on real data with blanks, UDG and sediment). Counts only the
+#            evidence lines that are ASSESSABLE for the taxon (damage state, coverage,
+#            posterior, direct reads, blank control, eco/palynology/fossil support) and
+#            gates on the per-taxon damage state: clearly below the library's damage level
+#            caps the tier at c5_cap_below_library, inconclusive damage in a damaged library
+#            caps at c5_cap_inconclusive, an undamaged / UDG-treated library caps at
+#            c5_cap_undamaged_library. T1 = every assessable line met (and at least
+#            c5_min_lines_for_t1 lines); T2 = one unmet line; T3 = two unmet lines; T4 = at
+#            least one line met; T5 = none. Eco/pollen/fossil support is a bonus line (never a
+#            penalty when absent); a stacking warning counts as one extra unmet line.
+#            T0 (flagged) is decided first and is unchanged (see [summary]
+#            blank_rate_ratio_reject / blank_rate_ratio_min_blank_reads; also: user-marked
+#            contaminant, or blank fraction > 0.5).
+#   "legacy" the pre-recalibration tier (7 yes/no lines, thresholds damage_tier1/2,
+#            min_breadth, min_posterior, max_blank_fraction below); byte-identical to the
+#            old output. Note that its damage thresholds refer to the mean per-read damage
+#            score, whose scale is ~4x higher under whole-read alignment (lastal -T 1).
+[authenticity]
+tier_scheme = "c6"
+# c6-only thresholds (the c5_* keys below are shared by c6)
+c6_min_lines_for_t1 = 5         # a T1 needs at least this many assessable lines (all of them met)
+c6_min_robustness = 0.70        # Robustness spoke value (0-1) needed for the robustness line (0.70; was 0.60 in the first version of this scheme)
+c6_min_identity = 0.70          # Identity spoke value (0-1) needed for the identity line (species rank only)
+c6_t2_min_coverage = 0.25       # T2 tolerates ONE unmet line only if it is Coverage with the spoke value still >= this (else T3); 0 = any shortfall
+# Coverage display value. The Coverage spoke value shown (and used by the Coverage tier line, the T2 floor and C) is the
+# raw spoke value x a depth-evenness factor (all taxa) x, when a stacking warning fires, a graded stacking penalty.
+# Display and tier only: no read assignment, posterior or call reads these keys. Set a switch to 0 to turn that part off
+# (switching both off gives the unadjusted Coverage value).
+# Stacking penalty (only when the stacking warning fires):
+#   displayed = raw x (c6_stack_cov_factor_max - (c6_stack_cov_factor_max - c6_stack_cov_factor_min) x severity)
+#   severity (0 to 1) = log10(SES / c6_stack_sev_ses_lo) / log10(c6_stack_sev_ses_span), clamped, from the stack excess
+#   score (SES); severity = 1 when fewer than c6_stack_sev_low_windows distinct windows per reference are covered.
+c6_stack_cov_penalty = 1        # 1 = apply the stacking penalty to the Coverage value, 0 = off
+c6_stack_cov_factor_max = 0.70  # Coverage multiplier at severity 0 (warning just fired)
+c6_stack_cov_factor_min = 0.30  # Coverage multiplier at severity 1
+c6_stack_sev_ses_lo = 2000      # SES at which severity is 0 (the SES level of the high-SES warning)
+c6_stack_sev_ses_span = 50      # SES ratio above c6_stack_sev_ses_lo at which severity reaches 1
+c6_stack_sev_low_windows = 3    # fewer covered windows per reference than this gives severity 1
+# Stacking warning and tier 2: a taxon ranked ABOVE species (genus .. domain, clade, tribe, and an unranked pooled node whose
+# rank is not resolved to species) whose only unmet line is the stacking warning can be T2 (T1 stays excluded). Species rank
+# and below stay strict: a warned species is T3 at best. T2 still needs the displayed Coverage >= c6_t2_min_coverage.
+c6_stack_above_species_t2 = 1   # 1 = allow T2 above species rank under a stacking warning, 0 = a warning always excludes T2
+# Optional rank-aware stacking threshold (OFF). When > 0, a high-SES warning on a taxon above species rank counts (for the
+# Coverage line, T2 and the penalty) only if its SES exceeds this value, or the low-windows clause holds. The flag itself
+# (taxon_summary flags, classification) is unchanged. In-sample SES (median / 90th / 99th percentile; share warned) over
+# 1,023 benchmark taxa: species-level 93 / 773 / 17,499 (7%); genus 659 / 11,219 / 44,135 (33%); family-level 546 / 13,086 /
+# 29,621 (32%); order-level 919 / 36,654 / 46,767 (49%); class, clade, phylum, domain 27,702 / 87,663 / 114,115 (89%).
+# Thresholds 5,000 / 10,000 / 20,000 above species would move 26 / 42 / 77 taxa from T2 to T1 in that set.
+c6_stack_ses_above_species = 0  # 0 = off (the flag as set, SES > 2000); e.g. 10000 = a higher bar above species rank
+# Depth-evenness term (all taxa): displayed Coverage x (1 - (1 - c6_even_factor_min) x s), where
+# s = clamp((G - c6_even_gini_lo) / (c6_even_gini_hi - c6_even_gini_lo)) and G = gini_occupied, the Gini coefficient of the
+# 50 bp-bin read depth over the bins that have reads (0 = even, 1 = a few bins hold all reads). G <= c6_even_gini_lo leaves
+# Coverage unchanged, so an evenly covered taxon is never lowered; the lowest factor is c6_even_factor_min.
+c6_even_penalty = 1             # 1 = apply the depth-evenness term, 0 = off
+c6_even_gini_lo = 0.45          # G at or below this: no reduction
+c6_even_gini_hi = 0.85          # G at or above this: the full reduction
+c6_even_factor_min = 0.80       # lowest multiplier (at G >= c6_even_gini_hi)
+# c5 thresholds (also used by c6 except c5_min_lines_for_t1)
+c5_min_coverage = 0.40          # Coverage spoke value (0-1) needed for the coverage line
+c5_min_posterior = 0.90         # mean read posterior needed for the posterior line
+c5_min_direct_reads = 50        # directly assigned (hard) reads needed for the reads line
+c5_max_blank_fraction = 0.10    # blank fraction ceiling for the blank line (also requires no blank veto on A)
+c5_min_lines_for_t1 = 3         # a T1 needs at least this many assessable lines
+c5_cap_below_library = 4        # the tier can be no better than T4 when damage is clearly below the library level
+c5_cap_inconclusive = 3         # no better than T3 when damage is inconclusive/unmeasurable in a damaged library
+c5_cap_undamaged_library = 2    # no better than T2 when the library is not damaged or is UDG-treated (damage not judged)
+# legacy-scheme thresholds (used only when tier_scheme = "legacy"; same values as before)
+# LEGACY damage thresholds: damage_tier1 / damage_tier2 are compared with the DILUTED per-read
+# mean_damage_score and were tuned for local alignment (-T 0). Under whole-read alignment (-T 1)
+# every taxon of a damaged library clears both (mean 0.05-0.13) and divergent modern taxa of an
+# undamaged library can reach 0.03, so they no longer discriminate. They matter only for
+# tier_scheme = "legacy"; the c5 / c6 damage line uses the excess over the interior background
+# instead (TAXON_DAMAGED_EXCESS, not configurable here). Do not retune.
+damage_tier1 = 0.05
+damage_tier2 = 0.02
+min_breadth = 0.05
+min_posterior = 0.75
+max_blank_fraction = 0.10
 
 [summary]
 min_weighted_reads_report = 0.01
@@ -492,6 +641,96 @@ min_composite_authenticity_v2 = 0.50
 # 0.50 / 0.35 no correct clade was made unreportable in the four regions). Keep it at or
 # below min_composite_authenticity_v2 when changing that.
 min_composite_authenticity_v2_leaf = 0.35
+# Pooled terminal C>T / G>A rate at which the v2 composite's damage term saturates
+# (dmg_ok = 1.0; the term carries weight 0.15). 0.10 is the LOCAL-alignment calibration
+# (lastal -T 0 clips most terminal mismatches, so a heavily damaged library pools at
+# ~0.02-0.04) and the scale the GUI Damage spoke uses. Whole-read alignment (lastal -T 1,
+# the default) reports the true terminal rates (~0.10-0.16 in damaged libraries), which
+# saturate the 0.10 anchor for EVERY taxon row and add a flat ~+0.09 to every above-genus
+# v2 score -- enough to lift wrong high-level rows (a superorder/class carrying another
+# clade's reads) over the 0.50 gate (measured 2026-11 on the four simulated regions:
+# Patagonia FP_moderate 391 -> 2,986). The pipeline applies
+# composite_v2_damage_anchor_whole_read for whole-read runs (the alignment mode is known to
+# every batch/metagenome run; `fillet classify --last-whole-read` declares it for a
+# stand-alone MAF) and composite_v2_damage_anchor otherwise. Both anchors keep the
+# mean_damage_score fallback at half the terminus anchor. The whole-read default is 0.10,
+# i.e. the gate is unchanged: re-anchoring (0.40) was measured to behave exactly like a
+# uniform v2 bar of ~0.59 -- it deletes the wrong high-level rows together with many correct
+# ones (Eutheria, Mammalia, Laurasiatheria with 27k correct reads ...) and costs ~0.011
+# pooled TAS-FN. The targeted clauses below (outside_best_hit_floor_above_genus_min_score_margin
+# in [assignment], min_composite_authenticity_v2_high_rank here) remove the same false
+# positives at a fraction of that cost.
+composite_v2_damage_anchor = 0.10
+composite_v2_damage_anchor_whole_read = 0.10
+# Roll-up sink knobs (both OFF by default; output byte-identical when off). When the summary
+# stage removes a taxon row, that taxon's reads roll up to the nearest surviving ancestor row.
+# That ancestor can be a row with no direct evidence whose survival hangs on a knife-edge
+# filter decision, and then tens of thousands of reads follow it (Yukon garg_up: Xerinae,
+# 8 reads, stack_concentration 0.625 vs the 0.93 bar -> 25,648 reads).
+# evidence_filters_min_direct_reads (V1; 0 = off): the stack/SES/coverage evidence filters
+#   (max_stack_concentration_filter*, min_mean_windows_per_ref/max_per_ref_ses_filter,
+#   max_stack_excess_score_filter, ses_combined_filter, stack_exclusion_robustness) judge a row
+#   only if it had at least this many DIRECT reads (before windows_rank_promote_threshold zeroes
+#   them). The evidence is computed from direct reads but the filters' min-reads guard counts
+#   every descendant read, so a row with 0-2 direct reads is otherwise judged on a handful of
+#   reads (stk = 2/2 = 1.0). 1 = exempt pure aggregates only; 3 = direct reads must reach
+#   min_cumulative_reads_for_confident_call.
+# evidence_filters_skip_zero_direct_rows (V1 literal): the same filters skip every row whose
+#   direct_hard_reads is 0 when the filter runs: pure aggregates AND windows-capped rows (direct
+#   reads zeroed by windows_rank_promote_threshold).
+# rollup_to_direct_evidence_only (V2): removed taxa roll up to the nearest surviving ancestor
+#   THAT HAS DIRECT READS; passthrough rows (direct_hard_reads == 0, incl. windows-capped rows)
+#   skipped on the way are removed (reason 'rollup_no_direct_evidence'). If no ancestor has
+#   direct reads the nearest survivor stays the target.
+evidence_filters_min_direct_reads = 0
+evidence_filters_skip_zero_direct_rows = false
+rollup_to_direct_evidence_only = false
+# Targeted gate clauses for rows that COLLECT PLURALITY CALLS (reads whose candidate set
+# spans beyond the row and that the walk assigned to the row by majority among equally good
+# hits). Each row now reports direct_lca_above_fraction (share of direct reads whose candidate
+# LCA lies strictly above the row) and direct_best_hit_outside_fraction (share whose single
+# best raw alignment lies outside the row). Under whole-read alignment the saturated damage
+# term lets such rows pass the 0.50 v2 bar (Patagonia: Laurasiatheria carrying 1,258
+# Mylodon reads next to hundreds of bat references). A uniformly higher bar costs more depth
+# on legitimate rows than it saves, so the stricter bars below fire only on that signature.
+# Clause (1), the HIGH-RANK COMPOSITE GATE, is ON by default (0.60 with an lca-above fraction of
+# 0.25; it works together with [assignment] outside_best_hit_floor_above_genus_min_score_margin
+# = 0.0, which handles the reads, while this gate handles the internal rows); clause (2) stays
+# OFF at 0. Both are calibrated for whole-read LAST (-T 1). The numbers in the comments were
+# measured on the four-region whole-read benchmark. Setting
+# min_composite_authenticity_v2_high_rank = 0.0 turns clause (1) off.
+# (1) v2 bar for INTERNAL rows above order rank (superorder/class/subclass/clade/phylum/...)
+#     whose direct_lca_above_fraction >= composite_high_rank_min_lca_above_fraction; 0 = off.
+#     Measured (0.60 / 0.25 + the above-genus outside-floor margin 0, 10 simulated
+#     libraries): FP_moderate 7,442 -> 3,337 and FP_severe 1,724 -> 1,431 with no exact or
+#     genus-level call lost, at a lineage-depth cost (TAS-FN, duplicates excluded) of
+#     0.7917 -> 0.7888 -- some correct high-level rows (e.g. Glires carrying ground-squirrel
+#     reads, Gammaproteobacteria) are also held to the stricter bar and their reads move up.
+#     Default 0.60: on the four validation regions FP_moderate fell (Patagonia 2,986 -> 347)
+#     while correct-or-near reads rose (+2,595 / +487 / +109 / +59) and exact-species calls were
+#     unchanged; mean TAS-FN moved by at most 0.008 (see FILLET_MANUAL.md, "Calibrated defaults
+#     for whole-read alignment"). composite_authenticity_v2 is the length-aware composite score
+#     (always reported); rows below the bar are removed and their reads roll up to the nearest
+#     surviving ancestor. The bar applies only to rows that collect many plurality calls
+#     (direct_lca_above_fraction >= the value below), so ordinary high-level rows keep the
+#     0.50 / 0.35 bars of min_composite_authenticity_v2 / _leaf.
+min_composite_authenticity_v2_high_rank = 0.60
+composite_high_rank_min_lca_above_fraction = 0.25
+# (2) remove any above-genus row with >= plurality_collector_min_direct_reads direct reads,
+#     direct_lca_above_fraction >= ..._min_lca_above_fraction and
+#     direct_best_hit_outside_fraction >= ..._min_best_hit_outside_fraction (reason
+#     'plurality_collector'); 0 reads = off. Without the outside-floor margin, 20 / 0.5 /
+#     0.10 removed exactly the two worst rows of the benchmark (Patagonia Laurasiatheria and
+#     Bambusoideae) at no measurable depth cost. With
+#     outside_best_hit_floor_above_genus_min_score_margin = 0.0 the clause is redundant: the
+#     floor already raises every read whose tied best hit lies outside the call, so no row
+#     keeps an outside-best-hit share to act on.
+plurality_collector_min_direct_reads = 0
+plurality_collector_min_lca_above_fraction = 0.5
+plurality_collector_min_best_hit_outside_fraction = 0.10
+# (A species-level 'shadow row' clause was tested in the same engagement and rejected: it
+#  never fired on its one target, 'Camelidae sp. PDM-2021', and deleted true subspecies rows
+#  such as Castor fiber subsp. birulai. Species/genus rows remain v1-only.)
 # Remove NCBI taxonomy bucket nodes from output: "X (in: Y)", "uncultured X",
 # "environmental samples", "unclassified sequences", etc. These are never informative
 # target taxa and their removal cannot cause false negatives.
@@ -538,13 +777,23 @@ n_terminal_bases = 5
 damage_mode = "auto"
 # Mean damage score threshold for auto-detection. Samples whose mean_damage_score
 # exceeds this value (across classified reads) are treated as ancient.
-# Measured range of that mean with LAST aligned-only damage (damage.recovery off;
-# 16 simulated libraries): ~0.0015-0.0018 undamaged, ~0.015-0.045 damaged. 0.05 is
-# therefore above the whole range, so "auto" never selects ancient on such data and
-# effectively means "modern". If auto should separate damaged from undamaged
-# libraries, ~0.005 is the cut the data supports (switching the damage-aware
-# branches on was measured to be FP-neutral, about -0.1% exact-rank calls). Re-derive
-# the cut if damage.recovery is enabled (scale rises ~1.7-1.9x).
+# The scale of that mean depends on the LAST alignment mode. Default whole-read
+# alignment (lastal -T 1) keeps the terminal mismatches that deamination creates:
+# a full Yukon library (garg_up_bac_euk_damage) measured 0.0665 mean damage, so
+# "auto" selects ancient for damaged libraries at this 0.05 threshold (threshold
+# unchanged); undamaged/control libraries stay far below it. Under local alignment
+# (--no-last-whole-read, lastal -T 0; what earlier v1 runs used) the same library
+# measured 0.0136 and LAST aligned-only damage (damage.recovery off; 16 simulated
+# libraries) gave ~0.0015-0.0018 undamaged and ~0.015-0.045 damaged, all below 0.05,
+# so "auto" effectively meant "modern" there; ~0.005 was the cut that data supported
+# (switching the damage-aware branches on was measured to be FP-neutral, about -0.1%
+# exact-rank calls). Those local-alignment figures do not apply to default runs.
+# Re-derive the cut if damage.recovery is enabled (scale rises ~1.7-1.9x under local
+# alignment).
+# Note: the auto margin is THIN for bacteria-heavy damaged libraries. Under -T 1 the
+# per-read mean of bacterial taxa in a damaged library is ~0.07 (pooled terminal rate 0.09-0.10;
+# eukaryotes 0.12) and a weakly damaged library (pooled 0.07) has a mean of ~0.05, so "auto" can
+# flip to modern for them; set damage_mode = "ancient" explicitly for such libraries.
 ancient_damage_threshold = 0.05
 # Bounded pre-pass antiquity probe (RELIC-LCA holistic-fix, Cluster 3): under
 # damage_mode="auto", the first antiquity_probe_reads reads are classified and used
@@ -635,7 +884,11 @@ taxon_damage_max_log_lr = 2.0
 
 # Post-hoc soft-clip recovery for aDNA damage ASSESSMENT ONLY (RELIC-LCA holistic-fix,
 # Cluster 3 -- see fillet.damage_recovery's module docstring for the full mechanism).
-# LAST's local alignment combined with nt_adna.train's scoring matrix makes it
+# NOTE: the premise below applies to LOCAL alignment only. Default whole-read alignment
+# (lastal -T 1) does not clip read termini, so there is little or nothing to recover;
+# this feature (opt-in, off by default) is relevant only for --no-last-whole-read
+# (lastal -T 0) runs.
+# LAST's local alignment (lastal -T 0) combined with nt_adna.train's scoring matrix makes it
 # structurally near-impossible for aligned position 1-3 to carry a mismatch, so every
 # consumer of qseq/sseq under-reports terminal damage by ~1.7-1.9x on real production
 # data. This section reconstructs the clipped columns post-hoc (read bases already in
@@ -695,6 +948,60 @@ batch_size = 20000
 # like a batch that returned nothing -- silent fallback to aligned-only for every
 # request in it, never a hard failure of classification.
 blastdbcmd_timeout_sec = 180.0
+
+[export]
+# Precompute the Assembly tab's per-taxon/per-reference coverage table (assembly_candidates +
+# gui_cache_meta) INSIDE the .fillet at export time, from the in-memory hits. Output only:
+# classification columns, summaries and gates are identical with it on or off. With it off (or for
+# files written before it existed) the Assembly tab computes lazily, or run `fillet add-gui-cache FILE`
+# to build a `<file>.guicache` sidecar. Costs a few seconds and a few MB per library.
+gui_cache_assembly = true
+# Also store, per sample x taxon, the rowids of the 500 best reads by posterior (table gui_topn_reads) so
+# the Alignment tab fetches just those 500 reads instead of sorting the whole node's payloads.
+# Output only, like the above; ~3-12 MB per 10 GB file.
+gui_cache_topn = true
+# Damage tab: per sample x taxon additive C->T / G->A counts at 5'/3' positions 1-25 (interior positions 11-25 are
+# the baseline), reference-C/G observation counts, read totals and a fragment-length histogram (table gui_damage_taxon),
+# so the tab shows exact all-read curves for ANY node (a sum over its taxa) without decoding reads. Output only, built
+# from the hits the export already decodes; ~1 MB per 10 GB file. Off, or for older files: the tab samples <=400 reads
+# (or run `fillet add-gui-cache FILE --only damage`).
+gui_cache_damage = true
+# Coverage tab: per sample x taxon x reference the exact depth bins of the coverage score, read counts and the
+# packed read intervals (tables gui_cov_ref, gui_cov_taxon), so the tab's default view uses ALL reads of a node instead
+# of the first 2,000. Output only; ~2-3 MB per GB of file. Off, or for older files: the live first-2,000-reads view.
+gui_cache_coverage = true
+# Write <prefix>_auth_overview.pdf at the end of the run: an editable vector PDF (live text, no raster, white
+# page) with ALL taxa on kingdom-organised scatter plots (posterior vs reads, damage vs breadth, C vs A), points
+# coloured by evidence tier, the largest taxa labelled, plus a legend page. Output only: classification results are
+# identical with it on or off. For existing files: `fillet auth-overview FILE.fillet`.
+auth_overview_pdf = true
+
+[annotations]
+# Reference annotations for the alignment window's gene track and the Coverage tab's per-gene table.
+# After the .fillet is written, Fillet can pre-fetch the GenBank record (gene/CDS/rRNA/tRNA/D-loop features) of every
+# reference accession of the taxa the viewer shows, so annotations are ready when you open the file. Output only:
+# nothing about the classification changes. Only accession numbers are sent to NCBI (efetch, <=3 requests/s; 10/s if the
+# environment variable named by api_key_env holds an NCBI API key); records are kept in ~/.cache/fillet/annotations
+# (override with the FILLET_ANNOT_CACHE environment variable) and a compact table is written to '<file>.guicache'.
+# By default a run never contacts NCBI (safe for offline, cluster and unattended batch runs). To opt in:
+#   auto  = only when NCBI answers a short (<=5 s) probe, otherwise silently skipped
+#   true  = always try (failures are reported, never fatal)
+#   false = never touch the network (default; the manual 'Fetch annotations' button and `fillet fetch-annotations FILE`
+#           still work)
+# The environment variable FILLET_NO_ANNOT_PREFETCH=1 disables the automatic pre-fetch regardless of this setting.
+prefetch = "false"
+# Most references fetched per run (most important taxa first); the rest stay available via the manual button/CLI.
+max_records = 300
+# Per taxon: its busiest N reference accessions.
+per_taxon = 3
+# References longer than this (nuclear chromosomes) are not fetched.
+max_record_bp = 2000000
+# Stop fetching after this many seconds (the run is not delayed further).
+max_seconds = 900
+# Local GenBank sources searched BEFORE the network: directories holding <accession>.gb / .gbk / .gbff (.gz) files, or
+# multi-record GBFF files (a RefSeq mirror, FlyGuide's cache <out-dir>/gb_cache, ...).
+local_dirs = []
+# api_key_env = "NCBI_API_KEY"
 
 [viewer]
 # Maximum retained alignment rows per read in the HTML/JSON evidence panel.

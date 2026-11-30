@@ -132,7 +132,9 @@ def test_threads_with_per_sample_exports_and_rebuild_lose_no_rows(tmp_path, tria
     _run_threads(_write_pipeline_style, tmp_path, sids)
     _check_outputs(tmp_path, sids)
     for s in sids:
-        assert (tmp_path / "Analyses" / s / "fillet_read2tax.tsv").exists()
+        # w16: per-sample FINAL read2tax is sample-prefixed
+        assert (tmp_path / "Analyses" / s / f"{s}.read2tax.tsv").exists()
+        assert (tmp_path / "Analyses" / s / f"{s}.lineage_counts.tsv").exists()
 
 
 _PROC_SCRIPT = textwrap.dedent("""
@@ -231,7 +233,7 @@ def test_a_failed_write_leaves_the_previous_file_intact(tmp_path, monkeypatch):
                     raise RuntimeError("simulated crash mid-write")
                 yield row
 
-    monkeypatch.setattr(report, "_read2tax_rows", lambda a: _ExplodingRows(real_rows(a)))
+    monkeypatch.setattr(report, "_read2tax_rows", lambda a, *r, **k: _ExplodingRows(real_rows(a, *r, **k)))
     with pytest.raises(RuntimeError, match="mid-write"):
         report.write_read2tax(tmp_path, [_asg("S2", i) for i in range(100)])
     assert (tmp_path / "fillet_read2tax.tsv").read_bytes() == before

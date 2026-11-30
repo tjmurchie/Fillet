@@ -1,7 +1,8 @@
 """relic_lca — RELIC-LCA classifier core for ancient-DNA metagenomics.
 
-RELIC-LCA (Ranked Evidence Likelihood Integrated Classification — Lowest Common
-Ancestor) assigns each aligned read a posterior probability distribution over
+RELIC-LCA (Read Evidence-weighted Likelihoods for Inferred Classification; the
+shared wording lives in ``authenticity_spokes.RELIC_FULLNAME``; the "LCA" is the
+lowest-common-ancestor resolver) assigns each aligned read a posterior probability distribution over
 taxonomy using a Bayesian EM model that accounts for aDNA damage patterns,
 reference breadth, edit distance, and bitscore quality.
 
@@ -56,6 +57,19 @@ _RANK_LEVEL: Dict[str, int] = {
     "domain": 27, "realm": 27, "subrealm": 26,
     "cellular root": 28, "acellular root": 28,
 }
+
+# Finer-grained rank table used ONLY by the short-read rank ceiling (a node's OWN rank;
+# unranked "clade" / "no rank" nodes fall back to the nearest ranked ancestor's level). Extends
+# _RANK_LEVEL with the intermediate ranks it omits, on the same scale (smaller = finer).
+_CEILING_RANK_LEVEL: Dict[str, int] = dict(_RANK_LEVEL)
+_CEILING_RANK_LEVEL.update({
+    "strain": 1, "isolate": 1, "serotype": 1, "biotype": 1, "genotype": 1, "pathogroup": 1,
+    "morph": 1, "forma specialis": 1, "subspecies": 2, "varietas": 2, "forma": 2,
+    "species subgroup": 4, "species group": 5, "subgenus": 6, "section": 6, "subsection": 6,
+    "series": 6, "tribe": 9, "subtribe": 8, "subfamily": 10, "superfamily": 12,
+    "parvorder": 14, "infraorder": 14, "suborder": 15, "cohort": 18, "subcohort": 18,
+    "infraclass": 19, "subclass": 19, "subphylum": 22, "subkingdom": 25,
+})
 
 # The top-level ranks above that only exist in current taxdumps. The genus/
 # family bucket walks (_genus_ancestor/_family_ancestor) and the EM lineage-
@@ -174,6 +188,29 @@ _EUK_STACKING_KINGDOMS = frozenset({"plants", "animals", "fungi", "eukaryota"})
 # Kingdoms where short-reference filters (min_reads_fungi, damage-weight down-scaling)
 # apply: ITS/18S references are too short for stk/SES to discriminate.
 _SHORT_REF_KINGDOMS = frozenset({"fungi", "eukaryota"})
+
+# Pooled terminal C>T / G>A rate at which composite_authenticity_v2's damage term
+# saturates. 0.10 = the local-alignment (lastal -T 0) calibration (also the GUI
+# Damage spoke's scale); whole-read alignment (lastal -T 1) reports ~4x higher pooled
+# rates. [summary] composite_v2_damage_anchor_whole_read is applied instead for
+# whole-read runs (see _composite_authenticity_v2 and
+# cli._resolve_composite_v2_damage_anchor). Its default is ALSO 0.10 (= unchanged gate):
+# re-anchoring to 0.40 was measured (2026-11, four simulated regions) to act exactly like
+# a uniform ~0.59 v2 bar -- it removes the wrong high-level rows but also many correct
+# ones and costs more lineage depth (TAS) than the targeted clauses
+# (outside_best_hit_floor_above_genus_min_score_margin + min_composite_authenticity_v2_high_rank).
+COMPOSITE_V2_DAMAGE_ANCHOR_DEFAULT = 0.10
+COMPOSITE_V2_DAMAGE_ANCHOR_WHOLE_READ_DEFAULT = 0.10
+
+# Ranks above order (named or unranked) -- the rows the composite's breadth/damage terms
+# discriminate least, and where whole-read alignment's saturated damage term lets wrong
+# plurality-collecting rows (Laurasiatheria, Pentapetalae, Petrosaviidae ...) pass the
+# gate. Used by the optional min_composite_authenticity_v2_high_rank clause.
+_HIGH_RANKS_ABOVE_ORDER = frozenset({
+    "superorder", "class", "subclass", "infraclass", "superclass", "cohort", "subcohort",
+    "clade", "no rank", "kingdom", "subkingdom", "superkingdom", "domain", "phylum",
+    "subphylum", "superphylum", "cellular root", "acellular root", "realm", "subrealm",
+})
 
 # Detection order: most specific first.
 _KINGDOM_DETECT_ORDER: List[Tuple[str, str]] = [
@@ -938,6 +975,15 @@ class TaxonSummary:
     # Note: high-level LCA nodes (family/order) will have elevated fractions by definition;
     # interpret cautiously at ranks above genus.
     direct_conflicted_fraction: float = 0.0
+    # Plurality-collector signature of the row's DIRECT reads (truth-free; from the per-read
+    # fields production already writes). direct_lca_above_fraction: share of direct reads whose
+    # candidate LCA (lca_taxid) lies strictly ABOVE this row, i.e. the walk chose this row by
+    # plurality over candidates that this row excludes. direct_best_hit_outside_fraction: share
+    # of direct reads whose single best raw alignment (best_hit_taxid) lies outside this row.
+    # Both feed the optional plurality-collector / high-rank gate clauses (see
+    # summarize_assignments: plurality_collector_* and min_composite_authenticity_v2_high_rank).
+    direct_lca_above_fraction: float = 0.0
+    direct_best_hit_outside_fraction: float = 0.0
     # Fraction of direct reads whose dominant hit is a known barcode locus (rbcL, matK, 16S rRNA, etc.).
     # Near 0 → reads align to diverse genomic regions (genuine TP signature).
     # Near 1 → reads almost exclusively hit conserved barcode markers (cross-family FP risk).
@@ -1070,6 +1116,59 @@ class TaxonSummary:
     # :func:`plausibility_review_flag` and the plausibility_review.tsv sheet.
     plausibility_category: str = ""
     plausibility_review: str = ""
+    # ---- DISPLAY-ONLY fields (spider chart redesign 2026-11; no gate reads them).
+    # Appended at the END of the dataclass so the taxon_summary.tsv column order of
+    # all pre-existing columns is unchanged (positional readers keep working).
+    # Coarse (200-bin) coverage of the PRIMARY reference -- same definition as the
+    # damage-page Reference Coverage panel (coarse_coverage.coarse_profile).
+    # coarse_breadth_200 = fraction of bins with >=1 read; coarse_expected_200 =
+    # fraction expected under uniform random placement of the same reads;
+    # coarse_max_gap_200 = largest contiguous empty run / bins. Legacy rows:
+    # coarse_terms_available False -> Coverage spoke uses the base-level formula.
+    coarse_terms_available: bool = False
+    coarse_breadth_200: float = 0.0
+    coarse_expected_200: float = 0.0
+    coarse_max_gap_200: float = 0.0
+    coarse_n_reads: int = 0
+    # terminus_ct_n/ga_n = reference C / G observations in the terminal windows
+    # (the denominators of terminus_ct_5p/ga_3p); interior_ct_rate/ga_rate = the
+    # pooled interior (background) substitution rates; mean_aligned_len = mean
+    # aligned length of the reads reaching this node. Legacy files lack them
+    # (0 / 0.0) and the display layer falls back to documented approximations.
+    terminus_ct_n: int = 0
+    terminus_ga_n: int = 0
+    interior_ct_rate: float = 0.0
+    interior_ga_rate: float = 0.0
+    mean_aligned_len: float = 0.0
+    # ---- DISPLAY-ONLY fields (RELIC C/A redesign v4, 2026-11-25; appended LAST, no gate
+    # reads them; populated by authenticity_spokes.annotate_display_scores after all
+    # gating). eco_checked: the taxon's kingdom/group was checked against the regional
+    # table (False also for runs without a table). display_relic_C/A: NaN = N/A.
+    eco_checked: bool = False
+    display_relic_C: float = float("nan")
+    display_relic_A: float = float("nan")
+    display_relic_A_basis: str = ""
+    display_relic_A_damage_state: str = ""
+    display_relic_CA: float = float("nan")
+    display_eco_context: str = ""
+    # ---- DISPLAY-ONLY fields (evidence-tier recalibration W11, 2026-11-26; appended LAST;
+    # nothing in classification or gating reads them; see evidence_tier.py).
+    # tier_scheme: "c6" (default, T1..T6, flagged = 6) | "c5" | "legacy" (flagged = 0): the scheme that produced authenticity_tier.
+    # tier_lines_met / tier_lines_assessable: evidence lines met / assessable for THIS taxon
+    # (legacy scheme: n of 7 / 7). tier_lines_detail: per-line states, e.g. (c6)
+    # "damage=met;coverage=unmet;posterior=met;reads=met;blank=na;robustness=met;identity=na;eco=na;damage_state=damaged;cap=3:damage_inconclusive".
+    # authenticity_tier_legacy: what the pre-c5 definition would give (always stored, for comparison).
+    tier_scheme: str = ""
+    tier_lines_met: int = -1
+    tier_lines_assessable: int = -1
+    tier_lines_detail: str = ""
+    authenticity_tier_legacy: int = -1
+    # Assembly-tier inputs (W12 patch; display only): exact fraction of the PRIMARY reference's
+    # bases covered at >=1x / >=3x by ALL directly-assigned reads, and that reference's length.
+    # -1 = not computed (the assembly readiness display then falls back to scanning read payloads).
+    coarse_cov_ge1: float = -1.0
+    coarse_cov_ge3: float = -1.0
+    coarse_ref_len: int = 0
 
 
 def clamp(x: float, lo: float = 0.0, hi: float = 1.0) -> float:
@@ -1180,7 +1279,11 @@ def compute_damage_pattern(
 
     ct_rates = [c / d if d > 0 else 0.0 for c, d in zip(ct_counts, ct_denoms)]
     ga_rates = [c / d if d > 0 else 0.0 for c, d in zip(ga_counts, ga_denoms)]
-    return {"ct_5p": ct_rates, "ga_3p": ga_rates, "n_reads": n_reads}
+    # W23: the per-position reference-C / reference-G observation counts (denominators), so a display
+    # can pool the first 5 positions (sum(count)/sum(denom)) and apply a minimum-observation rule
+    # instead of quoting position 1 alone (0 under -T 0, ~1.5x the pooled rate under -T 1).
+    return {"ct_5p": ct_rates, "ga_3p": ga_rates, "n_reads": n_reads,
+            "ct_5p_n": list(ct_denoms), "ga_3p_n": list(ga_denoms)}
 
 
 # Minimum terminal reference-C (or reference-G) observations EACH terminus needs,
@@ -1229,8 +1332,9 @@ _DAMAGE_INTERIOR_LEN = 10
 # RE-DERIVED against RECOVERED-position data (RELIC-LCA holistic-fix, damage-recovery
 # engagement, /tmp/cluster3_damage_recovery_implementation_log.md) -- the measurement
 # above was against ALIGNED-ONLY position indices, where positions 1-3 were a
-# structural zero (LAST's local alignment cannot place a mismatch there -- see
-# fillet.damage_recovery's module docstring) and the real terminal signal was pushed
+# structural zero (LAST's local alignment, lastal -T 0, cannot place a mismatch there --
+# see fillet.damage_recovery's module docstring; under the default whole-read alignment,
+# -T 1, this does not apply and terminal mismatches are kept) and the real terminal signal was pushed
 # into positions 3-5 instead. Once soft-clip recovery is applied, "position 1" of the
 # recovered/extended qseq/sseq genuinely IS the read's true 5'/3' terminus for every
 # read (previously "aligned position 1" meant a DIFFERENT true read position depending
@@ -2180,6 +2284,18 @@ class RelicLCAClassifier:
         self._outside_best_hit_floor_margin = max(
             0.0, float(a.get("outside_best_hit_floor_min_score_margin", 5.0))
         )
+        # Optional separate margin for calls ABOVE genus (rows that are not at or below a
+        # genus). A negative value (default -1) means "use the general margin above". 0.0
+        # makes the floor fire on exact ties for above-genus calls only, i.e. a high-level
+        # call that excludes an equally good alignment is raised to the LCA of the call and
+        # every tied outside hit, while species/genus calls keep the 5.0 margin (so the
+        # exact-call cost measured for a global 0.0 does not apply). Measured 2026-11 on the
+        # whole-read (lastal -T 1) benchmark as a post-hoc replay -- see default_config.toml.
+        _abg_margin = float(a.get("outside_best_hit_floor_above_genus_min_score_margin", -1.0))
+        self._outside_best_hit_floor_margin_above_genus = (
+            self._outside_best_hit_floor_margin if _abg_margin < 0.0 else _abg_margin
+        )
+        self._call_above_genus_cache: Dict[str, bool] = {}
         # RELIC-LCA holistic-fix Cluster 5: EM lineage prior rank ceiling. The EM pass
         # (classify_groups_with_em, below) gives every ancestor of an assigned read --
         # including root -- a flat +0.5*posterior addition to its sample "support", and
@@ -2236,6 +2352,37 @@ class RelicLCAClassifier:
         # Rodentia) for samples expected to contain only a single target taxon.
         # 0 = disabled (default).  11 = family-level cap (allows genus, tribe, family).
         self._max_assignment_rank_level = int(a.get("max_assignment_rank_level", 0))
+        # Placeholder-call lift (2026-11, default "off"): "unplaced" / "all"; see _lift_placeholder_calls.
+        self._placeholder_lift = str(a.get("placeholder_lift", "off")).strip().lower()
+        if self._placeholder_lift not in ("off", "unplaced", "all"):
+            raise ValueError(f"[assignment] placeholder_lift must be off|unplaced|all, got {self._placeholder_lift!r}")
+        # Containment guard (2026-11, default "off"): after the final call (and the
+        # outside-best-hit lift), a call that is not an ancestor-or-equal of ANY taxon in the
+        # read's tied top-hit set is raised to the nearest ancestor that contains one.
+        # "above_genus" restricts it to calls above genus; "all" applies it to every call.
+        self._containment_guard = str(a.get("containment_guard", "off")).strip().lower()
+        if self._containment_guard not in ("off", "above_genus", "all"):
+            raise ValueError(
+                f"[assignment] containment_guard must be off|above_genus|all, got {self._containment_guard!r}")
+        self._containment_guard_margin = max(0.0, float(a.get("containment_guard_score_margin", 5.0)))
+        self._guard_above_genus_cache: Dict[str, bool] = {}
+        # Short-read rank ceiling (2026-11, default off): reads shorter than N bp may not be
+        # assigned finer than the given rank (the call is raised to the nearest ancestor at or
+        # above that rank).
+        self._short_read_ceiling_bp = int(a.get("short_read_rank_ceiling_bp", 0))
+        if self._short_read_ceiling_bp < 0:
+            raise ValueError("[assignment] short_read_rank_ceiling_bp must be >= 0")
+        _sr_rank = str(a.get("short_read_max_resolution_rank", "")).strip().lower()
+        self._short_read_ceiling_level: Optional[int] = None
+        if _sr_rank:
+            if _sr_rank not in _CEILING_RANK_LEVEL:
+                raise ValueError(
+                    f"[assignment] short_read_max_resolution_rank must be one of "
+                    f"{sorted(_CEILING_RANK_LEVEL)}, got {_sr_rank!r}")
+            self._short_read_ceiling_level = _CEILING_RANK_LEVEL[_sr_rank]
+        if self._short_read_ceiling_bp > 0 and self._short_read_ceiling_level is None:
+            raise ValueError(
+                "[assignment] short_read_rank_ceiling_bp > 0 requires short_read_max_resolution_rank")
         # Hit-diversity boost: raise walk-tree thresholds when candidates span many classes.
         self._hit_diversity_alpha       = float(w.get("hit_diversity_alpha", 0.10))
         self._hit_diversity_min_classes = int(w.get("hit_diversity_min_classes", 1))
@@ -3929,6 +4076,103 @@ class RelicLCAClassifier:
         sec, sec_post = self._second_path_info(cur, node_support, total)
         return cur, post, sec, sec_post, "; ".join(reason_bits)
 
+    _CALL_SPECIES_OR_GENUS_RANKS = frozenset({
+        "species", "subspecies", "strain", "isolate", "varietas", "forma",
+        "species group", "species subgroup", "genus", "subgenus",
+    })
+
+    def _call_is_above_genus(self, taxid: str) -> bool:
+        """True when *taxid* is neither at nor below a genus (same test as the composite
+        gate's v2 side in summarize_assignments). Only evaluated when the above-genus
+        outside-best-hit margin differs from the general one."""
+        if self._outside_best_hit_floor_margin_above_genus == self._outside_best_hit_floor_margin:
+            return False
+        cached = self._call_above_genus_cache.get(taxid)
+        if cached is None:
+            if self.taxonomy.rank(taxid) in self._CALL_SPECIES_OR_GENUS_RANKS:
+                cached = False
+            else:
+                cached = not any(
+                    self.taxonomy.rank(anc) == "genus"
+                    for anc in self.taxonomy.ancestors(taxid, include_self=True)
+                )
+            self._call_above_genus_cache[taxid] = cached
+        return cached
+
+    def _guard_call_is_above_genus(self, taxid: str) -> bool:
+        """Same test as _call_is_above_genus but unconditional (the containment guard's own
+        above_genus mode must not depend on the outside-best-hit margins)."""
+        cached = self._guard_above_genus_cache.get(taxid)
+        if cached is None:
+            if self.taxonomy.rank(taxid) in self._CALL_SPECIES_OR_GENUS_RANKS:
+                cached = False
+            else:
+                cached = not any(
+                    self.taxonomy.rank(anc) == "genus"
+                    for anc in self.taxonomy.ancestors(taxid, include_self=True)
+                )
+            self._guard_above_genus_cache[taxid] = cached
+        return cached
+
+    def _containment_guard_target(
+        self, assigned: str, candidates: List[Hit], anc_map: Dict[str, Any],
+    ) -> Optional[str]:
+        """Containment guard. The tied top-hit set is every candidate hit whose bitscore is within
+        containment_guard_score_margin of the best candidate bitscore (margin inclusive; ties at
+        the best score always belong to it). If *assigned* is an ancestor-or-equal of at least
+        one taxon in that set it is contained and None is returned (no change). Otherwise the
+        nearest ancestor of *assigned* that is an ancestor-or-equal of at least one top-hit taxon
+        is returned (the minimal raise that makes the call consistent with the best evidence;
+        deliberately NOT the LCA of the top-hit taxa, which can sit below / beside the call and
+        would hand back a MORE specific call than the one being corrected). When no ancestor
+        qualifies the root is returned (the caller maps root / domain-level to unclassified).
+        No candidates -> None. In "above_genus" mode calls at or below genus are left alone."""
+        if not candidates:
+            return None
+        if self._containment_guard == "above_genus" and not self._guard_call_is_above_genus(assigned):
+            return None
+        best = max(h.bitscore for h in candidates)
+        floor = best - self._containment_guard_margin - 1e-9
+        top_taxa = {h.taxid for h in candidates if h.bitscore >= floor and h.taxid not in ("", "0")}
+        if not top_taxa:
+            return None
+        top_anc: Set[str] = set()
+        for t in top_taxa:
+            a = anc_map.get(t)
+            if not a:
+                a = self.taxonomy.ancestors(t, include_self=True)
+            top_anc.update(a)
+        if assigned in top_anc:
+            return None
+        for anc in reversed(self.taxonomy.ancestors(assigned, include_self=False)):
+            if anc in top_anc:
+                return anc
+        return self.taxonomy.root_taxid
+
+    def _ceiling_level_of(self, taxid: str) -> int:
+        """Level of a node on the _CEILING_RANK_LEVEL scale: its own rank when tabulated,
+        otherwise (clade / no rank / unknown) the nearest ranked ancestor's level; a node with
+        no ranked ancestor counts as 99 (broader than any ceiling)."""
+        lvl = _CEILING_RANK_LEVEL.get(self.taxonomy.rank(taxid))
+        if lvl is not None:
+            return lvl
+        for anc in reversed(self.taxonomy.ancestors(taxid, include_self=False)):
+            lvl = _CEILING_RANK_LEVEL.get(self.taxonomy.rank(anc))
+            if lvl is not None:
+                return lvl
+        return 99
+
+    def _short_read_ceiling_target(self, assigned: str) -> Optional[str]:
+        """Nearest ancestor-or-equal of *assigned* whose level is at or above the configured
+        short-read ceiling (None when the call already is, or no ceiling is configured)."""
+        ceil = self._short_read_ceiling_level
+        if ceil is None or self._ceiling_level_of(assigned) >= ceil:
+            return None
+        for anc in reversed(self.taxonomy.ancestors(assigned, include_self=False)):
+            if self._ceiling_level_of(anc) >= ceil:
+                return anc
+        return self.taxonomy.root_taxid
+
     def _second_path_info(self, taxid: str, node_support: Dict[str, float], total: float) -> Tuple[str, float]:
         """Return (runner-up sibling taxid, its posterior) for *taxid*'s parent node."""
         parent = self.taxonomy.parent(taxid)
@@ -4301,6 +4545,7 @@ class RelicLCAClassifier:
                 "send": h.send,
                 "slen": h.slen,
                 "sstrand": h.sstrand or "",
+                "query_strand": h.query_strand or "",
                 "qseq": h.qseq or "",
                 "sseq": h.sseq or "",
                 "btop": h.btop or "",
@@ -4533,9 +4778,14 @@ class RelicLCAClassifier:
                         _out_scores[h.taxid] = h.bitscore
                     if _out_best is None or h.bitscore > _out_best:
                         _out_best = h.bitscore
+            _floor_margin = (
+                self._outside_best_hit_floor_margin_above_genus
+                if self._call_is_above_genus(assigned)
+                else self._outside_best_hit_floor_margin
+            )
             if (
                 _out_best is not None
-                and (_in_best is None or _out_best + 1e-9 >= _in_best + self._outside_best_hit_floor_margin)
+                and (_in_best is None or _out_best + 1e-9 >= _in_best + _floor_margin)
             ):
                 # Every outside taxon tied for the best outside score takes part, so the
                 # result does not depend on hit order.
@@ -4555,6 +4805,51 @@ class RelicLCAClassifier:
                         rank = "no rank"
                     else:
                         status += f";outside_best_hit_floor:{self.taxonomy.name(assigned)}"
+        # Containment guard / short-read ceiling (both default off). Raise-only relabels applied
+        # after the final call and the outside-best-hit lift; posterior / entropy / evidence
+        # and every composite gate input stay as they were. classify_read is the single place
+        # the hit set is available, so both classify_groups_with_em return paths are covered
+        # (first-pass streaming and EM re-classification both go through here; the later
+        # coherence / placeholder lifts and the rank cap only move a call UP or to unclassified,
+        # which cannot break containment).
+        if self._containment_guard != "off" and assigned not in ("0", ""):
+            _g_node = self._containment_guard_target(assigned, candidates, anc_map)
+            if _g_node is not None and _g_node != assigned:
+                _g_old = self.taxonomy.name(assigned)
+                assigned = _g_node
+                rank = self.taxonomy.rank(assigned)
+                post = node_support.get(assigned, 0.0) / total if total else 0.0
+                sec, sec_post = self._second_path_info(assigned, node_support, total)
+                if (
+                    assigned == self.taxonomy.root_taxid
+                    or _RANK_LEVEL.get(rank, -1) >= _RANK_LEVEL["domain"]
+                ):
+                    status += f";containment_guard:unclassified(lca_too_broad:{self.taxonomy.name(assigned)})"
+                    assigned = "0"
+                    rank = "no rank"
+                else:
+                    status += f";containment_guard:{_g_old}->{self.taxonomy.name(assigned)}"
+        if (
+            self._short_read_ceiling_bp > 0
+            and read_len < self._short_read_ceiling_bp
+            and assigned not in ("0", "")
+        ):
+            _s_node = self._short_read_ceiling_target(assigned)
+            if _s_node is not None and _s_node != assigned:
+                _s_old = self.taxonomy.name(assigned)
+                assigned = _s_node
+                rank = self.taxonomy.rank(assigned)
+                post = node_support.get(assigned, 0.0) / total if total else 0.0
+                sec, sec_post = self._second_path_info(assigned, node_support, total)
+                if (
+                    assigned == self.taxonomy.root_taxid
+                    or _RANK_LEVEL.get(rank, -1) >= _RANK_LEVEL["domain"]
+                ):
+                    status += f";short_read_ceiling:unclassified(lca_too_broad:{self.taxonomy.name(assigned)})"
+                    assigned = "0"
+                    rank = "no rank"
+                else:
+                    status += f";short_read_ceiling:{_s_old}->{self.taxonomy.name(assigned)}"
         chimera_tag = self._detect_chimeric_segments(candidates)
         if chimera_tag:
             status += f";{chimera_tag}"
@@ -4641,6 +4936,83 @@ class RelicLCAClassifier:
             locus_type=best.locus_type,
             best_barcode_weight=best.barcode_weight,
         )
+
+    # ------------------------------------------------------------------
+    # W77: per-sample antiquity-decision RECORD (output only).  Nothing below ever
+    # feeds back into classification: the recorders only read values the decision
+    # code already computed, never alter control flow, and swallow their own errors.
+    # See fillet.antiquity_record for the record layout.
+    # ------------------------------------------------------------------
+    def antiquity_decisions(self) -> Dict[str, Dict[str, Any]]:
+        """Copy of the per-sample antiquity decisions made so far:
+        ``{sample_id: {"mode": "ancient"|"modern", "method": ..., "probe_mean": ..., ...}}``
+        (see :mod:`fillet.antiquity_record`).  Descriptive only."""
+        return {sid: dict(r) for sid, r in getattr(self, "_antiquity_decisions", {}).items()}
+
+    def _antiq_store(self, sample_id: str, rec: Dict[str, Any]) -> None:
+        try:
+            if not hasattr(self, "_antiquity_decisions"):
+                self._antiquity_decisions: Dict[str, Dict[str, Any]] = {}
+            from .antiquity_record import normalize
+            self._antiquity_decisions[sample_id] = normalize(rec)
+        except Exception:  # pragma: no cover - recording must never affect a run
+            pass
+
+    def _antiq_record_forced(self, sample_id: str) -> None:
+        """damage_mode explicitly 'ancient'/'modern': the decision is the setting itself."""
+        if self._damage_mode in ("ancient", "modern"):
+            self._antiq_store(sample_id, {
+                "mode": self._damage_mode, "method": f"forced:{self._damage_mode}",
+                "damage_mode_setting": self._damage_mode, "threshold": self._ancient_damage_threshold,
+            })
+
+    def _antiq_record_udg_full(self, sample_id: str) -> None:
+        if self._damage_mode == "auto":
+            self._antiq_store(sample_id, {
+                "mode": "ancient", "method": "udg:full",
+                "damage_mode_setting": self._damage_mode, "threshold": self._ancient_damage_threshold,
+            })
+
+    def _antiq_record_probe(
+        self, sample_id: str, damage_vals: List[float], n_scanned: int, n_selected: int, ancient: bool,
+    ) -> None:
+        try:
+            from .antiquity_record import mean_or_none
+            pm = mean_or_none(damage_vals)
+            self._antiq_store(sample_id, {
+                "mode": "ancient" if ancient else "modern",
+                "method": ("probe" if ancient else
+                           ("probe:below-threshold" if damage_vals else "probe:no-computable-reads")),
+                "damage_mode_setting": self._damage_mode, "threshold": self._ancient_damage_threshold,
+                "probe_mean": pm, "probe_computable_reads": len(damage_vals),
+                "probe_scanned_reads": n_scanned, "probe_selected_reads": n_selected,
+                "probe_stride": self._antiquity_probe_stride,
+            })
+        except Exception:  # pragma: no cover
+            pass
+
+    def _antiq_record_whole_sample(
+        self, sample_id: str, damage_vals: List[float], n_reads: int, flipped: bool,
+    ) -> None:
+        """The whole-first-pass check (the 'safety net' after the probe, or the only decision when the
+        probe is disabled): add its numbers to this sample's record, upgrading it to ancient when it flipped."""
+        try:
+            from .antiquity_record import mean_or_none
+            wm = mean_or_none(damage_vals)
+            rec = dict(getattr(self, "_antiquity_decisions", {}).get(sample_id) or {})
+            if not rec.get("method", "").startswith("probe"):
+                # no probe ran for this sample (probe disabled / legacy path): this IS the decision
+                rec = {"damage_mode_setting": self._damage_mode, "threshold": self._ancient_damage_threshold}
+                rec["method"] = "first-pass" if flipped else "first-pass:below-threshold"
+            elif flipped:
+                rec["method"] = "whole-sample"
+            rec["mode"] = "ancient" if flipped else "modern"
+            rec["whole_sample_mean"] = wm
+            rec["whole_sample_computable_reads"] = len(damage_vals)
+            rec["whole_sample_reads"] = n_reads
+            self._antiq_store(sample_id, rec)
+        except Exception:  # pragma: no cover
+            pass
 
     def _run_bounded_antiquity_probe(
         self,
@@ -4761,6 +5133,10 @@ class RelicLCAClassifier:
             a.damage_score for a in decision_assignments
             if a.assigned_taxid != "0" and a.damage_computable
         ]
+        _probe_flips = bool(
+            damage_vals and (sum(damage_vals) / len(damage_vals)) > self._ancient_damage_threshold
+        )
+        self._antiq_record_probe(sample_id, damage_vals, len(scanned), len(selected_idx), _probe_flips)  # W77: record only
         if damage_vals and (sum(damage_vals) / len(damage_vals)) > self._ancient_damage_threshold:
             self._ancient_samples.add(sample_id)
             # Re-classify exactly the probed (strided-selected) reads -- classify_read()'s
@@ -4832,6 +5208,7 @@ class RelicLCAClassifier:
         """
         pool = _normalize_sequence_pool(sequences)
         groups_iter = iter(groups)
+        self._antiq_record_forced(sample_id)  # W77: record only (damage_mode ancient/modern)
         _probe_ran, _probe_items, probe_assignments = self._run_bounded_antiquity_probe(
             groups_iter, pool, sample_id,
         )
@@ -4874,6 +5251,10 @@ class RelicLCAClassifier:
         # mechanism that can make THIS call's own output pass-1 damage-aware.
         if self._damage_mode == "auto" and sample_id not in self._ancient_samples:
             damage_vals = [a.damage_score for a in assignments if a.assigned_taxid != "0" and a.damage_computable]
+            self._antiq_record_whole_sample(
+                sample_id, damage_vals, len(assignments),
+                bool(damage_vals and (sum(damage_vals) / len(damage_vals)) > self._ancient_damage_threshold),
+            )  # W77: record only
             if damage_vals and (sum(damage_vals) / len(damage_vals)) > self._ancient_damage_threshold:
                 self._ancient_samples.add(sample_id)
         return assignments
@@ -4947,15 +5328,17 @@ class RelicLCAClassifier:
         # `sample_id not in self._ancient_samples`, so having already added it here
         # means that block is skipped entirely (never re-evaluated, never overwritten).
         # No-op for udg_treatment in {"none", "partial", "unknown"}.
+        self._antiq_record_forced(sample_id)  # W77: record only (damage_mode ancient/modern)
         if udg_treatment == "full":
             self._ancient_samples.add(sample_id)
+            self._antiq_record_udg_full(sample_id)  # W77: record only
 
         if em_iterations <= 0:
             # Pure streaming — no EM, lowest possible memory footprint.
             assignments = self.classify_groups(
                 groups, sample_id=sample_id, sequences=sequences, emit_unaligned=emit_unaligned,
             )
-            return self._apply_rank_cap(assignments)
+            return self._apply_rank_cap(self._lift_placeholder_calls(assignments))
 
         # Streaming first pass: classify every read, retain hits only for reads
         # that might benefit from EM re-classification (ambiguous / conflicted).
@@ -5047,7 +5430,7 @@ class RelicLCAClassifier:
         # antiquity_probe_reads (50,000) entries while damage is concentrated later in
         # the stream, so the bounded probe's own mean can sit below the WHOLE sample's
         # mean (stored garg_up_damage output: first 50k reads 0.0255 vs whole run
-        # 0.0366 -- both below the 0.05 default threshold with aligned-only damage, so
+        # 0.0366 -- both below the 0.05 default threshold with aligned-only (local-alignment) damage, so
         # on that data the outcome happens not to differ; an earlier "33.2% whole-
         # sample mean" figure is not reproducible from the stored output).
         # Pre-Cluster-3 code never had this failure mode, because it
@@ -5065,6 +5448,10 @@ class RelicLCAClassifier:
         # the probe's own early read window happens to be unrepresentative.
         if self._damage_mode == "auto" and sample_id not in self._ancient_samples:
             damage_vals = [a.damage_score for a in assignments if a.assigned_taxid != "0" and a.damage_computable]
+            self._antiq_record_whole_sample(
+                sample_id, damage_vals, len(assignments),
+                bool(damage_vals and (sum(damage_vals) / len(damage_vals)) > self._ancient_damage_threshold),
+            )  # W77: record only
             if damage_vals and (sum(damage_vals) / len(damage_vals)) > self._ancient_damage_threshold:
                 self._ancient_samples.add(sample_id)
 
@@ -5267,7 +5654,38 @@ class RelicLCAClassifier:
                         ))
                 assignments = corrected
 
-        return self._apply_rank_cap(assignments)
+        return self._apply_rank_cap(self._lift_placeholder_calls(assignments))
+
+    def _lift_placeholder_calls(self, assignments: List[ReadAssignment]) -> List[ReadAssignment]:
+        """Lift calls on NCBI placeholder nodes ('X sp. ...', children of 'unclassified X') to the
+        nearest non-placeholder ancestor. Pure relabel at the end of classification (after
+        EM / UniqWeight / coherence lifts, before the rank cap and summaries); posterior,
+        entropy and evidence are untouched. A call with no non-placeholder ancestor is kept.
+        Modes: off (default, no-op); all (every placeholder call); unplaced (only when the
+        lift target is above genus, i.e. the placeholder has no genus placement -- leaves
+        'Genus sp. strain' calls alone)."""
+        mode = self._placeholder_lift
+        if mode == "off":
+            return assignments
+        tax = self.taxonomy
+        out: List[ReadAssignment] = []
+        for a in assignments:
+            if a.assigned_taxid == "0" or not tax.is_placeholder(a.assigned_taxid):
+                out.append(a)
+                continue
+            tgt = tax.nearest_non_placeholder_ancestor(a.assigned_taxid)
+            if tgt is None:
+                out.append(a)
+                continue
+            if mode == "unplaced":
+                _, lvl = self._nearest_ranked_ancestor(tgt)
+                if lvl <= _RANK_LEVEL["genus"]:
+                    out.append(a)
+                    continue
+            out.append(dc_replace(
+                a, assigned_taxid=tgt, assigned_name=tax.name(tgt), assigned_rank=tax.rank(tgt),
+                status=a.status + f";placeholder_lift:{a.assigned_name}->{tax.name(tgt)}"))
+        return out
 
     def _nearest_ranked_ancestor(self, taxid: str) -> Tuple[Optional[str], int]:
         """Return (node, level) for the nearest node at or above *taxid* whose
@@ -5504,6 +5922,7 @@ def _composite_authenticity_v2(
     udg_treatment: str = "none",
     udg_full_damage_weight: Optional[float] = None,
     udg_partial_damage_weight: Optional[float] = None,
+    damage_anchor: float = COMPOSITE_V2_DAMAGE_ANCHOR_DEFAULT,
 ) -> Tuple[float, bool]:
     """Scale-free recomputation of composite_authenticity (Cluster 2c) --
     reporting-only (``TaxonSummary.composite_authenticity_v2`` /
@@ -5578,12 +5997,27 @@ def _composite_authenticity_v2(
     post_ok = clamp(row.mean_posterior)
     reads_ok = clamp(math.log10(max(row.evidence_reads, 1)) / 4.0)
 
+    # ``damage_anchor`` is the pooled terminal C>T / G>A rate at which the damage
+    # term saturates (dmg_ok = 1.0). The 0.10 default was calibrated on LOCAL
+    # LAST alignments (lastal -T 0), which clip most terminal mismatches so a
+    # heavily damaged library pools at ~0.02-0.04. Whole-read alignment
+    # (lastal -T 1, the default since the T1 change) reports the true terminal
+    # rates (~0.10-0.16 in damaged libraries), which saturate this term for
+    # EVERY taxon row and turn it into a flat +0.15 x weight offset instead of a
+    # discriminant -- measured as +0.09 on every above-genus row's v2 in the
+    # four-region benchmark, enough to lift wrong high-level rows (e.g.
+    # Laurasiatheria carrying Mylodon reads) over the 0.50 gate. The anchor is
+    # therefore configurable ([summary] composite_v2_damage_anchor, and
+    # composite_v2_damage_anchor_whole_read which cmd_classify applies for
+    # whole-read runs); the mean_damage_score fallback below keeps its 2:1
+    # ratio to the terminus anchor (0.05 for 0.10).
+    _anchor = float(damage_anchor) if damage_anchor and damage_anchor > 0 else COMPOSITE_V2_DAMAGE_ANCHOR_DEFAULT
     mean_ct = row.terminus_ct_5p
     mean_ga = row.terminus_ga_3p
     if mean_ct > 0 or mean_ga > 0:
-        dmg_ok = clamp((mean_ct + mean_ga) / 2.0 / 0.10)
+        dmg_ok = clamp((mean_ct + mean_ga) / 2.0 / _anchor)
     else:
-        dmg_ok = clamp(row.mean_damage_score / 0.05)
+        dmg_ok = clamp(row.mean_damage_score / (_anchor / 2.0))
     _dmg_w = clamp(damage_weight)
     if udg_treatment == "full" and udg_full_damage_weight is not None:
         _dmg_w *= clamp(udg_full_damage_weight)
@@ -5647,6 +6081,9 @@ def _fragment_length_stats(lens: List[int]) -> Dict[str, object]:
         "short_fragment_only": frac_short_band >= 0.90,
         "length_cutoff_survival": json.dumps(survival, separators=(",", ":")),
     }
+
+
+from .coarse_coverage import coarse_stats_from_intervals, primary_cumulative_from_intervals  # noqa: E402
 
 
 def _interval_stats(intervals_by_ref: Dict[str, List[Tuple[int, int, Optional[int]]]]) -> Tuple[int, float, float, int, int, float, int, float, int, int, int, float, float, float, float, bool]:
@@ -5930,6 +6367,11 @@ def summarize_assignments(
     direct_wt: Dict[Tuple[str, str], float] = {}
     # Count of direct reads carrying conflicted_cross_clade flag (for direct_conflicted_fraction).
     direct_conf: Dict[Tuple[str, str], int] = {}
+    # Plurality-collector counters over direct reads (see TaxonSummary.direct_lca_above_fraction):
+    # reads whose candidate LCA lies strictly above the assigned row, and reads whose best raw hit
+    # lies outside the assigned row.
+    direct_lca_above: Dict[Tuple[str, str], int] = {}
+    direct_best_out: Dict[Tuple[str, str], int] = {}
     # cum_* are propagated up to all ancestors in one pass — avoids descendants() traversal.
     cum_hard: Dict[Tuple[str, str], int] = {}
     cum_wt: Dict[Tuple[str, str], float] = {}
@@ -5958,6 +6400,7 @@ def summarize_assignments(
     # Sum of per-read best_pident, for computing mean_pident (always available,
     # unlike damage stats which need qseq/sseq -- accumulated for every read).
     cum_pident_sum: Dict[Tuple[str, str], float] = {}
+    cum_alen_sum: Dict[Tuple[str, str], float] = {}  # display-only (mean_aligned_len)
     # Sum of per-read best_qcov, for mean_qcov (Identity spoke's coverage discount).
     cum_qcov_sum: Dict[Tuple[str, str], float] = {}
     # Sum of per-read entropy (bits), for mean_entropy (Robustness spoke).
@@ -5979,6 +6422,13 @@ def summarize_assignments(
         direct_wt[dkey] = direct_wt.get(dkey, 0.0) + a.posterior
         if "conflicted_cross_clade" in a.status:
             direct_conf[dkey] = direct_conf.get(dkey, 0) + 1
+        _own_lineage = taxonomy.ancestors(a.assigned_taxid, include_self=True)
+        _lca = a.lca_taxid
+        if _lca and _lca != "0" and _lca != a.assigned_taxid and _lca in _own_lineage:
+            direct_lca_above[dkey] = direct_lca_above.get(dkey, 0) + 1
+        _bh = a.best_hit_taxid
+        if _bh and _bh != "0" and a.assigned_taxid not in taxonomy.lineage(_bh):
+            direct_best_out[dkey] = direct_best_out.get(dkey, 0) + 1
         if a.is_barcode_dominant:
             direct_barcode[dkey] = direct_barcode.get(dkey, 0) + 1
         _label = _locus_report_label(a.locus_type)
@@ -6060,6 +6510,7 @@ def summarize_assignments(
                 )
             cum_uq_sum[akey] = cum_uq_sum.get(akey, 0.0) + a.posterior * a.mean_hit_uniqueness
             cum_pident_sum[akey] = cum_pident_sum.get(akey, 0.0) + a.best_pident
+            cum_alen_sum[akey] = cum_alen_sum.get(akey, 0.0) + float(a.best_aln_len or 0)
             cum_qcov_sum[akey] = cum_qcov_sum.get(akey, 0.0) + (a.best_qcov or 0.0)
             cum_entropy_sum[akey] = cum_entropy_sum.get(akey, 0.0) + a.entropy
 
@@ -6073,6 +6524,10 @@ def summarize_assignments(
             cov_gini, max_50bp_bin, total_ref_len, n_cov_win, max_pref_ses, \
             windows_ratio, depth_ratio, gini_occupied, coverage_terms_available = \
             _interval_stats(coverage.get(key, {}))
+        coarse_avail, coarse_b, coarse_e, coarse_gap, coarse_n = \
+            coarse_stats_from_intervals(coverage.get(key, {}))
+        _pc_cum = primary_cumulative_from_intervals(coverage.get(key, {}))
+        cov_ge1, cov_ge3, cov_ref_len = _pc_cum if _pc_cum is not None else (-1.0, -1.0, 0)
         _organelle_ratio = 1.0
         _organelle_read_frac = 0.0
         _organelle_weight = 1.0
@@ -6099,6 +6554,7 @@ def summarize_assignments(
         # is most-specific-first and capped at genus; see
         # _eco_support_from_regional().
         _eco_support_early = False
+        _eco_checked = False   # display only (eco_checked field); set below when a table is supplied
         if regional_taxa:
             _eco_support_early = _eco_support_from_regional(taxid, taxonomy, regional_taxa, _eco_min_tier)
             from .organelle_locus import eco_implausibility_weight as _eco_impl, ECO_SUPPORT_CHECKED_KINGDOMS
@@ -6159,6 +6615,14 @@ def summarize_assignments(
                 direct_conf.get(key, 0) / direct_hard[key]
                 if direct_hard.get(key, 0) > 0 else 0.0
             ),
+            direct_lca_above_fraction=(
+                direct_lca_above.get(key, 0) / direct_hard[key]
+                if direct_hard.get(key, 0) > 0 else 0.0
+            ),
+            direct_best_hit_outside_fraction=(
+                direct_best_out.get(key, 0) / direct_hard[key]
+                if direct_hard.get(key, 0) > 0 else 0.0
+            ),
             cumulative_hard_reads=cum_hard[key],
             cumulative_weighted_reads=cum_wt.get(key, 0.0),
             mean_posterior=post_sum / n_hard if n_hard > 0 else 0.0,
@@ -6180,11 +6644,27 @@ def summarize_assignments(
             depth_ratio=depth_ratio,
             gini_occupied=gini_occupied,
             coverage_terms_available=coverage_terms_available,
+            coarse_terms_available=coarse_avail,
+            coarse_breadth_200=coarse_b,
+            coarse_expected_200=coarse_e,
+            coarse_max_gap_200=coarse_gap,
+            coarse_cov_ge1=cov_ge1,
+            coarse_cov_ge3=cov_ge3,
+            coarse_ref_len=cov_ref_len,
+            coarse_n_reads=coarse_n,
             effective_ref_length=total_ref_len,
             mean_damage_score=mean_dmg,
             max_damage_score=max_dmg,
             terminus_ct_5p=term_ct,
             terminus_ga_3p=term_ga,
+            terminus_ct_n=_ct_d,
+            terminus_ga_n=_ga_d,
+            interior_ct_rate=(cum_ct_interior_count.get(key, 0) / cum_ct_interior_denom[key]
+                              if cum_ct_interior_denom.get(key, 0) > 0 else 0.0),
+            interior_ga_rate=(cum_ga_interior_count.get(key, 0) / cum_ga_interior_denom[key]
+                              if cum_ga_interior_denom.get(key, 0) > 0 else 0.0),
+            mean_aligned_len=cum_alen_sum.get(key, 0.0) / n_hard if n_hard > 0 else 0.0,
+            eco_checked=bool(_eco_checked),
             max_terminus_ct_5p=max_term_ct,
             max_terminus_ga_3p=max_term_ga,
             mean_pident=mean_pident,
@@ -6323,6 +6803,12 @@ def summarize_assignments(
     # For short-reference kingdoms (fungi/ITS, protist/18S) the damage signal is unreliable
     # with few reads on a ~1 kb reference — down-weight damage and up-weight breadth instead.
     _composite_dmg_w_fungi = float(summary_cfg.get("composite_damage_weight_fungi", 1.0))
+    # Pooled-terminus-rate anchor of the v2 damage term (see _composite_authenticity_v2):
+    # cmd_classify resolves it per alignment mode (local vs whole-read LAST) from
+    # [summary] composite_v2_damage_anchor / composite_v2_damage_anchor_whole_read.
+    _composite_v2_anchor = float(summary_cfg.get("composite_v2_damage_anchor", COMPOSITE_V2_DAMAGE_ANCHOR_DEFAULT))
+    if not _composite_v2_anchor > 0.0:
+        _composite_v2_anchor = COMPOSITE_V2_DAMAGE_ANCHOR_DEFAULT
     # UDG down-weight config -- deliberately left unset (None) in default_config.toml
     # pending real SC-14/PHP-1 matched-pair validation data (feature_udg_treatment_plan
     # decision 1); a None here is a no-op inside _composite_authenticity(), NOT treated
@@ -6388,6 +6874,7 @@ def summarize_assignments(
             udg_treatment=_udg,
             udg_full_damage_weight=_composite_dmg_w_udg_full,
             udg_partial_damage_weight=_composite_dmg_w_udg_partial,
+            damage_anchor=_composite_v2_anchor,
         )
         _composite_before = row.composite_authenticity
         if _enable_organelle_gap and row.organelle_gap_flag:
@@ -6424,11 +6911,43 @@ def summarize_assignments(
     # stack_concentration = max_stack_depth / evidence_reads. FP taxa from conserved mtDNA
     # positions have all reads at one site (stk ≈ 0.2–1.0), while genuine taxa with reads
     # spread across a genome have stk ≈ 0.004–0.02. Default 1.01 = disabled.
+    # Roll-up sink knobs (2026-11, default OFF; see [summary] in default_config.toml):
+    #  evidence_filters_min_direct_reads = N > 0 (V1): the stack/SES/coverage evidence filters below judge a row
+    #    only if it had >= N DIRECT reads before windows_rank_promote_threshold zeroes them. Their evidence
+    #    (stack_concentration, windows/ref, SES) is computed from direct reads only, but the min-reads guard
+    #    (cumulative_hard_reads >= min_reads_flag) counts every descendant read, so a row with 0-2 direct reads
+    #    and thousands of aggregate reads is judged on a coin flip of a handful of reads (stk = 2/2 = 1.0) and
+    #    its survival decides whether it is a roll-up sink for the whole subtree. N=1 exempts only rows that
+    #    never had direct reads; N=min_reads (3) makes the direct-read count the guard.
+    #  rollup_to_direct_evidence_only (V2): see the block after the cascade cleanup.
+    _ev_min_direct = int(summary_cfg.get("evidence_filters_min_direct_reads", 0))
+    _rollup_direct_only = bool(summary_cfg.get("rollup_to_direct_evidence_only", False))
+    _pre_direct_n: Dict[Tuple[str, str], int] = (
+        {k: row.direct_hard_reads for k, row in rows.items()}
+        if (_ev_min_direct > 0 or _rollup_direct_only) else {}
+    )
+    _pre_filter_direct: Set[Tuple[str, str]] = {k for k, n in _pre_direct_n.items() if n > 0}
+
+    #  evidence_filters_skip_zero_direct_rows (V1 literal): the same filters skip every row whose CURRENT direct_hard_reads
+    #    is 0 at the moment the filter runs (pure aggregates AND windows-capped rows, whose direct reads were zeroed
+    #    by windows_rank_promote_threshold), so a zero-direct row is a roll-up sink consistently.
+    _ev_skip_zero = bool(summary_cfg.get("evidence_filters_skip_zero_direct_rows", False))
+
+    def _evidence_judged(k: Tuple[str, str]) -> bool:
+        """False when V1 is on and row *k* is exempt: fewer than evidence_filters_min_direct_reads direct reads
+        before windows promotion, or (skip_zero) zero direct reads right now."""
+        if _ev_skip_zero:
+            _r = rows.get(k)
+            if _r is not None and _r.direct_hard_reads == 0:
+                return False
+        return _ev_min_direct <= 0 or _pre_direct_n.get(k, 0) >= _ev_min_direct
+
     max_stk_hard = float(summary_cfg.get("max_stack_concentration_filter", 1.01))
     if max_stk_hard <= 1.0:
         stacked_fp_keys = [
             k for k, row in rows.items()
-            if row.stack_concentration >= max_stk_hard
+            if _evidence_judged(k)
+            and row.stack_concentration >= max_stk_hard
             and row.cumulative_hard_reads >= min_reads_flag
             and _row_kingdoms.get(row.taxid, "unknown") in _STACKING_FILTER_KINGDOMS
         ]
@@ -6447,7 +6966,8 @@ def summarize_assignments(
     if min_win_per_ref > 0.0 or max_pref_ses_hard > 0.0:
         ref_stacking_fp_keys = [
             k for k, row in rows.items()
-            if row.cumulative_hard_reads >= min_reads_flag
+            if _evidence_judged(k)
+            and row.cumulative_hard_reads >= min_reads_flag
             and row.evidence_reads > 0  # skip ancestor-only rows (dkey-only coverage gives ev=0)
             and _row_kingdoms.get(row.taxid, "unknown") in _STACKING_FILTER_KINGDOMS
             and (
@@ -6493,7 +7013,8 @@ def summarize_assignments(
     if max_ses_hard > 0.0:
         ses_fp_keys = [
             k for k, row in rows.items()
-            if row.cumulative_hard_reads >= min_reads_flag
+            if _evidence_judged(k)
+            and row.cumulative_hard_reads >= min_reads_flag
             and row.stack_excess_score > max_ses_hard
             and _row_kingdoms.get(row.taxid, "unknown") in _STACKING_FILTER_KINGDOMS
         ]
@@ -6522,7 +7043,8 @@ def summarize_assignments(
     if max_stk_euk > 0.0:
         euk_stk_fp_keys = [
             k for k, row in rows.items()
-            if row.stack_concentration >= max_stk_euk
+            if _evidence_judged(k)
+            and row.stack_concentration >= max_stk_euk
             and (max_win_euk <= 0 or row.mean_windows_per_ref < max_win_euk)
             and row.cumulative_hard_reads >= min_reads_flag
             and _row_kingdoms.get(row.taxid, "unknown") in _EUK_STACKING_KINGDOMS
@@ -6569,7 +7091,8 @@ def summarize_assignments(
     if ses_combined_threshold > 0.0:
         combined_ses_fp_keys = [
             k for k, row in rows.items()
-            if row.cumulative_hard_reads >= min_reads_flag
+            if _evidence_judged(k)
+            and row.cumulative_hard_reads >= min_reads_flag
             and row.stack_excess_score > ses_combined_threshold
             and row.mean_windows_per_ref < ses_combined_max_windows
             and _row_kingdoms.get(row.taxid, "unknown") in _STACKING_FILTER_KINGDOMS
@@ -6614,6 +7137,8 @@ def summarize_assignments(
         stack_fp_keys = []
         for k, row in rows.items():
             if row.cumulative_hard_reads < min_reads_flag or row.evidence_reads == 0:
+                continue
+            if not _evidence_judged(k):
                 continue
             cov = coverage.get(k, {})
             if not cov:
@@ -6837,6 +7362,39 @@ def summarize_assignments(
             summary_cfg.get("min_composite_authenticity_v2_leaf", min(0.35, min_comp_v2))
         )
 
+        # ---- Targeted clauses (2026-11, whole-read FP_moderate engagement; all default OFF
+        # unless default_config.toml sets them). Under whole-read LAST the composite's
+        # damage term saturates and a handful of high-level rows that COLLECT PLURALITY
+        # CALLS (reads whose candidate set spans beyond the row, decided by majority
+        # among equally good hits -- e.g. Laurasiatheria carrying Mylodon reads next to
+        # hundreds of bat references) pass the 0.50 bar. A uniform higher bar costs
+        # far more depth on legitimate rows than it saves (validated: A1 0.58/0.60), so
+        # the stricter bar is applied only where the plurality signature is present:
+        #  (1) min_composite_authenticity_v2_high_rank: v2 bar for INTERNAL rows whose
+        #      rank is above order (superorder/class/subclass/clade/phylum/...) AND whose
+        #      direct reads are plurality calls (direct_lca_above_fraction >=
+        #      composite_high_rank_min_lca_above_fraction); LCA-call / pull-up rows
+        #      (Eutheria, Mammalia, Magnoliopsida ...) keep the production bar.
+        #  (2) plurality_collector_*: an above-genus row of ANY rank with at least
+        #      plurality_collector_min_direct_reads direct reads, direct_lca_above_fraction
+        #      >= plurality_collector_min_lca_above_fraction and
+        #      direct_best_hit_outside_fraction >= plurality_collector_min_best_hit_outside_fraction
+        #      is removed (its reads roll up to the surviving ancestor); e.g. Bambusoideae
+        #      carrying Festuca reads, Laurasiatheria carrying Mylodon reads.
+        # (A species-level 'shadow row' clause -- remove a species/genus row whose reads' best
+        # hits sit on a detected sister species -- was tested in the same engagement and
+        # REJECTED: it never fired on its one target ('Camelidae sp. PDM-2021', whose outside
+        # best hits are on an undetected alpaca subspecies) and it deleted true subspecies
+        # rows (Castor fiber subsp. birulai, 850 exact reads) whose best hits are their own
+        # parent species. Species/genus rows stay v1-only, as before.)
+        # Validation numbers: variants/targeted/TARGETED_GATE_REPORT.md (FinalV1_T1_Rerun_2026-11).
+        high_rank_bar = float(summary_cfg.get("min_composite_authenticity_v2_high_rank", 0.0))
+        high_rank_plur_frac = float(summary_cfg.get("composite_high_rank_min_lca_above_fraction", 0.25))
+        plur_min_reads = int(summary_cfg.get("plurality_collector_min_direct_reads", 0))
+        plur_min_lca_above = float(summary_cfg.get("plurality_collector_min_lca_above_fraction", 0.5))
+        plur_min_best_out = float(summary_cfg.get("plurality_collector_min_best_hit_outside_fraction", 0.10))
+        extra_reason: Dict[Tuple[str, str], str] = {}
+
         v1_low_by_key: Dict[Tuple[str, str], bool] = {}
         live_after_v1_by_sample: Dict[str, Set[str]] = defaultdict(set)
         for k, row in rows.items():
@@ -6871,8 +7429,26 @@ def summarize_assignments(
                 continue  # species/genus-rank: v2 never applies, by construction
             is_leaf = taxid not in has_live_descendant_by_sample.get(sample_id, set())
             threshold = min_comp_v2_leaf if is_leaf else min_comp_v2
+            if (
+                plur_min_reads > 0
+                and row.direct_hard_reads >= plur_min_reads
+                and row.direct_lca_above_fraction >= plur_min_lca_above
+                and row.direct_best_hit_outside_fraction >= plur_min_best_out
+            ):
+                v2_removed_by_sample[sample_id].add(taxid)
+                extra_reason[k] = "plurality_collector"
+                continue
+            if (
+                not is_leaf
+                and high_rank_bar > min_comp_v2
+                and row.rank in _HIGH_RANKS_ABOVE_ORDER
+                and row.direct_lca_above_fraction >= high_rank_plur_frac
+            ):
+                threshold = high_rank_bar
             if row.composite_authenticity_v2 < threshold:
                 v2_removed_by_sample[sample_id].add(taxid)
+                if threshold == high_rank_bar and row.composite_authenticity_v2 >= min_comp_v2:
+                    extra_reason[k] = "min_composite_authenticity_v2_high_rank"
 
         # No-orphan guard over BOTH sides (the v1 side alone can delete the whole
         # root->domain chain).
@@ -6892,12 +7468,13 @@ def summarize_assignments(
             if v1_low and v2_low:
                 comp_low[k] = "min_composite_authenticity_hybrid_both"
             elif v1_low:
-                comp_low[k] = "min_composite_authenticity_hybrid_v1"
+                comp_low[k] = extra_reason.get(k, "min_composite_authenticity_hybrid_v1")
             elif v2_low:
                 is_leaf = taxid not in has_live_descendant_by_sample.get(sample_id, set())
-                comp_low[k] = (
+                comp_low[k] = extra_reason.get(
+                    k,
                     "min_composite_authenticity_hybrid_v2_above_genus_leaf" if is_leaf
-                    else "min_composite_authenticity_hybrid_v2_above_genus"
+                    else "min_composite_authenticity_hybrid_v2_above_genus",
                 )
         for k, reason in comp_low.items():
             if filter_removal_log is not None:
@@ -7055,6 +7632,36 @@ def summarize_assignments(
                     else "cascade_cleanup_orphaned_ancestor"
                 )
             del rows[k]
+    # V2 roll-up target rule (rollup_to_direct_evidence_only, default OFF). The reads of a removed taxon
+    # that had direct reads normally roll to its NEAREST surviving ancestor row. That row can be a pure
+    # passthrough (no direct reads of its own: an aggregate/windows-capped row kept alive by a knife-edge
+    # filter decision), and then tens of thousands of reads become that row's calls although nothing in
+    # the data speaks for it. With this knob the target is the nearest surviving ancestor THAT HAS DIRECT
+    # READS; the passthrough rows skipped on the way are removed (logged 'rollup_no_direct_evidence') so
+    # the per-read resolution (read_fate.resolve_final_read_taxa, which only consults the removal log)
+    # follows the same rule. Only passthrough rows that would actually receive rolled-up reads are removed;
+    # if no ancestor of a removed taxon has direct reads the nearest survivor stays the target (unchanged).
+    if _rollup_direct_only:
+        _anchored = {k for k, row in rows.items() if row.direct_hard_reads > 0}
+        _sinks: Set[Tuple[str, str]] = set()
+        for _dk in _pre_filter_direct - set(rows):
+            _sid, _tid = _dk
+            _passed: List[Tuple[str, str]] = []
+            _found = False
+            for _anc in reversed(taxonomy.ancestors(_tid, include_self=False)):
+                _ak = (_sid, _anc)
+                if _ak not in rows:
+                    continue
+                if _ak in _anchored:
+                    _found = True
+                    break
+                _passed.append(_ak)
+            if _found:
+                _sinks.update(_passed)
+        for _sk in _sinks:
+            if filter_removal_log is not None:
+                filter_removal_log[_sk] = "rollup_no_direct_evidence"
+            del rows[_sk]
     phylo_factor = int(summary_cfg.get("incongruent_with_dominant_dominant_factor", 10))
     phylo_min = phylo_factor * min_reads_flag
     # A family must have >= this fraction of sample direct reads to be "dominant".
@@ -7212,6 +7819,7 @@ def summarize_assignments(
             row.authenticity_tier = 5
             row.authenticity_badge = _badges[5]
             row.authenticity_tier_pch = _pch[5]
+            row.authenticity_tier_legacy = 5
             continue
         # Check eco/pal/fos support by taxid, name, or ancestors. regional_taxa/
         # palynology_taxa/fossil_taxa are keyed by NAME when the source table has no
@@ -7304,6 +7912,13 @@ def summarize_assignments(
         row.authenticity_tier      = t
         row.authenticity_badge     = _badges[t]
         row.authenticity_tier_pch  = _pch[t]
+        # Evidence-tier recalibration (W11): the legacy tier is always kept for comparison;
+        # when [authenticity] tier_scheme = "c5" (default) the display post-pass at the end
+        # of this function (evidence_tier.annotate_evidence_tiers) replaces the tier fields.
+        row.authenticity_tier_legacy = t
+        row.tier_scheme = "legacy"
+        row.tier_lines_met = n
+        row.tier_lines_assessable = 7
 
     # ── Confidence tier ──────────────────────────────────────────────────────────
     # Summarises evidence quality in a 3-level label visible to end users.
@@ -7515,7 +8130,16 @@ def summarize_assignments(
             entry["suppressed"] = key not in rows
             plausibility_audit_log.append(entry)
 
-    return sorted(rows.values(), key=lambda r: (r.sample_id, -r.cumulative_weighted_reads, r.name))
+    _final_rows = sorted(rows.values(), key=lambda r: (r.sample_id, -r.cumulative_weighted_reads, r.name))
+    # Evidence tier scheme (display + output selection only; nothing above reads the tier).
+    # Best-effort context here (alignment mode unknown at this point -> whole-read assumed);
+    # cli.cmd_classify re-applies the same function with the run's real alignment mode.
+    from .evidence_tier import annotate_evidence_tiers as _annotate_tiers, tier_scheme_from_config as _tier_scheme
+    if _tier_scheme(config) != "legacy":
+        _annotate_tiers(_final_rows, config=config, negative_samples=negative_samples,
+                        sample_udg_treatment=sample_udg_treatment,
+                        regional_provided=bool(regional_taxa))
+    return _final_rows
 
 
 def assignments_to_rows(assignments: List[ReadAssignment]) -> List[Dict[str, object]]:

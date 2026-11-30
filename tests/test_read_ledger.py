@@ -271,7 +271,11 @@ class TestBuildLedgerAssignmentsPopulation:
         )
         rows = list(build_ledger("s1", assignments_tsv_path=assignments, filter_removals_path=removals))
         r = rows[0]
-        assert r.final_fate == "excluded_by_filter"
+        # No taxonomy / final_classifications.tsv supplied: the filtered read
+        # is NOT declared lost (it is rolled up to an ancestor in the final
+        # output) -- its ancestor just cannot be resolved here.
+        # (Rolled-up / true-loss cases: tests/test_read_ledger_fix.py.)
+        assert r.final_fate == "assigned_filtered_unresolved"
         assert r.fate_stage == "post_filter"
         assert r.decision_maker == "summarize_assignments:min_composite_authenticity"
         assert r.excluded_by_filter == "min_composite_authenticity"

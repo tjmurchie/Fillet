@@ -21,6 +21,8 @@ from qtpy.QtWidgets import (
 from qtpy.QtCore import Qt, QThread, Signal
 from qtpy.QtGui import QColor, QFont
 
+from .explainer_widgets import ExplainerButton   # W41a
+
 _COLUMNS = [
     ("Sample",              100, Qt.AlignLeft),
     ("Taxon",               220, Qt.AlignLeft),
@@ -34,17 +36,17 @@ _COLUMNS = [
 _COLUMN_TOOLTIPS: Dict[str, str] = {
     "Sample": "Which sample this taxon row belongs to.",
     "Taxon": "The flagged taxon's name.",
-    "Gate": "Which plausibility gate fired: organelle_gap_flag (multi-signal "
-            "reference-thinness gate) or eco_implausibility_flag (direct "
-            "ecological-implausibility downweight, GBIF/palaeo-based).",
-    "Weight": "The multiplier this gate would apply (or did apply, if its "
-              "enable_* flag is on) to composite_authenticity.",
-    "Composite before": "composite_authenticity before this gate's multiplier.",
-    "Composite after": "composite_authenticity after this gate's multiplier -- "
-                       "identical to 'before' when the gate's enable_* flag is "
-                       "off (the common case; both gates default off).",
-    "Suppressed": "Whether this taxon was ultimately removed from reported "
-                  "output by a later hard filter (e.g. min_composite_authenticity).",
+    "Gate": "Which plausibility check fired: the 'organelle gap' check (the taxon's reference "
+            "sequences are thin, judged from several signals) or the 'ecological implausibility' "
+            "check (the taxon is far outside its known range, from GBIF and palaeo records).",
+    "Weight": "The multiplier this check would apply to the composite evidence score (or did apply, "
+              "if the check is switched on).",
+    "Composite before": "The taxon's composite evidence score before this check's multiplier.",
+    "Composite after": "The composite evidence score after this check's multiplier -- "
+                       "identical to 'before' when the check is switched off "
+                       "(the common case; both checks are off by default).",
+    "Suppressed": "Whether this taxon was ultimately removed from the reported "
+                  "output by a later hard filter (for example the minimum composite evidence score).",
 }
 
 _GATE_COLORS: Dict[str, str] = {
@@ -87,6 +89,8 @@ class PlausibilityAuditPanel(QWidget):
         self._samples: List[str] = []
         self._rows: List[dict] = []
         self._worker: Optional[_LoadWorker] = None
+        from .load_guard import LoadSlot
+        self._slot = LoadSlot()  # W56
         self._build_ui()
 
     # ── Public API ────────────────────────────────────────────────────────────
@@ -133,6 +137,7 @@ class PlausibilityAuditPanel(QWidget):
         self._refresh_btn.setToolTip("Reload the plausibility audit trail from the database.")
         self._refresh_btn.clicked.connect(self._refresh)
         filter_row.addWidget(self._refresh_btn)
+        filter_row.addWidget(ExplainerButton("plausibility.audit"))      # W41a
 
         filter_row.addStretch()
 
@@ -154,7 +159,7 @@ class PlausibilityAuditPanel(QWidget):
         lbl_font = QFont("monospace", 10)
         self._lbl_flagged = QLabel("Flagged: —")
         self._lbl_flagged.setFont(lbl_font)
-        self._lbl_flagged.setToolTip("Total taxa with at least one plausibility gate flagged.")
+        self._lbl_flagged.setToolTip("Total taxa with at least one plausibility check flagged.")
         self._lbl_suppressed = QLabel("Suppressed: —")
         self._lbl_suppressed.setFont(lbl_font)
         self._lbl_suppressed.setStyleSheet("color: #e74c3c; font-weight: bold;")
@@ -164,8 +169,8 @@ class PlausibilityAuditPanel(QWidget):
         self._lbl_surviving.setFont(lbl_font)
         self._lbl_surviving.setStyleSheet("color: #2ecc71; font-weight: bold;")
         self._lbl_surviving.setToolTip("Flagged taxa that still appear in reported output "
-                                        "-- e.g. because the gate's enable_* flag is off, "
-                                        "which is the default for both gates.")
+                                        "-- e.g. because the check is switched off, "
+                                        "which is the default for both checks.")
 
         for lbl in (self._lbl_flagged, self._lbl_suppressed, self._lbl_surviving):
             summary_lay.addWidget(lbl)
@@ -201,8 +206,8 @@ class PlausibilityAuditPanel(QWidget):
         # ── No-data placeholder ───────────────────────────────────────────────
         self._placeholder = QLabel(
             "Open a .fillet database to view the ecological-plausibility audit trail.\n\n"
-            "Note: this is empty unless organelle_gap_flag or eco_implausibility_flag\n"
-            "fired for at least one taxon during classification."
+            "Note: this is empty unless the organelle-gap check or the ecological-implausibility\n"
+            "check flagged at least one taxon during classification."
         )
         self._placeholder.setAlignment(Qt.AlignCenter)
         self._placeholder.setStyleSheet("color: #666; font-size: 13px;")
@@ -214,21 +219,30 @@ class PlausibilityAuditPanel(QWidget):
     def _refresh(self) -> None:
         if not self._db_path:
             return
-        if self._worker and self._worker.isRunning():
-            return
-
+        # W56: Refresh always restarts (see load_guard.LoadSlot).
         sample_text = self._sample_combo.currentText()
         sample_id = None if sample_text == "All samples" else sample_text
 
         self._status_lbl.setText("Loading…")
-        self._refresh_btn.setEnabled(False)
+        self._refresh_btn.setEnabled(True)
         self.load_started.emit()
 
-        self._worker = _LoadWorker(self._db_path, sample_id)
-        self._worker.finished.connect(self._on_loaded)
-        self._worker.start()
+        worker = _LoadWorker(self._db_path, sample_id)
+        self._worker = worker
+        token = self._slot.begin(worker)
+        worker.finished.connect(
+            lambda rows, error, _t=token, _w=worker: self._on_loaded(rows, error, _t, _w))
+        worker.start()
 
-    def _on_loaded(self, rows: list, error: str) -> None:
+    def shutdown(self) -> None:
+        self._slot.cancel_all()
+        self._slot.wait_all(3000)
+
+    def _on_loaded(self, rows: list, error: str, token=None, worker=None) -> None:
+        if worker is not None:
+            self._slot.release(worker)
+        if token is not None and not self._slot.is_current(token):
+            return
         self._refresh_btn.setEnabled(True)
         self.load_finished.emit()
         if error:

@@ -1,0 +1,1873 @@
+{
+ "_about": "Golden values of the evidence-tier code BEFORE the stacking / evenness / above-species recalibration (all three switches off must reproduce them). Generated once from the pre-recalibration module.",
+ "final_taxa_stored_old_values": [
+  {
+   "C_new": "0.2921",
+   "C_old": "0.2921",
+   "cov_displayed": "0.0117",
+   "cov_raw": "0.039",
+   "ds": "Yukon_up",
+   "name": "root",
+   "new_tier": "4",
+   "old_tier": "4",
+   "rank": "no rank",
+   "stack_warned": "True",
+   "taxid": "1"
+  },
+  {
+   "C_new": "0.9743",
+   "C_old": "0.9743",
+   "cov_displayed": "0.925",
+   "cov_raw": "0.925",
+   "ds": "Yukon_up_bac",
+   "name": "Thalassobaculum sp. OXR-137",
+   "new_tier": "2",
+   "old_tier": "2",
+   "rank": "species",
+   "stack_warned": "False",
+   "taxid": "3100173"
+  },
+  {
+   "C_new": "0.7526",
+   "C_old": "0.7631",
+   "cov_displayed": "0.7918",
+   "cov_raw": "0.8254",
+   "ds": "Yukon_up_bac_damage",
+   "name": "Urocitellus parryii",
+   "new_tier": "3",
+   "old_tier": "3",
+   "rank": "species",
+   "stack_warned": "False",
+   "taxid": "9999"
+  },
+  {
+   "C_new": "0.974",
+   "C_old": "0.974",
+   "cov_displayed": "0.9244",
+   "cov_raw": "0.9244",
+   "ds": "Yukon_up_bac_damage",
+   "name": "Streptomyces sp. T12",
+   "new_tier": "1",
+   "old_tier": "1",
+   "rank": "species",
+   "stack_warned": "False",
+   "taxid": "477697"
+  },
+  {
+   "C_new": "0.9293",
+   "C_old": "0.9293",
+   "cov_displayed": "0.8188",
+   "cov_raw": "0.8188",
+   "ds": "Yukon_up_bac_euk",
+   "name": "unclassified Thalassobaculum",
+   "new_tier": "2",
+   "old_tier": "2",
+   "rank": "no rank",
+   "stack_warned": "False",
+   "taxid": "2632499"
+  },
+  {
+   "C_new": "0.7518",
+   "C_old": "0.7518",
+   "cov_displayed": "0.6457",
+   "cov_raw": "0.6457",
+   "ds": "Yukon_up_bac_euk",
+   "name": "Ranunculus",
+   "new_tier": "3",
+   "old_tier": "3",
+   "rank": "genus",
+   "stack_warned": "False",
+   "taxid": "3445"
+  },
+  {
+   "C_new": "0.3281",
+   "C_old": "0.4459",
+   "cov_displayed": "0.0474",
+   "cov_raw": "0.1255",
+   "ds": "Yukon_up_bac_euk_damage",
+   "name": "Caryophanales",
+   "new_tier": "3",
+   "old_tier": "3",
+   "rank": "order",
+   "stack_warned": "True",
+   "taxid": "1385"
+  },
+  {
+   "C_new": "0.9744",
+   "C_old": "0.9744",
+   "cov_displayed": "0.9255",
+   "cov_raw": "0.9255",
+   "ds": "Yukon_up_bac_euk_damage",
+   "name": "Paradevosia tibetensis",
+   "new_tier": "1",
+   "old_tier": "1",
+   "rank": "species",
+   "stack_warned": "False",
+   "taxid": "1447062"
+  },
+  {
+   "C_new": "0.9332",
+   "C_old": "0.9332",
+   "cov_displayed": "0.8794",
+   "cov_raw": "0.8794",
+   "ds": "Yukon_up_bac_euk_damage",
+   "name": "Pseudomonas sp. FP2196",
+   "new_tier": "1",
+   "old_tier": "1",
+   "rank": "species",
+   "stack_warned": "False",
+   "taxid": "2954086"
+  },
+  {
+   "C_new": "0.5834",
+   "C_old": "0.5834",
+   "cov_displayed": "0.3351",
+   "cov_raw": "0.3351",
+   "ds": "Yukon_up_bac_euk_damage",
+   "name": "Salix interior",
+   "new_tier": "2",
+   "old_tier": "2",
+   "rank": "species",
+   "stack_warned": "False",
+   "taxid": "75712"
+  },
+  {
+   "C_new": "0.7916",
+   "C_old": "0.7916",
+   "cov_displayed": "0.9526",
+   "cov_raw": "0.9526",
+   "ds": "Yukon_varlen",
+   "name": "Laurasiatheria",
+   "new_tier": "3",
+   "old_tier": "3",
+   "rank": "superorder",
+   "stack_warned": "False",
+   "taxid": "314145"
+  },
+  {
+   "C_new": "0.6702",
+   "C_old": "0.7661",
+   "cov_displayed": "0.5091",
+   "cov_raw": "0.7607",
+   "ds": "Yukon_varlen",
+   "name": "Poaceae",
+   "new_tier": "3",
+   "old_tier": "3",
+   "rank": "family",
+   "stack_warned": "True",
+   "taxid": "4479"
+  },
+  {
+   "C_new": "0.8705",
+   "C_old": "0.8705",
+   "cov_displayed": "0.9007",
+   "cov_raw": "0.9007",
+   "ds": "Yukon_varlen",
+   "name": "Lepus",
+   "new_tier": "1",
+   "old_tier": "1",
+   "rank": "genus",
+   "stack_warned": "False",
+   "taxid": "9980"
+  },
+  {
+   "C_new": "0.8191",
+   "C_old": "0.8191",
+   "cov_displayed": "0.7801",
+   "cov_raw": "0.7801",
+   "ds": "Yukon_varlen",
+   "name": "Janthinobacterium tructae",
+   "new_tier": "3",
+   "old_tier": "3",
+   "rank": "species",
+   "stack_warned": "False",
+   "taxid": "2590869"
+  },
+  {
+   "C_new": "0.8772",
+   "C_old": "0.8772",
+   "cov_displayed": "0.9552",
+   "cov_raw": "0.9552",
+   "ds": "Patagonia",
+   "name": "Bacillus",
+   "new_tier": "3",
+   "old_tier": "3",
+   "rank": "genus",
+   "stack_warned": "False",
+   "taxid": "1386"
+  },
+  {
+   "C_new": "0.9667",
+   "C_old": "0.9667",
+   "cov_displayed": "0.9037",
+   "cov_raw": "0.9037",
+   "ds": "Patagonia",
+   "name": "Pseudomonas sp. F3-2",
+   "new_tier": "1",
+   "old_tier": "1",
+   "rank": "species",
+   "stack_warned": "False",
+   "taxid": "3141539"
+  },
+  {
+   "C_new": "0.64",
+   "C_old": "0.7951",
+   "cov_displayed": "0.4272",
+   "cov_raw": "0.819",
+   "ds": "Patagonia",
+   "name": "Brevundimonas",
+   "new_tier": "3",
+   "old_tier": "3",
+   "rank": "genus",
+   "stack_warned": "True",
+   "taxid": "41275"
+  },
+  {
+   "C_new": "0.7",
+   "C_old": "0.9058",
+   "cov_displayed": "0.3913",
+   "cov_raw": "0.8478",
+   "ds": "Ontario",
+   "name": "Pseudomonadaceae",
+   "new_tier": "2",
+   "old_tier": "3",
+   "rank": "family",
+   "stack_warned": "True",
+   "taxid": "135621"
+  },
+  {
+   "C_new": "0.9706",
+   "C_old": "0.9706",
+   "cov_displayed": "0.9432",
+   "cov_raw": "0.9432",
+   "ds": "Ontario",
+   "name": "Nitrososphaera viennensis",
+   "new_tier": "1",
+   "old_tier": "1",
+   "rank": "species",
+   "stack_warned": "False",
+   "taxid": "1034015"
+  },
+  {
+   "C_new": "0.9429",
+   "C_old": "0.9429",
+   "cov_displayed": "0.8924",
+   "cov_raw": "0.8924",
+   "ds": "Ontario",
+   "name": "Suillus americanus",
+   "new_tier": "1",
+   "old_tier": "1",
+   "rank": "species",
+   "stack_warned": "False",
+   "taxid": "48561"
+  },
+  {
+   "C_new": "0.7992",
+   "C_old": "0.8049",
+   "cov_displayed": "0.6423",
+   "cov_raw": "0.6561",
+   "ds": "Ontario",
+   "name": "Trichoderma reesei",
+   "new_tier": "1",
+   "old_tier": "1",
+   "rank": "species",
+   "stack_warned": "False",
+   "taxid": "51453"
+  },
+  {
+   "C_new": "0.4721",
+   "C_old": "0.7194",
+   "cov_displayed": "0.2015",
+   "cov_raw": "0.7129",
+   "ds": "WEurope",
+   "name": "Gunneridae",
+   "new_tier": "3",
+   "old_tier": "3",
+   "rank": "clade",
+   "stack_warned": "True",
+   "taxid": "91827"
+  },
+  {
+   "C_new": "0.9381",
+   "C_old": "0.9381",
+   "cov_displayed": "0.8265",
+   "cov_raw": "0.8265",
+   "ds": "WEurope",
+   "name": "Muribaculum intestinale",
+   "new_tier": "1",
+   "old_tier": "1",
+   "rank": "species",
+   "stack_warned": "False",
+   "taxid": "1796646"
+  },
+  {
+   "C_new": "0.7637",
+   "C_old": "0.7637",
+   "cov_displayed": "0.7631",
+   "cov_raw": "0.7631",
+   "ds": "WEurope",
+   "name": "Ursus",
+   "new_tier": "3",
+   "old_tier": "3",
+   "rank": "genus",
+   "stack_warned": "False",
+   "taxid": "9639"
+  },
+  {
+   "C_new": "0.8628",
+   "C_old": "0.9732",
+   "cov_displayed": "0.6534",
+   "cov_raw": "0.9378",
+   "ds": "NZ",
+   "name": "Lactiplantibacillus",
+   "new_tier": "2",
+   "old_tier": "3",
+   "rank": "genus",
+   "stack_warned": "True",
+   "taxid": "2767842"
+  },
+  {
+   "C_new": "0.8485",
+   "C_old": "0.8485",
+   "cov_displayed": "0.865",
+   "cov_raw": "0.865",
+   "ds": "NZ",
+   "name": "Janthinobacterium",
+   "new_tier": "3",
+   "old_tier": "3",
+   "rank": "genus",
+   "stack_warned": "False",
+   "taxid": "29580"
+  },
+  {
+   "C_new": "0.8678",
+   "C_old": "0.8678",
+   "cov_displayed": "0.9912",
+   "cov_raw": "0.9912",
+   "ds": "NZ",
+   "name": "Apteryx",
+   "new_tier": "3",
+   "old_tier": "3",
+   "rank": "genus",
+   "stack_warned": "False",
+   "taxid": "8821"
+  },
+  {
+   "C_new": "0.7305",
+   "C_old": "0.9444",
+   "cov_displayed": "0.398",
+   "cov_raw": "0.86",
+   "ds": "EAfrica",
+   "name": "Nostocales",
+   "new_tier": "2",
+   "old_tier": "3",
+   "rank": "order",
+   "stack_warned": "True",
+   "taxid": "1161"
+  },
+  {
+   "C_new": "0.9661",
+   "C_old": "0.9661",
+   "cov_displayed": "0.9018",
+   "cov_raw": "0.9018",
+   "ds": "EAfrica",
+   "name": "Allocoleopsis franciscana PCC 7113",
+   "new_tier": "1",
+   "old_tier": "1",
+   "rank": "strain",
+   "stack_warned": "False",
+   "taxid": "1173027"
+  },
+  {
+   "C_new": "0.6573",
+   "C_old": "0.6573",
+   "cov_displayed": "0.5041",
+   "cov_raw": "0.5041",
+   "ds": "EAfrica",
+   "name": "Pantherinae",
+   "new_tier": "3",
+   "old_tier": "3",
+   "rank": "subfamily",
+   "stack_warned": "False",
+   "taxid": "338153"
+  }
+ ],
+ "grid_a_switches_off": [
+  {
+   "coverage_raw": 0.7915784549956633,
+   "detail": "damage=met;coverage=met;posterior=met;reads=met;blank=na;robustness=met;identity=met;eco=na;damage_state=damaged",
+   "kwargs": {
+    "flags": "",
+    "rank": "species"
+   },
+   "lines": {
+    "blank": null,
+    "coverage": true,
+    "damage": true,
+    "eco": null,
+    "identity": true,
+    "posterior": true,
+    "reads": true,
+    "robustness": true
+   },
+   "tier": 1
+  },
+  {
+   "coverage_raw": 0.7915784549956633,
+   "detail": "damage=met;coverage=met;posterior=met;reads=met;blank=na;robustness=met;identity=met;eco=na;damage_state=damaged",
+   "kwargs": {
+    "flags": "",
+    "gini_occupied": 0.7,
+    "rank": "species",
+    "stack_excess_score": 5000.0
+   },
+   "lines": {
+    "blank": null,
+    "coverage": true,
+    "damage": true,
+    "eco": null,
+    "identity": true,
+    "posterior": true,
+    "reads": true,
+    "robustness": true
+   },
+   "tier": 1
+  },
+  {
+   "coverage_raw": 0.7915784549956633,
+   "detail": "damage=met;coverage=met;posterior=met;reads=unmet;blank=na;robustness=met;identity=met;eco=na;damage_state=damaged",
+   "kwargs": {
+    "direct_hard_reads": 10,
+    "flags": "",
+    "gini_occupied": 0.9,
+    "rank": "species"
+   },
+   "lines": {
+    "blank": null,
+    "coverage": true,
+    "damage": true,
+    "eco": null,
+    "identity": true,
+    "posterior": true,
+    "reads": false,
+    "robustness": true
+   },
+   "tier": 3
+  },
+  {
+   "coverage_raw": 0.28476620657947194,
+   "detail": "damage=met;coverage=unmet;posterior=met;reads=met;blank=na;robustness=met;identity=met;eco=na;damage_state=damaged",
+   "kwargs": {
+    "best_reference_breadth": 0.05,
+    "coverage_gini": 0.8,
+    "flags": "",
+    "mean_windows_per_ref": 1.0,
+    "rank": "species",
+    "stack_concentration": 0.4
+   },
+   "lines": {
+    "blank": null,
+    "coverage": false,
+    "damage": true,
+    "eco": null,
+    "identity": true,
+    "posterior": true,
+    "reads": true,
+    "robustness": true
+   },
+   "tier": 2
+  },
+  {
+   "coverage_raw": 0.9377922539547946,
+   "detail": "damage=met;coverage=met;posterior=met;reads=met;blank=na;robustness=met;identity=met;eco=na;damage_state=damaged",
+   "kwargs": {
+    "best_reference_breadth": 0.4312,
+    "coarse_breadth_200": 0.91,
+    "coarse_expected_200": 1.0,
+    "coarse_max_gap_200": 0.035,
+    "coarse_n_reads": 7834,
+    "coarse_terms_available": true,
+    "coverage_gini": 0.997,
+    "coverage_terms_available": true,
+    "evidence_reads": 17490,
+    "flags": "",
+    "gini_occupied": 0.3255,
+    "mean_windows_per_ref": 143.5,
+    "rank": "species",
+    "stack_concentration": 0.00109,
+    "stack_excess_score": 2065.49,
+    "windows_ratio": 0.567
+   },
+   "lines": {
+    "blank": null,
+    "coverage": true,
+    "damage": true,
+    "eco": null,
+    "identity": true,
+    "posterior": true,
+    "reads": true,
+    "robustness": true
+   },
+   "tier": 1
+  },
+  {
+   "coverage_raw": 0.9159949283280702,
+   "detail": "damage=met;coverage=met;posterior=met;reads=met;blank=na;robustness=met;identity=met;eco=na;damage_state=damaged",
+   "kwargs": {
+    "best_reference_breadth": 0.6793,
+    "coarse_breadth_200": 0.89,
+    "coarse_expected_200": 1.0,
+    "coarse_max_gap_200": 0.015,
+    "coarse_n_reads": 27016,
+    "coarse_terms_available": true,
+    "coverage_gini": 0.9452,
+    "coverage_terms_available": true,
+    "evidence_reads": 27016,
+    "flags": "",
+    "gini_occupied": 0.6711,
+    "mean_windows_per_ref": 17.39,
+    "rank": "species",
+    "stack_concentration": 0.0249,
+    "stack_excess_score": 44.19,
+    "windows_ratio": 0.4144
+   },
+   "lines": {
+    "blank": null,
+    "coverage": true,
+    "damage": true,
+    "eco": null,
+    "identity": true,
+    "posterior": true,
+    "reads": true,
+    "robustness": true
+   },
+   "tier": 1
+  },
+  {
+   "coverage_raw": 0.7915784549956633,
+   "detail": "damage=met;coverage=unmet;posterior=met;reads=met;blank=na;robustness=met;identity=met;eco=na;damage_state=damaged",
+   "kwargs": {
+    "flags": "high_ses_warning",
+    "rank": "species"
+   },
+   "lines": {
+    "blank": null,
+    "coverage": false,
+    "damage": true,
+    "eco": null,
+    "identity": true,
+    "posterior": true,
+    "reads": true,
+    "robustness": true
+   },
+   "tier": 3
+  },
+  {
+   "coverage_raw": 0.7915784549956633,
+   "detail": "damage=met;coverage=unmet;posterior=met;reads=met;blank=na;robustness=met;identity=met;eco=na;damage_state=damaged",
+   "kwargs": {
+    "flags": "high_ses_warning",
+    "gini_occupied": 0.7,
+    "rank": "species",
+    "stack_excess_score": 5000.0
+   },
+   "lines": {
+    "blank": null,
+    "coverage": false,
+    "damage": true,
+    "eco": null,
+    "identity": true,
+    "posterior": true,
+    "reads": true,
+    "robustness": true
+   },
+   "tier": 3
+  },
+  {
+   "coverage_raw": 0.7915784549956633,
+   "detail": "damage=met;coverage=unmet;posterior=met;reads=unmet;blank=na;robustness=met;identity=met;eco=na;damage_state=damaged",
+   "kwargs": {
+    "direct_hard_reads": 10,
+    "flags": "high_ses_warning",
+    "gini_occupied": 0.9,
+    "rank": "species"
+   },
+   "lines": {
+    "blank": null,
+    "coverage": false,
+    "damage": true,
+    "eco": null,
+    "identity": true,
+    "posterior": true,
+    "reads": false,
+    "robustness": true
+   },
+   "tier": 3
+  },
+  {
+   "coverage_raw": 0.28476620657947194,
+   "detail": "damage=met;coverage=unmet;posterior=met;reads=met;blank=na;robustness=met;identity=met;eco=na;damage_state=damaged",
+   "kwargs": {
+    "best_reference_breadth": 0.05,
+    "coverage_gini": 0.8,
+    "flags": "high_ses_warning",
+    "mean_windows_per_ref": 1.0,
+    "rank": "species",
+    "stack_concentration": 0.4
+   },
+   "lines": {
+    "blank": null,
+    "coverage": false,
+    "damage": true,
+    "eco": null,
+    "identity": true,
+    "posterior": true,
+    "reads": true,
+    "robustness": true
+   },
+   "tier": 3
+  },
+  {
+   "coverage_raw": 0.9377922539547946,
+   "detail": "damage=met;coverage=unmet;posterior=met;reads=met;blank=na;robustness=met;identity=met;eco=na;damage_state=damaged",
+   "kwargs": {
+    "best_reference_breadth": 0.4312,
+    "coarse_breadth_200": 0.91,
+    "coarse_expected_200": 1.0,
+    "coarse_max_gap_200": 0.035,
+    "coarse_n_reads": 7834,
+    "coarse_terms_available": true,
+    "coverage_gini": 0.997,
+    "coverage_terms_available": true,
+    "evidence_reads": 17490,
+    "flags": "high_ses_warning",
+    "gini_occupied": 0.3255,
+    "mean_windows_per_ref": 143.5,
+    "rank": "species",
+    "stack_concentration": 0.00109,
+    "stack_excess_score": 2065.49,
+    "windows_ratio": 0.567
+   },
+   "lines": {
+    "blank": null,
+    "coverage": false,
+    "damage": true,
+    "eco": null,
+    "identity": true,
+    "posterior": true,
+    "reads": true,
+    "robustness": true
+   },
+   "tier": 3
+  },
+  {
+   "coverage_raw": 0.9159949283280702,
+   "detail": "damage=met;coverage=unmet;posterior=met;reads=met;blank=na;robustness=met;identity=met;eco=na;damage_state=damaged",
+   "kwargs": {
+    "best_reference_breadth": 0.6793,
+    "coarse_breadth_200": 0.89,
+    "coarse_expected_200": 1.0,
+    "coarse_max_gap_200": 0.015,
+    "coarse_n_reads": 27016,
+    "coarse_terms_available": true,
+    "coverage_gini": 0.9452,
+    "coverage_terms_available": true,
+    "evidence_reads": 27016,
+    "flags": "high_ses_warning",
+    "gini_occupied": 0.6711,
+    "mean_windows_per_ref": 17.39,
+    "rank": "species",
+    "stack_concentration": 0.0249,
+    "stack_excess_score": 44.19,
+    "windows_ratio": 0.4144
+   },
+   "lines": {
+    "blank": null,
+    "coverage": false,
+    "damage": true,
+    "eco": null,
+    "identity": true,
+    "posterior": true,
+    "reads": true,
+    "robustness": true
+   },
+   "tier": 3
+  },
+  {
+   "coverage_raw": 0.7915784549956633,
+   "detail": "damage=met;coverage=unmet;posterior=met;reads=met;blank=na;robustness=met;identity=met;eco=na;damage_state=damaged",
+   "kwargs": {
+    "flags": "stacked_locus_warning",
+    "rank": "species"
+   },
+   "lines": {
+    "blank": null,
+    "coverage": false,
+    "damage": true,
+    "eco": null,
+    "identity": true,
+    "posterior": true,
+    "reads": true,
+    "robustness": true
+   },
+   "tier": 3
+  },
+  {
+   "coverage_raw": 0.7915784549956633,
+   "detail": "damage=met;coverage=unmet;posterior=met;reads=met;blank=na;robustness=met;identity=met;eco=na;damage_state=damaged",
+   "kwargs": {
+    "flags": "stacked_locus_warning",
+    "gini_occupied": 0.7,
+    "rank": "species",
+    "stack_excess_score": 5000.0
+   },
+   "lines": {
+    "blank": null,
+    "coverage": false,
+    "damage": true,
+    "eco": null,
+    "identity": true,
+    "posterior": true,
+    "reads": true,
+    "robustness": true
+   },
+   "tier": 3
+  },
+  {
+   "coverage_raw": 0.7915784549956633,
+   "detail": "damage=met;coverage=unmet;posterior=met;reads=unmet;blank=na;robustness=met;identity=met;eco=na;damage_state=damaged",
+   "kwargs": {
+    "direct_hard_reads": 10,
+    "flags": "stacked_locus_warning",
+    "gini_occupied": 0.9,
+    "rank": "species"
+   },
+   "lines": {
+    "blank": null,
+    "coverage": false,
+    "damage": true,
+    "eco": null,
+    "identity": true,
+    "posterior": true,
+    "reads": false,
+    "robustness": true
+   },
+   "tier": 3
+  },
+  {
+   "coverage_raw": 0.28476620657947194,
+   "detail": "damage=met;coverage=unmet;posterior=met;reads=met;blank=na;robustness=met;identity=met;eco=na;damage_state=damaged",
+   "kwargs": {
+    "best_reference_breadth": 0.05,
+    "coverage_gini": 0.8,
+    "flags": "stacked_locus_warning",
+    "mean_windows_per_ref": 1.0,
+    "rank": "species",
+    "stack_concentration": 0.4
+   },
+   "lines": {
+    "blank": null,
+    "coverage": false,
+    "damage": true,
+    "eco": null,
+    "identity": true,
+    "posterior": true,
+    "reads": true,
+    "robustness": true
+   },
+   "tier": 3
+  },
+  {
+   "coverage_raw": 0.9377922539547946,
+   "detail": "damage=met;coverage=unmet;posterior=met;reads=met;blank=na;robustness=met;identity=met;eco=na;damage_state=damaged",
+   "kwargs": {
+    "best_reference_breadth": 0.4312,
+    "coarse_breadth_200": 0.91,
+    "coarse_expected_200": 1.0,
+    "coarse_max_gap_200": 0.035,
+    "coarse_n_reads": 7834,
+    "coarse_terms_available": true,
+    "coverage_gini": 0.997,
+    "coverage_terms_available": true,
+    "evidence_reads": 17490,
+    "flags": "stacked_locus_warning",
+    "gini_occupied": 0.3255,
+    "mean_windows_per_ref": 143.5,
+    "rank": "species",
+    "stack_concentration": 0.00109,
+    "stack_excess_score": 2065.49,
+    "windows_ratio": 0.567
+   },
+   "lines": {
+    "blank": null,
+    "coverage": false,
+    "damage": true,
+    "eco": null,
+    "identity": true,
+    "posterior": true,
+    "reads": true,
+    "robustness": true
+   },
+   "tier": 3
+  },
+  {
+   "coverage_raw": 0.9159949283280702,
+   "detail": "damage=met;coverage=unmet;posterior=met;reads=met;blank=na;robustness=met;identity=met;eco=na;damage_state=damaged",
+   "kwargs": {
+    "best_reference_breadth": 0.6793,
+    "coarse_breadth_200": 0.89,
+    "coarse_expected_200": 1.0,
+    "coarse_max_gap_200": 0.015,
+    "coarse_n_reads": 27016,
+    "coarse_terms_available": true,
+    "coverage_gini": 0.9452,
+    "coverage_terms_available": true,
+    "evidence_reads": 27016,
+    "flags": "stacked_locus_warning",
+    "gini_occupied": 0.6711,
+    "mean_windows_per_ref": 17.39,
+    "rank": "species",
+    "stack_concentration": 0.0249,
+    "stack_excess_score": 44.19,
+    "windows_ratio": 0.4144
+   },
+   "lines": {
+    "blank": null,
+    "coverage": false,
+    "damage": true,
+    "eco": null,
+    "identity": true,
+    "posterior": true,
+    "reads": true,
+    "robustness": true
+   },
+   "tier": 3
+  },
+  {
+   "coverage_raw": 0.7915784549956633,
+   "detail": "damage=met;coverage=met;posterior=met;reads=met;blank=na;robustness=met;identity=na;eco=na;damage_state=damaged",
+   "kwargs": {
+    "flags": "",
+    "rank": "genus"
+   },
+   "lines": {
+    "blank": null,
+    "coverage": true,
+    "damage": true,
+    "eco": null,
+    "identity": null,
+    "posterior": true,
+    "reads": true,
+    "robustness": true
+   },
+   "tier": 1
+  },
+  {
+   "coverage_raw": 0.7915784549956633,
+   "detail": "damage=met;coverage=met;posterior=met;reads=met;blank=na;robustness=met;identity=na;eco=na;damage_state=damaged",
+   "kwargs": {
+    "flags": "",
+    "gini_occupied": 0.7,
+    "rank": "genus",
+    "stack_excess_score": 5000.0
+   },
+   "lines": {
+    "blank": null,
+    "coverage": true,
+    "damage": true,
+    "eco": null,
+    "identity": null,
+    "posterior": true,
+    "reads": true,
+    "robustness": true
+   },
+   "tier": 1
+  },
+  {
+   "coverage_raw": 0.7915784549956633,
+   "detail": "damage=met;coverage=met;posterior=met;reads=unmet;blank=na;robustness=met;identity=na;eco=na;damage_state=damaged",
+   "kwargs": {
+    "direct_hard_reads": 10,
+    "flags": "",
+    "gini_occupied": 0.9,
+    "rank": "genus"
+   },
+   "lines": {
+    "blank": null,
+    "coverage": true,
+    "damage": true,
+    "eco": null,
+    "identity": null,
+    "posterior": true,
+    "reads": false,
+    "robustness": true
+   },
+   "tier": 3
+  },
+  {
+   "coverage_raw": 0.28476620657947194,
+   "detail": "damage=met;coverage=unmet;posterior=met;reads=met;blank=na;robustness=met;identity=na;eco=na;damage_state=damaged",
+   "kwargs": {
+    "best_reference_breadth": 0.05,
+    "coverage_gini": 0.8,
+    "flags": "",
+    "mean_windows_per_ref": 1.0,
+    "rank": "genus",
+    "stack_concentration": 0.4
+   },
+   "lines": {
+    "blank": null,
+    "coverage": false,
+    "damage": true,
+    "eco": null,
+    "identity": null,
+    "posterior": true,
+    "reads": true,
+    "robustness": true
+   },
+   "tier": 2
+  },
+  {
+   "coverage_raw": 0.9377922539547946,
+   "detail": "damage=met;coverage=met;posterior=met;reads=met;blank=na;robustness=met;identity=na;eco=na;damage_state=damaged",
+   "kwargs": {
+    "best_reference_breadth": 0.4312,
+    "coarse_breadth_200": 0.91,
+    "coarse_expected_200": 1.0,
+    "coarse_max_gap_200": 0.035,
+    "coarse_n_reads": 7834,
+    "coarse_terms_available": true,
+    "coverage_gini": 0.997,
+    "coverage_terms_available": true,
+    "evidence_reads": 17490,
+    "flags": "",
+    "gini_occupied": 0.3255,
+    "mean_windows_per_ref": 143.5,
+    "rank": "genus",
+    "stack_concentration": 0.00109,
+    "stack_excess_score": 2065.49,
+    "windows_ratio": 0.567
+   },
+   "lines": {
+    "blank": null,
+    "coverage": true,
+    "damage": true,
+    "eco": null,
+    "identity": null,
+    "posterior": true,
+    "reads": true,
+    "robustness": true
+   },
+   "tier": 1
+  },
+  {
+   "coverage_raw": 0.9159949283280702,
+   "detail": "damage=met;coverage=met;posterior=met;reads=met;blank=na;robustness=met;identity=na;eco=na;damage_state=damaged",
+   "kwargs": {
+    "best_reference_breadth": 0.6793,
+    "coarse_breadth_200": 0.89,
+    "coarse_expected_200": 1.0,
+    "coarse_max_gap_200": 0.015,
+    "coarse_n_reads": 27016,
+    "coarse_terms_available": true,
+    "coverage_gini": 0.9452,
+    "coverage_terms_available": true,
+    "evidence_reads": 27016,
+    "flags": "",
+    "gini_occupied": 0.6711,
+    "mean_windows_per_ref": 17.39,
+    "rank": "genus",
+    "stack_concentration": 0.0249,
+    "stack_excess_score": 44.19,
+    "windows_ratio": 0.4144
+   },
+   "lines": {
+    "blank": null,
+    "coverage": true,
+    "damage": true,
+    "eco": null,
+    "identity": null,
+    "posterior": true,
+    "reads": true,
+    "robustness": true
+   },
+   "tier": 1
+  },
+  {
+   "coverage_raw": 0.7915784549956633,
+   "detail": "damage=met;coverage=unmet;posterior=met;reads=met;blank=na;robustness=met;identity=na;eco=na;damage_state=damaged",
+   "kwargs": {
+    "flags": "high_ses_warning",
+    "rank": "genus"
+   },
+   "lines": {
+    "blank": null,
+    "coverage": false,
+    "damage": true,
+    "eco": null,
+    "identity": null,
+    "posterior": true,
+    "reads": true,
+    "robustness": true
+   },
+   "tier": 3
+  },
+  {
+   "coverage_raw": 0.7915784549956633,
+   "detail": "damage=met;coverage=unmet;posterior=met;reads=met;blank=na;robustness=met;identity=na;eco=na;damage_state=damaged",
+   "kwargs": {
+    "flags": "high_ses_warning",
+    "gini_occupied": 0.7,
+    "rank": "genus",
+    "stack_excess_score": 5000.0
+   },
+   "lines": {
+    "blank": null,
+    "coverage": false,
+    "damage": true,
+    "eco": null,
+    "identity": null,
+    "posterior": true,
+    "reads": true,
+    "robustness": true
+   },
+   "tier": 3
+  },
+  {
+   "coverage_raw": 0.7915784549956633,
+   "detail": "damage=met;coverage=unmet;posterior=met;reads=unmet;blank=na;robustness=met;identity=na;eco=na;damage_state=damaged",
+   "kwargs": {
+    "direct_hard_reads": 10,
+    "flags": "high_ses_warning",
+    "gini_occupied": 0.9,
+    "rank": "genus"
+   },
+   "lines": {
+    "blank": null,
+    "coverage": false,
+    "damage": true,
+    "eco": null,
+    "identity": null,
+    "posterior": true,
+    "reads": false,
+    "robustness": true
+   },
+   "tier": 3
+  },
+  {
+   "coverage_raw": 0.28476620657947194,
+   "detail": "damage=met;coverage=unmet;posterior=met;reads=met;blank=na;robustness=met;identity=na;eco=na;damage_state=damaged",
+   "kwargs": {
+    "best_reference_breadth": 0.05,
+    "coverage_gini": 0.8,
+    "flags": "high_ses_warning",
+    "mean_windows_per_ref": 1.0,
+    "rank": "genus",
+    "stack_concentration": 0.4
+   },
+   "lines": {
+    "blank": null,
+    "coverage": false,
+    "damage": true,
+    "eco": null,
+    "identity": null,
+    "posterior": true,
+    "reads": true,
+    "robustness": true
+   },
+   "tier": 3
+  },
+  {
+   "coverage_raw": 0.9377922539547946,
+   "detail": "damage=met;coverage=unmet;posterior=met;reads=met;blank=na;robustness=met;identity=na;eco=na;damage_state=damaged",
+   "kwargs": {
+    "best_reference_breadth": 0.4312,
+    "coarse_breadth_200": 0.91,
+    "coarse_expected_200": 1.0,
+    "coarse_max_gap_200": 0.035,
+    "coarse_n_reads": 7834,
+    "coarse_terms_available": true,
+    "coverage_gini": 0.997,
+    "coverage_terms_available": true,
+    "evidence_reads": 17490,
+    "flags": "high_ses_warning",
+    "gini_occupied": 0.3255,
+    "mean_windows_per_ref": 143.5,
+    "rank": "genus",
+    "stack_concentration": 0.00109,
+    "stack_excess_score": 2065.49,
+    "windows_ratio": 0.567
+   },
+   "lines": {
+    "blank": null,
+    "coverage": false,
+    "damage": true,
+    "eco": null,
+    "identity": null,
+    "posterior": true,
+    "reads": true,
+    "robustness": true
+   },
+   "tier": 3
+  },
+  {
+   "coverage_raw": 0.9159949283280702,
+   "detail": "damage=met;coverage=unmet;posterior=met;reads=met;blank=na;robustness=met;identity=na;eco=na;damage_state=damaged",
+   "kwargs": {
+    "best_reference_breadth": 0.6793,
+    "coarse_breadth_200": 0.89,
+    "coarse_expected_200": 1.0,
+    "coarse_max_gap_200": 0.015,
+    "coarse_n_reads": 27016,
+    "coarse_terms_available": true,
+    "coverage_gini": 0.9452,
+    "coverage_terms_available": true,
+    "evidence_reads": 27016,
+    "flags": "high_ses_warning",
+    "gini_occupied": 0.6711,
+    "mean_windows_per_ref": 17.39,
+    "rank": "genus",
+    "stack_concentration": 0.0249,
+    "stack_excess_score": 44.19,
+    "windows_ratio": 0.4144
+   },
+   "lines": {
+    "blank": null,
+    "coverage": false,
+    "damage": true,
+    "eco": null,
+    "identity": null,
+    "posterior": true,
+    "reads": true,
+    "robustness": true
+   },
+   "tier": 3
+  },
+  {
+   "coverage_raw": 0.7915784549956633,
+   "detail": "damage=met;coverage=unmet;posterior=met;reads=met;blank=na;robustness=met;identity=na;eco=na;damage_state=damaged",
+   "kwargs": {
+    "flags": "stacked_locus_warning",
+    "rank": "genus"
+   },
+   "lines": {
+    "blank": null,
+    "coverage": false,
+    "damage": true,
+    "eco": null,
+    "identity": null,
+    "posterior": true,
+    "reads": true,
+    "robustness": true
+   },
+   "tier": 3
+  },
+  {
+   "coverage_raw": 0.7915784549956633,
+   "detail": "damage=met;coverage=unmet;posterior=met;reads=met;blank=na;robustness=met;identity=na;eco=na;damage_state=damaged",
+   "kwargs": {
+    "flags": "stacked_locus_warning",
+    "gini_occupied": 0.7,
+    "rank": "genus",
+    "stack_excess_score": 5000.0
+   },
+   "lines": {
+    "blank": null,
+    "coverage": false,
+    "damage": true,
+    "eco": null,
+    "identity": null,
+    "posterior": true,
+    "reads": true,
+    "robustness": true
+   },
+   "tier": 3
+  },
+  {
+   "coverage_raw": 0.7915784549956633,
+   "detail": "damage=met;coverage=unmet;posterior=met;reads=unmet;blank=na;robustness=met;identity=na;eco=na;damage_state=damaged",
+   "kwargs": {
+    "direct_hard_reads": 10,
+    "flags": "stacked_locus_warning",
+    "gini_occupied": 0.9,
+    "rank": "genus"
+   },
+   "lines": {
+    "blank": null,
+    "coverage": false,
+    "damage": true,
+    "eco": null,
+    "identity": null,
+    "posterior": true,
+    "reads": false,
+    "robustness": true
+   },
+   "tier": 3
+  },
+  {
+   "coverage_raw": 0.28476620657947194,
+   "detail": "damage=met;coverage=unmet;posterior=met;reads=met;blank=na;robustness=met;identity=na;eco=na;damage_state=damaged",
+   "kwargs": {
+    "best_reference_breadth": 0.05,
+    "coverage_gini": 0.8,
+    "flags": "stacked_locus_warning",
+    "mean_windows_per_ref": 1.0,
+    "rank": "genus",
+    "stack_concentration": 0.4
+   },
+   "lines": {
+    "blank": null,
+    "coverage": false,
+    "damage": true,
+    "eco": null,
+    "identity": null,
+    "posterior": true,
+    "reads": true,
+    "robustness": true
+   },
+   "tier": 3
+  },
+  {
+   "coverage_raw": 0.9377922539547946,
+   "detail": "damage=met;coverage=unmet;posterior=met;reads=met;blank=na;robustness=met;identity=na;eco=na;damage_state=damaged",
+   "kwargs": {
+    "best_reference_breadth": 0.4312,
+    "coarse_breadth_200": 0.91,
+    "coarse_expected_200": 1.0,
+    "coarse_max_gap_200": 0.035,
+    "coarse_n_reads": 7834,
+    "coarse_terms_available": true,
+    "coverage_gini": 0.997,
+    "coverage_terms_available": true,
+    "evidence_reads": 17490,
+    "flags": "stacked_locus_warning",
+    "gini_occupied": 0.3255,
+    "mean_windows_per_ref": 143.5,
+    "rank": "genus",
+    "stack_concentration": 0.00109,
+    "stack_excess_score": 2065.49,
+    "windows_ratio": 0.567
+   },
+   "lines": {
+    "blank": null,
+    "coverage": false,
+    "damage": true,
+    "eco": null,
+    "identity": null,
+    "posterior": true,
+    "reads": true,
+    "robustness": true
+   },
+   "tier": 3
+  },
+  {
+   "coverage_raw": 0.9159949283280702,
+   "detail": "damage=met;coverage=unmet;posterior=met;reads=met;blank=na;robustness=met;identity=na;eco=na;damage_state=damaged",
+   "kwargs": {
+    "best_reference_breadth": 0.6793,
+    "coarse_breadth_200": 0.89,
+    "coarse_expected_200": 1.0,
+    "coarse_max_gap_200": 0.015,
+    "coarse_n_reads": 27016,
+    "coarse_terms_available": true,
+    "coverage_gini": 0.9452,
+    "coverage_terms_available": true,
+    "evidence_reads": 27016,
+    "flags": "stacked_locus_warning",
+    "gini_occupied": 0.6711,
+    "mean_windows_per_ref": 17.39,
+    "rank": "genus",
+    "stack_concentration": 0.0249,
+    "stack_excess_score": 44.19,
+    "windows_ratio": 0.4144
+   },
+   "lines": {
+    "blank": null,
+    "coverage": false,
+    "damage": true,
+    "eco": null,
+    "identity": null,
+    "posterior": true,
+    "reads": true,
+    "robustness": true
+   },
+   "tier": 3
+  },
+  {
+   "coverage_raw": 0.7915784549956633,
+   "detail": "damage=met;coverage=met;posterior=met;reads=met;blank=na;robustness=met;identity=na;eco=na;damage_state=damaged",
+   "kwargs": {
+    "flags": "",
+    "rank": "order"
+   },
+   "lines": {
+    "blank": null,
+    "coverage": true,
+    "damage": true,
+    "eco": null,
+    "identity": null,
+    "posterior": true,
+    "reads": true,
+    "robustness": true
+   },
+   "tier": 1
+  },
+  {
+   "coverage_raw": 0.7915784549956633,
+   "detail": "damage=met;coverage=met;posterior=met;reads=met;blank=na;robustness=met;identity=na;eco=na;damage_state=damaged",
+   "kwargs": {
+    "flags": "",
+    "gini_occupied": 0.7,
+    "rank": "order",
+    "stack_excess_score": 5000.0
+   },
+   "lines": {
+    "blank": null,
+    "coverage": true,
+    "damage": true,
+    "eco": null,
+    "identity": null,
+    "posterior": true,
+    "reads": true,
+    "robustness": true
+   },
+   "tier": 1
+  },
+  {
+   "coverage_raw": 0.7915784549956633,
+   "detail": "damage=met;coverage=met;posterior=met;reads=unmet;blank=na;robustness=met;identity=na;eco=na;damage_state=damaged",
+   "kwargs": {
+    "direct_hard_reads": 10,
+    "flags": "",
+    "gini_occupied": 0.9,
+    "rank": "order"
+   },
+   "lines": {
+    "blank": null,
+    "coverage": true,
+    "damage": true,
+    "eco": null,
+    "identity": null,
+    "posterior": true,
+    "reads": false,
+    "robustness": true
+   },
+   "tier": 3
+  },
+  {
+   "coverage_raw": 0.28476620657947194,
+   "detail": "damage=met;coverage=unmet;posterior=met;reads=met;blank=na;robustness=met;identity=na;eco=na;damage_state=damaged",
+   "kwargs": {
+    "best_reference_breadth": 0.05,
+    "coverage_gini": 0.8,
+    "flags": "",
+    "mean_windows_per_ref": 1.0,
+    "rank": "order",
+    "stack_concentration": 0.4
+   },
+   "lines": {
+    "blank": null,
+    "coverage": false,
+    "damage": true,
+    "eco": null,
+    "identity": null,
+    "posterior": true,
+    "reads": true,
+    "robustness": true
+   },
+   "tier": 2
+  },
+  {
+   "coverage_raw": 0.9377922539547946,
+   "detail": "damage=met;coverage=met;posterior=met;reads=met;blank=na;robustness=met;identity=na;eco=na;damage_state=damaged",
+   "kwargs": {
+    "best_reference_breadth": 0.4312,
+    "coarse_breadth_200": 0.91,
+    "coarse_expected_200": 1.0,
+    "coarse_max_gap_200": 0.035,
+    "coarse_n_reads": 7834,
+    "coarse_terms_available": true,
+    "coverage_gini": 0.997,
+    "coverage_terms_available": true,
+    "evidence_reads": 17490,
+    "flags": "",
+    "gini_occupied": 0.3255,
+    "mean_windows_per_ref": 143.5,
+    "rank": "order",
+    "stack_concentration": 0.00109,
+    "stack_excess_score": 2065.49,
+    "windows_ratio": 0.567
+   },
+   "lines": {
+    "blank": null,
+    "coverage": true,
+    "damage": true,
+    "eco": null,
+    "identity": null,
+    "posterior": true,
+    "reads": true,
+    "robustness": true
+   },
+   "tier": 1
+  },
+  {
+   "coverage_raw": 0.9159949283280702,
+   "detail": "damage=met;coverage=met;posterior=met;reads=met;blank=na;robustness=met;identity=na;eco=na;damage_state=damaged",
+   "kwargs": {
+    "best_reference_breadth": 0.6793,
+    "coarse_breadth_200": 0.89,
+    "coarse_expected_200": 1.0,
+    "coarse_max_gap_200": 0.015,
+    "coarse_n_reads": 27016,
+    "coarse_terms_available": true,
+    "coverage_gini": 0.9452,
+    "coverage_terms_available": true,
+    "evidence_reads": 27016,
+    "flags": "",
+    "gini_occupied": 0.6711,
+    "mean_windows_per_ref": 17.39,
+    "rank": "order",
+    "stack_concentration": 0.0249,
+    "stack_excess_score": 44.19,
+    "windows_ratio": 0.4144
+   },
+   "lines": {
+    "blank": null,
+    "coverage": true,
+    "damage": true,
+    "eco": null,
+    "identity": null,
+    "posterior": true,
+    "reads": true,
+    "robustness": true
+   },
+   "tier": 1
+  },
+  {
+   "coverage_raw": 0.7915784549956633,
+   "detail": "damage=met;coverage=unmet;posterior=met;reads=met;blank=na;robustness=met;identity=na;eco=na;damage_state=damaged",
+   "kwargs": {
+    "flags": "high_ses_warning",
+    "rank": "order"
+   },
+   "lines": {
+    "blank": null,
+    "coverage": false,
+    "damage": true,
+    "eco": null,
+    "identity": null,
+    "posterior": true,
+    "reads": true,
+    "robustness": true
+   },
+   "tier": 3
+  },
+  {
+   "coverage_raw": 0.7915784549956633,
+   "detail": "damage=met;coverage=unmet;posterior=met;reads=met;blank=na;robustness=met;identity=na;eco=na;damage_state=damaged",
+   "kwargs": {
+    "flags": "high_ses_warning",
+    "gini_occupied": 0.7,
+    "rank": "order",
+    "stack_excess_score": 5000.0
+   },
+   "lines": {
+    "blank": null,
+    "coverage": false,
+    "damage": true,
+    "eco": null,
+    "identity": null,
+    "posterior": true,
+    "reads": true,
+    "robustness": true
+   },
+   "tier": 3
+  },
+  {
+   "coverage_raw": 0.7915784549956633,
+   "detail": "damage=met;coverage=unmet;posterior=met;reads=unmet;blank=na;robustness=met;identity=na;eco=na;damage_state=damaged",
+   "kwargs": {
+    "direct_hard_reads": 10,
+    "flags": "high_ses_warning",
+    "gini_occupied": 0.9,
+    "rank": "order"
+   },
+   "lines": {
+    "blank": null,
+    "coverage": false,
+    "damage": true,
+    "eco": null,
+    "identity": null,
+    "posterior": true,
+    "reads": false,
+    "robustness": true
+   },
+   "tier": 3
+  },
+  {
+   "coverage_raw": 0.28476620657947194,
+   "detail": "damage=met;coverage=unmet;posterior=met;reads=met;blank=na;robustness=met;identity=na;eco=na;damage_state=damaged",
+   "kwargs": {
+    "best_reference_breadth": 0.05,
+    "coverage_gini": 0.8,
+    "flags": "high_ses_warning",
+    "mean_windows_per_ref": 1.0,
+    "rank": "order",
+    "stack_concentration": 0.4
+   },
+   "lines": {
+    "blank": null,
+    "coverage": false,
+    "damage": true,
+    "eco": null,
+    "identity": null,
+    "posterior": true,
+    "reads": true,
+    "robustness": true
+   },
+   "tier": 3
+  },
+  {
+   "coverage_raw": 0.9377922539547946,
+   "detail": "damage=met;coverage=unmet;posterior=met;reads=met;blank=na;robustness=met;identity=na;eco=na;damage_state=damaged",
+   "kwargs": {
+    "best_reference_breadth": 0.4312,
+    "coarse_breadth_200": 0.91,
+    "coarse_expected_200": 1.0,
+    "coarse_max_gap_200": 0.035,
+    "coarse_n_reads": 7834,
+    "coarse_terms_available": true,
+    "coverage_gini": 0.997,
+    "coverage_terms_available": true,
+    "evidence_reads": 17490,
+    "flags": "high_ses_warning",
+    "gini_occupied": 0.3255,
+    "mean_windows_per_ref": 143.5,
+    "rank": "order",
+    "stack_concentration": 0.00109,
+    "stack_excess_score": 2065.49,
+    "windows_ratio": 0.567
+   },
+   "lines": {
+    "blank": null,
+    "coverage": false,
+    "damage": true,
+    "eco": null,
+    "identity": null,
+    "posterior": true,
+    "reads": true,
+    "robustness": true
+   },
+   "tier": 3
+  },
+  {
+   "coverage_raw": 0.9159949283280702,
+   "detail": "damage=met;coverage=unmet;posterior=met;reads=met;blank=na;robustness=met;identity=na;eco=na;damage_state=damaged",
+   "kwargs": {
+    "best_reference_breadth": 0.6793,
+    "coarse_breadth_200": 0.89,
+    "coarse_expected_200": 1.0,
+    "coarse_max_gap_200": 0.015,
+    "coarse_n_reads": 27016,
+    "coarse_terms_available": true,
+    "coverage_gini": 0.9452,
+    "coverage_terms_available": true,
+    "evidence_reads": 27016,
+    "flags": "high_ses_warning",
+    "gini_occupied": 0.6711,
+    "mean_windows_per_ref": 17.39,
+    "rank": "order",
+    "stack_concentration": 0.0249,
+    "stack_excess_score": 44.19,
+    "windows_ratio": 0.4144
+   },
+   "lines": {
+    "blank": null,
+    "coverage": false,
+    "damage": true,
+    "eco": null,
+    "identity": null,
+    "posterior": true,
+    "reads": true,
+    "robustness": true
+   },
+   "tier": 3
+  },
+  {
+   "coverage_raw": 0.7915784549956633,
+   "detail": "damage=met;coverage=unmet;posterior=met;reads=met;blank=na;robustness=met;identity=na;eco=na;damage_state=damaged",
+   "kwargs": {
+    "flags": "stacked_locus_warning",
+    "rank": "order"
+   },
+   "lines": {
+    "blank": null,
+    "coverage": false,
+    "damage": true,
+    "eco": null,
+    "identity": null,
+    "posterior": true,
+    "reads": true,
+    "robustness": true
+   },
+   "tier": 3
+  },
+  {
+   "coverage_raw": 0.7915784549956633,
+   "detail": "damage=met;coverage=unmet;posterior=met;reads=met;blank=na;robustness=met;identity=na;eco=na;damage_state=damaged",
+   "kwargs": {
+    "flags": "stacked_locus_warning",
+    "gini_occupied": 0.7,
+    "rank": "order",
+    "stack_excess_score": 5000.0
+   },
+   "lines": {
+    "blank": null,
+    "coverage": false,
+    "damage": true,
+    "eco": null,
+    "identity": null,
+    "posterior": true,
+    "reads": true,
+    "robustness": true
+   },
+   "tier": 3
+  },
+  {
+   "coverage_raw": 0.7915784549956633,
+   "detail": "damage=met;coverage=unmet;posterior=met;reads=unmet;blank=na;robustness=met;identity=na;eco=na;damage_state=damaged",
+   "kwargs": {
+    "direct_hard_reads": 10,
+    "flags": "stacked_locus_warning",
+    "gini_occupied": 0.9,
+    "rank": "order"
+   },
+   "lines": {
+    "blank": null,
+    "coverage": false,
+    "damage": true,
+    "eco": null,
+    "identity": null,
+    "posterior": true,
+    "reads": false,
+    "robustness": true
+   },
+   "tier": 3
+  },
+  {
+   "coverage_raw": 0.28476620657947194,
+   "detail": "damage=met;coverage=unmet;posterior=met;reads=met;blank=na;robustness=met;identity=na;eco=na;damage_state=damaged",
+   "kwargs": {
+    "best_reference_breadth": 0.05,
+    "coverage_gini": 0.8,
+    "flags": "stacked_locus_warning",
+    "mean_windows_per_ref": 1.0,
+    "rank": "order",
+    "stack_concentration": 0.4
+   },
+   "lines": {
+    "blank": null,
+    "coverage": false,
+    "damage": true,
+    "eco": null,
+    "identity": null,
+    "posterior": true,
+    "reads": true,
+    "robustness": true
+   },
+   "tier": 3
+  },
+  {
+   "coverage_raw": 0.9377922539547946,
+   "detail": "damage=met;coverage=unmet;posterior=met;reads=met;blank=na;robustness=met;identity=na;eco=na;damage_state=damaged",
+   "kwargs": {
+    "best_reference_breadth": 0.4312,
+    "coarse_breadth_200": 0.91,
+    "coarse_expected_200": 1.0,
+    "coarse_max_gap_200": 0.035,
+    "coarse_n_reads": 7834,
+    "coarse_terms_available": true,
+    "coverage_gini": 0.997,
+    "coverage_terms_available": true,
+    "evidence_reads": 17490,
+    "flags": "stacked_locus_warning",
+    "gini_occupied": 0.3255,
+    "mean_windows_per_ref": 143.5,
+    "rank": "order",
+    "stack_concentration": 0.00109,
+    "stack_excess_score": 2065.49,
+    "windows_ratio": 0.567
+   },
+   "lines": {
+    "blank": null,
+    "coverage": false,
+    "damage": true,
+    "eco": null,
+    "identity": null,
+    "posterior": true,
+    "reads": true,
+    "robustness": true
+   },
+   "tier": 3
+  },
+  {
+   "coverage_raw": 0.9159949283280702,
+   "detail": "damage=met;coverage=unmet;posterior=met;reads=met;blank=na;robustness=met;identity=na;eco=na;damage_state=damaged",
+   "kwargs": {
+    "best_reference_breadth": 0.6793,
+    "coarse_breadth_200": 0.89,
+    "coarse_expected_200": 1.0,
+    "coarse_max_gap_200": 0.015,
+    "coarse_n_reads": 27016,
+    "coarse_terms_available": true,
+    "coverage_gini": 0.9452,
+    "coverage_terms_available": true,
+    "evidence_reads": 27016,
+    "flags": "stacked_locus_warning",
+    "gini_occupied": 0.6711,
+    "mean_windows_per_ref": 17.39,
+    "rank": "order",
+    "stack_concentration": 0.0249,
+    "stack_excess_score": 44.19,
+    "windows_ratio": 0.4144
+   },
+   "lines": {
+    "blank": null,
+    "coverage": false,
+    "damage": true,
+    "eco": null,
+    "identity": null,
+    "posterior": true,
+    "reads": true,
+    "robustness": true
+   },
+   "tier": 3
+  }
+ ],
+ "grid_b_default_on_old_tiers": [
+  {
+   "kwargs": {
+    "flags": "",
+    "rank": "species"
+   },
+   "old_tier": 1
+  },
+  {
+   "kwargs": {
+    "flags": "",
+    "rank": "species",
+    "stack_excess_score": 5000.0
+   },
+   "old_tier": 1
+  },
+  {
+   "kwargs": {
+    "flags": "",
+    "rank": "species",
+    "stack_excess_score": 100000.0
+   },
+   "old_tier": 1
+  },
+  {
+   "kwargs": {
+    "direct_hard_reads": 10,
+    "flags": "",
+    "rank": "species"
+   },
+   "old_tier": 3
+  },
+  {
+   "kwargs": {
+    "flags": "high_ses_warning",
+    "rank": "species"
+   },
+   "old_tier": 3
+  },
+  {
+   "kwargs": {
+    "flags": "high_ses_warning",
+    "rank": "species",
+    "stack_excess_score": 5000.0
+   },
+   "old_tier": 3
+  },
+  {
+   "kwargs": {
+    "flags": "high_ses_warning",
+    "rank": "species",
+    "stack_excess_score": 100000.0
+   },
+   "old_tier": 3
+  },
+  {
+   "kwargs": {
+    "direct_hard_reads": 10,
+    "flags": "high_ses_warning",
+    "rank": "species"
+   },
+   "old_tier": 3
+  },
+  {
+   "kwargs": {
+    "flags": "",
+    "rank": "genus"
+   },
+   "old_tier": 1
+  },
+  {
+   "kwargs": {
+    "flags": "",
+    "rank": "genus",
+    "stack_excess_score": 5000.0
+   },
+   "old_tier": 1
+  },
+  {
+   "kwargs": {
+    "flags": "",
+    "rank": "genus",
+    "stack_excess_score": 100000.0
+   },
+   "old_tier": 1
+  },
+  {
+   "kwargs": {
+    "direct_hard_reads": 10,
+    "flags": "",
+    "rank": "genus"
+   },
+   "old_tier": 3
+  },
+  {
+   "kwargs": {
+    "flags": "high_ses_warning",
+    "rank": "genus"
+   },
+   "old_tier": 3
+  },
+  {
+   "kwargs": {
+    "flags": "high_ses_warning",
+    "rank": "genus",
+    "stack_excess_score": 5000.0
+   },
+   "old_tier": 3
+  },
+  {
+   "kwargs": {
+    "flags": "high_ses_warning",
+    "rank": "genus",
+    "stack_excess_score": 100000.0
+   },
+   "old_tier": 3
+  },
+  {
+   "kwargs": {
+    "direct_hard_reads": 10,
+    "flags": "high_ses_warning",
+    "rank": "genus"
+   },
+   "old_tier": 3
+  }
+ ]
+}

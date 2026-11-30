@@ -47,6 +47,7 @@ def generate_benchmark_plots(
     outdir: str | Path,
     prefix: str = "fillet",
     top_n_steps: int = DEFAULT_TOP_N_STEPS,
+    export_theme: str = "light",
 ) -> Dict[str, str]:
     """Write a single composite dashboard PNG (+ PDF) summarizing a
     --benchmark run. Returns {} (writes nothing) if the tracker recorded no
@@ -72,7 +73,13 @@ def generate_benchmark_plots(
     top_steps = sorted(tracker.steps, key=lambda s: -s.wall_time_s)[:top_n_steps]
     top_steps = list(reversed(top_steps))  # barh draws bottom-to-top
 
-    with plt.rc_context(_dark_style()):
+    from .figure_export import VECTOR_RC, apply_vector_defaults
+    from .export_theme import THEMES, apply_export_theme, normalise_theme, rc_for
+    apply_vector_defaults()
+    export_theme = normalise_theme(export_theme)   # 'light' (white page, default) | 'dark' (navy)
+    ink = THEMES[export_theme]["fg"]
+    style = {**_dark_style(), **rc_for(export_theme), "font.size": 9} if export_theme == "light" else _dark_style()
+    with plt.rc_context({**style, **VECTOR_RC}):
         fig, axes = plt.subplots(2, 3, figsize=(16, 9))
         ((ax_steps, ax_phase_wall, ax_phase_cpu), (ax_phase_mem, ax_phase_io, ax_blank)) = axes
         ax_blank.axis("off")
@@ -122,9 +129,10 @@ def generate_benchmark_plots(
             f"{tracker.session_name} — benchmark dashboard  "
             f"(total: {total.wall_time_s:.0f}s wall, {total.cpu_total_s:.0f}s CPU, "
             f"peak {total.peak_mem_mb:.0f} MB)",
-            color="#e6edf3", fontsize=11,
+            color=ink, fontsize=11,
         )
         fig.tight_layout(rect=(0, 0, 1, 0.95))
+        apply_export_theme(fig, export_theme)
 
         png_path = outdir / f"{prefix}_benchmark_dashboard.png"
         pdf_path = outdir / f"{prefix}_benchmark_dashboard.pdf"

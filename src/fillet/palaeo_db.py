@@ -218,6 +218,62 @@ def write_builtin_palaeo_db(records: Iterable[PalaeoRecord], db_path: str | Path
     return n
 
 
+BUILTIN_DB_FILENAME = "builtin_palaeo.sqlite"
+
+BUILTIN_DB_MISSING_MESSAGE = (
+    "The built-in palaeo plausibility database ({path}) is MISSING. Ecological plausibility "
+    "checks for samples older than 500 years are UNAVAILABLE: no palaeo-based plausibility "
+    "verdicts will be issued (modern GBIF-based plausibility is unaffected). The file ships "
+    "with the Fillet repository (src/fillet/data/palaeo_db/{name}, ~65 MB, tracked in git "
+    "and included in the wheel). Obtain it by re-cloning/re-installing Fillet from the release "
+    "(a plain `git clone` includes it; a shallow or LFS-less copy may not), copy it from another "
+    "Fillet install, or point the FILLET_PALAEO_DB environment variable at a copy."
+)
+
+_MISSING_WARNED: set = set()
+
+
+def default_builtin_db_path() -> Path:
+    """Packaged location of the bundled palaeo database (FILLET_PALAEO_DB overrides)."""
+    import os
+
+    env = os.environ.get("FILLET_PALAEO_DB")
+    if env:
+        return Path(env)
+    return Path(__file__).resolve().parent / "data" / "palaeo_db" / BUILTIN_DB_FILENAME
+
+
+def builtin_db_status(db_path: Optional[str | Path] = None) -> dict:
+    """``{"available": bool, "path": str, "size_bytes": int|None, "message": str}``.
+    Never raises. ``message`` is the loud explanation when the file is missing."""
+    p = Path(db_path) if db_path else default_builtin_db_path()
+    try:
+        ok = p.is_file()
+        size = p.stat().st_size if ok else None
+    except OSError:
+        ok, size = False, None
+    return {
+        "available": ok,
+        "path": str(p),
+        "size_bytes": size,
+        "message": "" if ok else BUILTIN_DB_MISSING_MESSAGE.format(path=p, name=BUILTIN_DB_FILENAME),
+    }
+
+
+def warn_builtin_db_missing(db_path: str | Path) -> bool:
+    """Log the missing-database WARNING (once per process per path). Returns True when
+    the file is missing."""
+    st = builtin_db_status(db_path)
+    if st["available"]:
+        return False
+    if st["path"] not in _MISSING_WARNED:
+        _MISSING_WARNED.add(st["path"])
+        import logging
+
+        logging.getLogger(__name__).warning(st["message"])
+    return True
+
+
 def read_builtin_palaeo_db(
     db_path: str | Path,
     taxon_names: Optional[Iterable[str]] = None,

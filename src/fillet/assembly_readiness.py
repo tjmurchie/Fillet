@@ -24,12 +24,17 @@ and plants:
                        most nuclear reads are LCA-elevated and assembly
                        viability is driven by db coverage, not correction factor alone)
 
-Tiers
+Tiers (redefined 2026-11-25; display/export only -- no classification step reads them)
 -----
-  A — High confidence: reference-mapped assembly viable now
-  B — Partial / worth trying: partial assembly likely
-  C — Low coverage: insufficient alone; pool replicates or lower threshold
-  D — De novo viable: very high coverage (rare in aDNA; primarily bacteria)
+Computed from the EXACT base-level depth of the taxon's primary reference
+(coarse_coverage.assembly_tier), using all of the taxon's directly-assigned reads:
+  A — >=80% of the reference sequence covered at >=3x depth
+  B — >=80% of the reference at >=1x, or >=50% at >=3x (not A)
+  C — >=50% of the reference at >=1x (not A/B)
+  D — <50% of the reference covered at >=1x (not a candidate)
+  ? — coverage not evaluated (too few reads / no coordinates)
+The earlier read-count / window / stack-concentration tier is kept in
+AssemblyCandidate.legacy_tier for reference only.
   COMPETITIVE — Multiple species in same genus, both Tier A/B, high conflict rate.
                 Do not assemble independently; competitive-map first.
 
@@ -51,7 +56,17 @@ import json
 import sqlite3
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Tuple
+
+
+class LoadCancelled(Exception):
+    """Raised when a caller-supplied ``cancel_check`` asks a load to stop (W56)."""
+
+from .coarse_coverage import _sweep_cumulative, assembly_tier, assembly_tier_criterion
+
+# Taxa with fewer direct reads than this are not scanned for per-reference coverage (they cannot
+# reach tier A/B on any reference longer than a few hundred bp); their tier is "?".
+MIN_COV_READS = 10
 
 __all__ = [
     "AssemblyCandidate",
@@ -71,10 +86,10 @@ __all__ = [
 # ── Constants ──────────────────────────────────────────────────────────────────
 
 TIER_DESCRIPTIONS: Dict[str, str] = {
-    "A":           "High confidence — reference-mapped assembly viable",
-    "B":           "Partial — worth attempting; partial assembly likely",
-    "C":           "Low coverage — insufficient; pool replicates or lower thresholds",
-    "D":           "De novo viable — very high estimated coverage (rare in aDNA)",
+    "A":           "Assembly candidate — >=80% of reference covered at >=3x",
+    "B":           "Partial — >=80% at >=1x or >=50% at >=3x",
+    "C":           "Low coverage — >=50% at >=1x",
+    "D":           "Not a candidate — <50% of reference covered at >=1x",
     "COMPETITIVE": "Cross-mapping risk — competitive-map multiple references first",
     "?":           "Insufficient data to assess",
 }
@@ -192,6 +207,12 @@ class AssemblyCandidate:
     db_scope_note: str = ""              # e.g. "DB built in organelles mode; nuclear not assessed"
     assembly_notes: str = ""
 
+    # Exact base-level coverage of the primary reference (all direct reads); None = not evaluated
+    cov_ge1: Optional[float] = None      # fraction of reference bases at >= 1x
+    cov_ge3: Optional[float] = None      # fraction of reference bases at >= 3x
+    cov_ref_len: Optional[int] = None    # length of the primary reference (bp)
+    legacy_tier: str = ""                # old read-count/window/stack tier (reference only)
+
 
 # ── Public API ─────────────────────────────────────────────────────────────────
 
@@ -211,8 +232,29 @@ def get_assembly_candidates(
     thresholds: Optional[Dict] = None,
     accession_index_path: Optional[str | Path] = None,
     species_only: bool = False,
+    cancel_check: Optional[Callable[[], bool]] = None,
+    progress_cb: Optional[Callable[[int, int, str], None]] = None,
+    row_cb: Optional[Callable[[List[AssemblyCandidate], str], None]] = None,
+    use_cache: bool = True,
+    cache_info: Optional[Dict] = None,
 ) -> List[AssemblyCandidate]:
     """Compute assembly readiness for all taxa in a .fillet database.
+
+    use_cache           : W59. When the file (or its ``<file>.guicache`` sidecar) carries a valid
+                          precomputed ``assembly_candidates`` table the reference accession and exact
+                          coverage come from it (instant, indexed) instead of scanning read_assignment.
+                          The result is identical to the lazy path.  ``cache_info`` (a dict, optional) is
+                          filled with the cache state (``state``/``where``/``rows``/``reason``).
+    progress_cb         : lazy path only: ``progress_cb(done, total, note)`` after each taxon.
+    row_cb              : lazy path only: ``row_cb(candidates, stage)`` streams rows -- stage
+                          "provisional" (all taxa at once, from the summary table alone) then "refined"
+                          (batches, in descending direct-read order, once the taxon's accession and
+                          coverage are known).  The returned list is still the complete final result.
+
+    cancel_check        : optional callable polled during SQL execution (every ~10k VM
+                          steps) and between stages; when it returns True the load is
+                          interrupted and LoadCancelled is raised (W56: lets a superseded
+                          GUI load stop promptly instead of scanning a multi-GB file).
 
     Parameters
     ----------
@@ -238,6 +280,13 @@ def get_assembly_candidates(
     con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
     con.row_factory = sqlite3.Row
 
+    def _chk() -> None:
+        if cancel_check is not None and cancel_check():
+            raise LoadCancelled()
+
+    if cancel_check is not None:
+        con.set_progress_handler(lambda: 1 if cancel_check() else 0, 10000)
+
     try:
         # Determine sample
         if sample_id is None:
@@ -261,43 +310,84 @@ def get_assembly_candidates(
         # Load accession index if provided
         acc_sizes = _load_accession_sizes(accession_index_path) if accession_index_path else {}
 
-        # Primary reference accession per taxon (most-common best_subject_id among
-        # this taxon's directly-assigned reads) -- see _load_primary_accessions().
-        primary_accs = _load_primary_accessions(con, sample_id)
+        parsed = [(row["taxid"], json.loads(row["metrics_json"])) for row in rows]
+        filters = dict(species_only=species_only, kingdom_filter=kingdom_filter,
+                       genome_type_filter=genome_type_filter, min_tier=min_tier)
 
-        candidates: List[AssemblyCandidate] = []
-        for row in rows:
-            metrics = json.loads(row["metrics_json"])
-            cand = _assess_taxon(
-                taxid=row["taxid"],
-                metrics=metrics,
-                taxon_map=taxon_map,
-                sample_id=sample_id,
-                ref_mode=ref_mode,
-                thr=thr,
-                acc_sizes=acc_sizes,
-                primary_acc=primary_accs.get(row["taxid"]),
-            )
-            if cand is None:
-                continue
-            if species_only and cand.taxon_rank not in SPECIES_OR_BELOW_RANKS:
-                continue
-            if kingdom_filter and cand.kingdom != kingdom_filter:
-                continue
-            if genome_type_filter and cand.genome_type != genome_type_filter:
-                continue
-            if not _passes_min_tier(cand.tier, min_tier):
-                continue
-            candidates.append(cand)
+        # W59: precomputed cache (in the file or its sidecar) -> no read_assignment scan at all.
+        state = None
+        if use_cache:
+            try:
+                from . import gui_cache as _gc
+                state = _gc.cache_state(con, db_path)
+            except Exception:
+                state = None
+        if cache_info is not None:
+            cache_info.clear()
+            cache_info.update(state or {"state": "absent", "where": None, "schema": None, "rows": 0,
+                                        "reason": "cache disabled" if not use_cache else "unavailable"})
+        if state and state.get("state") == "present":
+            from . import gui_cache as _gc
+            prim = _gc.cached_primary_rows(con, state["schema"], sample_id)
+            primary_accs = {t: r["accession"] for t, r in prim.items()}
+            primary_covs = _covs_from_cache_rows(prim, parsed)
+            _chk()
+            return _candidates_for_sample(sample_id, parsed, taxon_map, ref_mode, thr, acc_sizes,
+                                          primary_accs, primary_covs, **filters)
 
-        # Detect competitive mapping groups
-        _detect_competitive(candidates, taxon_map)
+        # Lazy path (no cache): per taxon, descending direct reads, with streaming + progress (W59).
+        # Primary reference accession per taxon (most-common best_subject_id among this taxon's
+        # directly-assigned reads) -- see _load_primary_accessions().
+        def _reads_of(m: Dict) -> int:
+            return int(m.get("direct_weighted_reads", 0) or m.get("direct_hard_reads", 0) or 0)
 
-        # Sort: tier order A < B < C < D < COMPETITIVE < ?, then by direct_reads desc.
-        _tier_order = {"A": 0, "B": 1, "C": 2, "D": 3, "COMPETITIVE": 4, "?": 5}
-        candidates.sort(key=lambda c: (_tier_order.get(c.tier, 6), -c.direct_reads))
+        def _has_stored_cov(m: Dict) -> bool:
+            return m.get("coarse_cov_ge3") is not None and float(m["coarse_cov_ge3"]) >= 0.0
 
-        return candidates
+        taxon_map_ = taxon_map
+        # Streamed rows ignore the min-tier filter (pending rows are tier "?" until their coverage is read;
+        # the receiver applies its own filters) -- the RETURNED list still honours every filter.
+        sfilters = dict(filters, min_tier="?")
+        if row_cb is not None:
+            prov = []
+            for taxid_, metrics in parsed:
+                c = _assess_taxon(taxid=taxid_, metrics=metrics, taxon_map=taxon_map_, sample_id=sample_id,
+                                  ref_mode=ref_mode, thr=thr, acc_sizes=acc_sizes,
+                                  primary_acc=None, primary_cov=None)
+                if c is not None and _passes_filters(c, **sfilters):
+                    prov.append(c)
+            prov.sort(key=lambda c: -c.direct_reads)
+            row_cb(prov, "provisional")
+        order = sorted(parsed, key=lambda tm: -_reads_of(tm[1]))
+        primary_accs: Dict[str, str] = {}
+        primary_covs: Dict[str, Tuple[float, float, int]] = {}
+        batch: List[AssemblyCandidate] = []
+        for i, (taxid_, metrics) in enumerate(order):
+            _chk()
+            acc = _primary_accession_for_taxon(con, sample_id, taxid_)
+            _chk()  # an interrupted query is swallowed as OperationalError inside the loader
+            cov = None
+            if acc:
+                primary_accs[taxid_] = acc
+                if not _has_stored_cov(metrics):
+                    cov = _load_primary_coverage(con, sample_id, {taxid_: acc},
+                                                 {taxid_: _reads_of(metrics)}).get(taxid_)
+                    _chk()
+                    if cov is not None:
+                        primary_covs[taxid_] = cov
+            if row_cb is not None:
+                c = _assess_taxon(taxid=taxid_, metrics=metrics, taxon_map=taxon_map_, sample_id=sample_id,
+                                  ref_mode=ref_mode, thr=thr, acc_sizes=acc_sizes, primary_acc=acc, primary_cov=cov)
+                if c is not None and _passes_filters(c, **sfilters):
+                    batch.append(c)
+                if len(batch) >= 10 or i + 1 == len(order):
+                    if batch:
+                        row_cb(list(batch), "refined")
+                    batch = []
+            if progress_cb is not None:
+                progress_cb(i + 1, len(order), "reading references")
+        return _candidates_for_sample(sample_id, parsed, taxon_map, ref_mode, thr, acc_sizes,
+                                      primary_accs, primary_covs, **filters)
 
     finally:
         con.close()
@@ -341,7 +431,13 @@ def get_lineage_assembly_stats(
         ref_mode = _get_ref_mode(con)
         taxon_map = _load_taxon_map(con)
         acc_sizes = _load_accession_sizes(accession_index_path) if accession_index_path else {}
-        primary_accs = _load_primary_accessions(con, sample_id)
+        # W59: per-taxon lookups only (cache when present, else indexed per-taxon queries) -- never a
+        # whole-sample scan just to expand one row.
+        try:
+            from . import gui_cache as _gc
+            _state = _gc.cache_state(con, db_path)
+        except Exception:
+            _state = {"state": "absent"}
 
         result: Dict[str, Optional[AssemblyCandidate]] = {"genus": None, "family": None}
         ancestor_taxids = {
@@ -358,10 +454,20 @@ def get_lineage_assembly_stats(
             if row is None:
                 continue
             metrics = json.loads(row["metrics_json"])
+            if _state.get("state") == "present":
+                _prow = _gc.cached_primary_rows(con, _state["schema"], sample_id, taxids=[atid])
+                _acc = _prow[atid]["accession"] if atid in _prow else None
+                _cov = _covs_from_cache_rows(_prow, [(atid, metrics)]).get(atid)
+            else:
+                _acc = _primary_accession_for_taxon(con, sample_id, atid)
+                _cov = _load_primary_coverage(
+                    con, sample_id, {atid: _acc} if _acc else {},
+                    {atid: int(metrics.get("direct_weighted_reads", 0)
+                               or metrics.get("direct_hard_reads", 0) or 0)}).get(atid)
             cand = _assess_taxon(
                 taxid=atid, metrics=metrics, taxon_map=taxon_map, sample_id=sample_id,
                 ref_mode=ref_mode, thr=thr, acc_sizes=acc_sizes,
-                primary_acc=primary_accs.get(atid),
+                primary_acc=_acc, primary_cov=_cov,
             )
             result[level] = cand
         return result
@@ -400,7 +506,32 @@ def _primary_accessions_from_assignments(assignments) -> Dict[str, str]:
         acc = getattr(a, "best_subject_id", "") or ""
         if acc:
             counts.setdefault(a.assigned_taxid, Counter())[acc] += 1
-    return {taxid: ctr.most_common(1)[0][0] for taxid, ctr in counts.items() if ctr}
+    return {taxid: _pick_primary(ctr) for taxid, ctr in counts.items() if ctr}
+
+
+def _coverage_from_assignments(assignments, primary_accs: Dict[str, str]
+                               ) -> Dict[str, Tuple[float, float, int]]:
+    """In-memory equivalent of _load_primary_coverage(): exact >=1x/>=3x fractions of each
+    taxon's primary reference from ALL its directly-assigned reads."""
+    ivs: Dict[str, list] = {}
+    slens: Dict[str, int] = {}
+    for a in assignments:
+        t = a.assigned_taxid
+        if not t or t == "0" or primary_accs.get(t) != getattr(a, "best_subject_id", None):
+            continue
+        s0, s1, sl = a.best_sstart, a.best_send, a.best_slen
+        if s0 is None or s1 is None or not sl:
+            continue
+        ivs.setdefault(t, []).append((min(int(s0), int(s1)), max(int(s0), int(s1))))
+        slens[t] = max(slens.get(t, 0), int(sl))
+    out = {}
+    for t, v in ivs.items():
+        if len(v) < MIN_COV_READS:
+            continue
+        cov = _coverage_from_intervals(v, slens[t])
+        if cov is not None:
+            out[t] = cov
+    return out
 
 
 def assess_candidates_from_summaries(
@@ -432,6 +563,7 @@ def assess_candidates_from_summaries(
     thr = _merge_thresholds(thresholds)
     taxon_map = _LiveTaxonomyAdapter(taxonomy)
     primary_accs = _primary_accessions_from_assignments(assignments) if assignments else {}
+    primary_covs = _coverage_from_assignments(assignments, primary_accs) if assignments else {}
 
     candidates: List[AssemblyCandidate] = []
     for s in summaries:
@@ -445,6 +577,7 @@ def assess_candidates_from_summaries(
             thr=thr,
             acc_sizes={},
             primary_acc=primary_accs.get(s.taxid),
+            primary_cov=primary_covs.get(s.taxid),
         )
         if cand is None:
             continue
@@ -474,6 +607,7 @@ def format_candidates_table(
             "tier", "direct_reads", "est_mappable_reads", "est_depth_x",
             "est_breadth_pct", "n_covered_windows", "stack_concentration",
             "composite_authenticity", "primary_accession",
+            "frac_ref_ge1x", "frac_ref_ge3x", "ref_len_bp", "legacy_tier",
             "alt_accessions", "sibling_alternatives",
             "competitive_flag", "db_scope_note", "assembly_notes", "tier_reason",
         ]
@@ -486,6 +620,9 @@ def format_candidates_table(
                 c.n_covered_windows, f"{c.stack_concentration:.3f}",
                 f"{c.composite_authenticity:.3f}",
                 c.primary_accession or "",
+                "" if c.cov_ge1 is None else f"{c.cov_ge1:.4f}",
+                "" if c.cov_ge3 is None else f"{c.cov_ge3:.4f}",
+                c.cov_ref_len or "", c.legacy_tier,
                 ";".join(c.alt_accessions),
                 ";".join(f"{s.taxon_name}({s.direct_reads}r)" for s in c.sibling_alternatives),
                 "YES" if c.competitive_flag else "",
@@ -503,7 +640,7 @@ def format_candidates_table(
     n_d = sum(1 for c in candidates if c.tier == "D")
     n_comp = sum(1 for c in candidates if c.competitive_flag)
     lines.append("║" + f"  Assembly Readiness — {sid}".ljust(W) + "║")
-    lines.append("║" + f"  Tier A: {n_a}  |  Tier B: {n_b}  |  De novo: {n_d}  |  Competitive: {n_comp}".ljust(W) + "║")
+    lines.append("║" + f"  Tier A: {n_a}  |  Tier B: {n_b}  |  Tier D: {n_d}  |  Competitive: {n_comp}".ljust(W) + "║")
     lines.append("╠" + "═" * W + "╣")
     hdr = (f"  {'Taxon':<30}  {'Type':<10}  {'Tier':<5}  {'Reads':>8}  "
            f"{'Est depth':>10}  {'Breadth%':>8}  {'Primary ref':<20}  {'Notes'}")
@@ -655,7 +792,52 @@ def _load_primary_accessions(con: sqlite3.Connection, sample_id: str) -> Dict[st
     except sqlite3.OperationalError:
         return {}
 
-    return {taxid: ctr.most_common(1)[0][0] for taxid, ctr in counts.items() if ctr}
+    return {taxid: _pick_primary(ctr) for taxid, ctr in counts.items() if ctr}
+
+
+def _coverage_from_intervals(ivs, slen) -> Optional[Tuple[float, float, int]]:
+    """(frac >=1x, frac >=3x, slen) from 1-based inclusive intervals of one reference."""
+    if not ivs or not slen or slen <= 0:
+        return None
+    cum = _sweep_cumulative(ivs, int(slen), (1, 3))
+    return (cum[1], cum[3], int(slen))
+
+
+def _load_primary_coverage(con: sqlite3.Connection, sample_id: str,
+                           primary_accs: Dict[str, str],
+                           reads_by_taxid: Dict[str, int]) -> Dict[str, Tuple[float, float, int]]:
+    """{taxid: (frac>=1x, frac>=3x, ref_len)} for each taxon's primary reference, from ALL of the
+    taxon's directly-assigned reads (best_sstart/best_send/best_slen live in payload_json; one
+    indexed per-taxon query, only for taxa with >= MIN_COV_READS direct reads)."""
+    import json as _json
+
+    out: Dict[str, Tuple[float, float, int]] = {}
+    for taxid, acc in primary_accs.items():
+        if reads_by_taxid.get(taxid, 0) < MIN_COV_READS:
+            continue
+        ivs = []
+        slen = 0
+        try:
+            for (pj,) in con.execute(
+                    "SELECT payload_json FROM read_assignment WHERE assigned_taxid=? AND +sample_id=?",
+                    (taxid, sample_id)):
+                try:
+                    p = _json.loads(pj or "{}")
+                except (_json.JSONDecodeError, TypeError):
+                    continue
+                if p.get("best_subject_id") != acc:
+                    continue
+                a, b, sl = p.get("best_sstart"), p.get("best_send"), p.get("best_slen")
+                if a is None or b is None or not sl:
+                    continue
+                ivs.append((min(int(a), int(b)), max(int(a), int(b))))
+                slen = max(slen, int(sl))
+        except sqlite3.OperationalError:
+            return out
+        cov = _coverage_from_intervals(ivs, slen)
+        if cov is not None:
+            out[taxid] = cov
+    return out
 
 
 def _kingdom_from_taxon_map(taxid: str, taxon_map: Dict) -> str:
@@ -747,6 +929,7 @@ def _assess_taxon(
     thr: Dict,
     acc_sizes: Dict[str, int],
     primary_acc: Optional[str] = None,
+    primary_cov: Optional[Tuple[float, float, int]] = None,
 ) -> Optional[AssemblyCandidate]:
     """Build an AssemblyCandidate for a single taxon, or None if excluded."""
     # NOTE: the fallback must be direct_hard_reads, NOT hard_reads --
@@ -822,9 +1005,27 @@ def _assess_taxon(
     # Tier
     gt = genome_type
     gt_thr = thr.get(gt, thr.get("mito", DEFAULT_THRESHOLDS["mito"]))
-    tier, tier_reason = _assign_tier(
+    legacy_tier, legacy_reason = _assign_tier(
         direct_reads, n_windows, stk, est_depth, est_breadth_pct, gt_thr
     )
+    # Tier proper = exact coverage of the primary reference (owner criterion: A = >=80% of the
+    # reference at >=3x).  Never defaults to A: without coverage data it is "?".
+    cov_ge1 = cov_ge3 = cov_len = None
+    if ((metrics.get("coarse_cov_ge3") is not None)
+            and float(metrics.get("coarse_cov_ge3")) >= 0.0
+            and int(metrics.get("coarse_ref_len", 0) or 0) > 0):
+        # stored all-reads fractions (relic_lca patch W12): no payload scan needed
+        primary_cov = (float(metrics.get("coarse_cov_ge1", 0.0)), float(metrics["coarse_cov_ge3"]),
+                       int(metrics["coarse_ref_len"]))
+    if primary_cov is not None:
+        cov_ge1, cov_ge3, cov_len = primary_cov
+        tier = assembly_tier(cov_ge1, cov_ge3)
+        tier_reason = (f"{cov_ge3 * 100:.1f}% of reference at >=3x, {cov_ge1 * 100:.1f}% at >=1x "
+                       f"({cov_len:,} bp, all direct reads) -- {assembly_tier_criterion(tier)}")
+    else:
+        tier = "?"
+        tier_reason = (f"per-reference coverage not evaluated (fewer than {MIN_COV_READS} direct "
+                       f"reads, or no alignment coordinates)")
 
     scope_note = _db_scope_note(genome_type, ref_mode)
 
@@ -851,6 +1052,10 @@ def _assess_taxon(
         primary_accession=primary_acc,
         primary_accession_name=None,
         db_scope_note=scope_note,
+        cov_ge1=cov_ge1,
+        cov_ge3=cov_ge3,
+        cov_ref_len=cov_len,
+        legacy_tier=legacy_tier,
     )
 
 
@@ -985,3 +1190,104 @@ def _merge_thresholds(user_thr: Optional[Dict]) -> Dict:
         else:
             merged[gt] = overrides
     return merged
+
+
+# ── W59 helpers: shared candidate assembly, cache adapters, per-taxon lookups ──────────
+
+def _pick_primary(counts: Dict[str, int]) -> Optional[str]:
+    """Most frequent accession; ties -> smallest accession string (deterministic; the pre-W59 tie rule was
+    scan order, i.e. arbitrary).  Same rule as gui_cache.pick_primary."""
+    if not counts:
+        return None
+    return sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))[0][0]
+
+
+def _passes_filters(cand: AssemblyCandidate, species_only: bool = False, kingdom_filter: Optional[str] = None,
+                    genome_type_filter: Optional[str] = None, min_tier: str = "B") -> bool:
+    if species_only and cand.taxon_rank not in SPECIES_OR_BELOW_RANKS:
+        return False
+    if kingdom_filter and cand.kingdom != kingdom_filter:
+        return False
+    if genome_type_filter and cand.genome_type != genome_type_filter:
+        return False
+    return _passes_min_tier(cand.tier, min_tier)
+
+
+def _candidates_for_sample(sample_id: str, parsed: List[Tuple[str, Dict]], taxon_map: Dict, ref_mode: str,
+                           thr: Dict, acc_sizes: Dict[str, int], primary_accs: Dict[str, str],
+                           primary_covs: Dict[str, Tuple[float, float, int]], **filters) -> List[AssemblyCandidate]:
+    """Assess every summary row, filter, flag competitive groups, sort -- the shared tail of
+    get_assembly_candidates (lazy and cached paths) and of the cache builder."""
+    candidates: List[AssemblyCandidate] = []
+    for taxid_, metrics in parsed:
+        cand = _assess_taxon(
+            taxid=taxid_, metrics=metrics, taxon_map=taxon_map, sample_id=sample_id, ref_mode=ref_mode,
+            thr=thr, acc_sizes=acc_sizes, primary_acc=primary_accs.get(taxid_),
+            primary_cov=primary_covs.get(taxid_),
+        )
+        if cand is None or not _passes_filters(cand, **filters):
+            continue
+        candidates.append(cand)
+    # Detect competitive mapping groups
+    _detect_competitive(candidates, taxon_map)
+    # Sort: tier order A < B < C < D < COMPETITIVE < ?, then by direct_reads desc.
+    _tier_order = {"A": 0, "B": 1, "C": 2, "D": 3, "COMPETITIVE": 4, "?": 5}
+    candidates.sort(key=lambda c: (_tier_order.get(c.tier, 6), -c.direct_reads))
+    return candidates
+
+
+def _covs_from_cache_rows(prim: Dict[str, Dict], parsed: List[Tuple[str, Dict]]
+                          ) -> Dict[str, Tuple[float, float, int]]:
+    """{taxid: (frac>=1x, frac>=3x, ref_len)} from cached primary rows, with the live gate (taxon
+    direct reads >= MIN_COV_READS) so the result equals _load_primary_coverage."""
+    out: Dict[str, Tuple[float, float, int]] = {}
+    for taxid, m in parsed:
+        r = prim.get(taxid)
+        if not r or not r.get("ref_len") or r.get("bases_ge1x") is None:
+            continue
+        if int(m.get("direct_weighted_reads", 0) or m.get("direct_hard_reads", 0) or 0) < MIN_COV_READS:
+            continue
+        out[taxid] = (r["breadth_1x"], r["breadth_3x"], int(r["ref_len"]))
+    return out
+
+
+def _primary_accession_for_taxon(con: sqlite3.Connection, sample_id: str, taxid: str) -> Optional[str]:
+    """Primary accession of ONE taxon (indexed by assigned_taxid) -- the per-taxon form of
+    _load_primary_accessions, so a lookup never has to scan the whole sample."""
+    try:
+        cols = {r[1] for r in con.execute("PRAGMA table_info(read_assignment)").fetchall()}
+        counts: Dict[str, int] = {}
+        if "best_subject_id" in cols:
+            for acc, n in con.execute(
+                    "SELECT best_subject_id, COUNT(*) FROM read_assignment WHERE assigned_taxid=? AND +sample_id=? "
+                    "AND best_subject_id IS NOT NULL AND best_subject_id != '' GROUP BY best_subject_id",
+                    (taxid, sample_id)):
+                counts[acc] = n
+        else:
+            for (pj,) in con.execute("SELECT payload_json FROM read_assignment WHERE assigned_taxid=? AND +sample_id=?",
+                                     (taxid, sample_id)):
+                try:
+                    acc = json.loads(pj or "{}").get("best_subject_id")
+                except (json.JSONDecodeError, TypeError):
+                    continue
+                if acc:
+                    counts[acc] = counts.get(acc, 0) + 1
+    except sqlite3.OperationalError:
+        return None
+    return _pick_primary(counts)
+
+
+def assembly_cache_status(db_path: str | Path) -> Dict:
+    """State of the precomputed assembly cache for a .fillet: {'state': present|absent|stale|partial,
+    'where': main|sidecar|None, 'rows': int, 'reason': str}.  Cheap (opens the file read-only,
+    reads two tiny tables / one fingerprint query)."""
+    from . import gui_cache as _gc
+    db_path = Path(db_path)
+    if not db_path.exists():
+        raise FileNotFoundError(f"Database not found: {db_path}")
+    con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    try:
+        st = _gc.cache_state(con, db_path)
+    finally:
+        con.close()
+    return {k: st.get(k) for k in ("state", "where", "rows", "reason")}

@@ -32,13 +32,19 @@ def _run_sample(outdir: Path, nodes: str, sid: str, reads, defer=False):
     from fillet.metagenome import run_metagenome_pipeline
 
     maf, fasta = _inputs(outdir.parent / "inputs", sid, reads)
+    # w16: read2tax/lineage hold FINAL calls, so the fixture taxon must survive
+    # the default min_direct_reads_for_output=5 gate (else every read is filtered).
+    cfg = outdir.parent / "min1.toml"
+    cfg.write_text("[summary]\nmin_direct_reads_for_output = 1\n"
+                   "max_stack_concentration_filter_eukaryotes = 1.01\n"
+                   "windows_rank_promote_threshold = 0.0\n", encoding="utf-8")
     log = io.StringIO()
     with contextlib.redirect_stdout(log), contextlib.redirect_stderr(log):
         run_metagenome_pipeline(
             query=str(fasta), sample_id=sid, outdir=outdir, nodes_path=nodes,
             names_path=str(Path(nodes).parent / "names.dmp"), last_db_prefix="/db/nt",
             from_stage="classify", maf_path=str(maf), threads=1, verbose=False,
-            defer_combined_exports=defer,
+            defer_combined_exports=defer, config=str(cfg),
         )
     return log.getvalue()
 
@@ -59,11 +65,16 @@ def test_pipeline_runs_sharing_a_folder_keep_per_sample_exports_and_combine_them
     _run_sample(run, nodes, "S2", ["b1", "b2"])
     for sid in ("S1", "S2"):
         for name in EXPORTS:
-            assert (run / "Analyses" / sid / name).exists(), (sid, name)
+            # w16: read2tax / lineage counts are FINAL calls, sample-prefixed per sample.
+            per_sample = {"fillet_read2tax.tsv": f"{sid}.read2tax.tsv",
+                          "fillet_lineage_counts.tsv": f"{sid}.lineage_counts.tsv"}.get(name, name)
+            assert (run / "Analyses" / sid / per_sample).exists(), (sid, name)
+        assert (run / "Analyses" / sid / f"{sid}.FINAL_read_classifications.tsv").exists()
+        assert (run / "Analyses" / sid / f"{sid}.final_classifications.tsv").exists()  # legacy copy
     for name in EXPORTS:
         assert (run / name).exists(), name
     assert _read2tax_samples(run / "fillet_read2tax.tsv") == {"S1": 3, "S2": 2}
-    assert _read2tax_samples(run / "Analyses" / "S1" / "fillet_read2tax.tsv") == {"S1": 3}
+    assert _read2tax_samples(run / "Analyses" / "S1" / "S1.read2tax.tsv") == {"S1": 3}
     megan = (run / "fillet_megan_counts.tsv").read_text(encoding="utf-8").splitlines()[0].split("\t")
     assert megan[3:] == ["S1", "S2"]
 
@@ -127,7 +138,7 @@ def test_plain_classify_keeps_its_flat_layout(tmp_path):
         rc = main([
             "classify", "--input", str(maf), "--sample-id", "S1", "--nodes", nodes,
             "--names", str(Path(nodes).parent / "names.dmp"), "--outdir", str(out),
-            "--prefix", "S1", "--no-viewer",
+            "--prefix", "S1", "--no-viewer", "--min-direct-reads", "1",
         ])
     assert rc == 0
     # The MEGAN matrix is only written once some taxon survives filtering.

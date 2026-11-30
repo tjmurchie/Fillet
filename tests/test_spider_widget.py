@@ -45,7 +45,8 @@ class TestReadsSpokeNoCumulativeFallback:
             "by_sample": {},
         }
         values = metrics_to_values(metrics)
-        assert values[READS_INDEX] == 0.0
+        import math
+        assert math.isnan(values[READS_INDEX])   # N/A (fix round 1), still never maxed out
 
     def test_real_direct_reads_still_produce_a_nonzero_spoke(self):
         metrics = {

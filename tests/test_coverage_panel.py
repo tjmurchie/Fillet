@@ -192,8 +192,9 @@ class TestScoreBadgeUsesFullSubjectSetNotJustTop10:
         panel._taxon_name = "TestTaxon"
         panel._on_loaded(self._build_cov())
         badge_text = panel._score_badge.text()
-        assert badge_text.startswith("Score ")
-        score = float(badge_text.split(" ")[1])
+        assert badge_text.startswith("Cov. score ")      # W69 relabel
+        assert "(loaded reads)" in badge_text
+        score = float(badge_text.split(" ")[2])
         # A top-10-only score would be ~1.0 (all 10 displayed subjects are
         # the fully-covered "good" ones) -- the true score across all 15
         # subjects (10 good + 5 nearly-uncovered "bad") must be measurably
@@ -330,5 +331,32 @@ class TestExportPngReportsFailure:
         try:
             panel._export_png()
             assert warnings, "expected a warning dialog when the PNG export fails"
+        finally:
+            panel.deleteLater()
+
+
+class TestCoverageTabUsesTheFilesRecordedSettings:
+    """The Coverage tab's spoke value follows the opened file's SpokeContext (as the spider chart does)."""
+
+    def test_old_file_shows_the_raw_value_new_file_the_adjusted_one(self):
+        from fillet import authenticity_spokes as S
+        from fillet import evidence_tier as E
+        from fillet.gui.coverage_panel import CoveragePanel, _spoke_coverage_value
+        m = {"rank": "species", "flags": "", "stack_excess_score": 44.19, "mean_windows_per_ref": 17.39,
+             "coverage_terms_available": True, "coarse_terms_available": True, "windows_ratio": 0.4144,
+             "coarse_breadth_200": 0.89, "coarse_expected_200": 1.0, "coarse_max_gap_200": 0.015,
+             "coarse_n_reads": 27016, "best_reference_breadth": 0.6793, "stack_concentration": 0.0249,
+             "evidence_reads": 27016, "coverage_gini": 0.9452, "gini_occupied": 0.6711}
+        old_ctx = S.make_context(gate_params={"authenticity_tier_scheme": "c6", "authenticity_c6_min_identity": "0.7"})
+        new_ctx = S.make_context(gate_params=E.tier_params_for_record({}))
+        raw = S._coverage_value(m)
+        assert _spoke_coverage_value(m, old_ctx) == pytest.approx(raw)
+        assert _spoke_coverage_value(m, new_ctx) == pytest.approx(S.coverage_display_value(m, new_ctx))
+        assert _spoke_coverage_value(m, new_ctx) < raw
+        panel = CoveragePanel()
+        try:
+            assert panel._spoke_ctx is None
+            panel.set_spoke_context(old_ctx)
+            assert panel._spoke_ctx is old_ctx
         finally:
             panel.deleteLater()

@@ -223,11 +223,11 @@ def test_fate_labels_has_no_dead_with_alignments_or_novel_reads_entries():
     (both real display sites -- format_fate_table()'s "NOVEL / UNKNOWN" line
     and read_fate_panel.py -- read totals["novel"] directly and hardcode
     their own literal label instead of looking anything up in FATE_LABELS).
-    The vocabulary should only contain the 17 fate keys some code path
+    The vocabulary should only contain the 18 fate keys some code path
     actually produces or consumes."""
     assert "with_alignments" not in FATE_LABELS
     assert "novel_reads" not in FATE_LABELS
-    assert len(FATE_LABELS) == 17
+    assert len(FATE_LABELS) == 18  # +assigned_rolled_up (ledger final_fate alias of excluded_by_filter)
 
 
 def test_fate_labels_covers_every_status_to_fate_output():
@@ -1565,14 +1565,137 @@ def test_kingdom_animals():
 # assembly_readiness: get_assembly_candidates
 # ──────────────────────────────────────────────────────────────
 
-def test_get_candidates_basic(db_path):
-    candidates = get_assembly_candidates(db_path, min_tier="C")
+# W15 (2026-11-26): since the assembly tier was redefined (W12) the tier is the EXACT base-level depth of the
+# primary reference: A = >=80% of bases at >=3x; B = >=80% at >=1x or >=50% at >=3x (not A); C = >=50% at >=1x
+# (not A/B); D = below that; '?' when the taxon has < 10 direct reads or no alignment coordinates. The fixture
+# below carries real alignment coordinates (payload_json best_subject_id/best_sstart/best_send/best_slen) so each
+# tier is exercised for real; the expected tier is derived here from a brute-force per-base depth array.
+
+_COV_SLEN = 1000
+_COV_READ = 50
+
+
+def _depth_fracs(intervals, slen=_COV_SLEN):
+    """(frac >=1x, frac >=3x) by brute force per-base depth (independent of the code under test)."""
+    depth = [0] * (slen + 1)
+    for a, b in intervals:
+        for p in range(a, b + 1):
+            depth[p] += 1
+    return (sum(1 for p in range(1, slen + 1) if depth[p] >= 1) / slen,
+            sum(1 for p in range(1, slen + 1) if depth[p] >= 3) / slen)
+
+
+def _tiled(step, n, read=_COV_READ, offset=1):
+    return [(offset + i * step, offset + i * step + read - 1) for i in range(n)]
+
+
+# taxid -> (name, parent, intervals, expected tier)
+_COV_TAXA = {
+    "562":  ("Escherichia coli",     "561",  _tiled(10, 96),  "A"),   # ~5x everywhere (>=3x over ~96%)
+    "9901": ("Bison bison",          "9904", _tiled(50, 20),  "B"),   # 100% at 1x, 0% at 3x
+    "9902": ("Bison priscus",        "9904", _tiled(50, 12),  "C"),   # 60% at 1x
+    "9903": ("Bison latifrons",      "9904", _tiled(0, 10),   "D"),   # all 10 reads on the same 50 bp: 5% at 1x
+}
+
+
+def _make_coverage_db(path: str) -> None:
+    assignments = []
+    k = 0
+    for taxid, (name, _parent, ivs, _tier) in _COV_TAXA.items():
+        for a, b in ivs:
+            k += 1
+            payload = json.dumps({"best_subject_id": f"ACC_{taxid}", "best_sstart": a, "best_send": b,
+                                  "best_slen": _COV_SLEN})
+            assignments.append((f"k{k}", f"r{k}", "S1", taxid, name, "species", 0.95, 0.1, "assigned", "ok",
+                                50, None, payload))
+    # '?' (a): 5 direct reads WITH coordinates (< 10 reads);  '?' (b): 12 direct reads WITHOUT coordinates
+    for i in range(5):
+        k += 1
+        assignments.append((f"k{k}", f"r{k}", "S1", "9905", "Bison antiquus", "species", 0.9, 0.1, "assigned", "ok", 50,
+                            None, json.dumps({"best_subject_id": "ACC_9905", "best_sstart": 1 + 50 * i,
+                                              "best_send": 50 + 50 * i, "best_slen": _COV_SLEN})))
+    for i in range(12):
+        k += 1
+        assignments.append((f"k{k}", f"r{k}", "S1", "9906", "Bison occidentalis", "species", 0.9, 0.1, "assigned",
+                            "ok", 50, None, "{}"))
+    _make_fillet_db(path, assignments=assignments)
+    con = sqlite3.connect(path)
+    for taxid, name in (("9902", "Bison priscus"), ("9903", "Bison latifrons"), ("9905", "Bison antiquus"),
+                        ("9906", "Bison occidentalis")):
+        con.execute("INSERT INTO taxon VALUES (?,?,?,?)", (taxid, "9904", name, "species"))
+    reads = {"562": 96, "9901": 20, "9902": 12, "9903": 10, "9905": 5, "9906": 12}
+    for taxid, n in reads.items():
+        m = json.dumps({"direct_weighted_reads": n, "n_covered_windows": 20, "mean_windows_per_ref": 20.0,
+                        "stack_concentration": 0.1, "composite_authenticity": 0.7,
+                        "direct_conflicted_fraction": 0.05})
+        con.execute("INSERT OR REPLACE INTO summary VALUES (?, 'S1', ?, '')", (taxid, m))
+    con.commit()
+    con.close()
+
+
+@pytest.fixture
+def cov_db_path(tmp_path):
+    p = tmp_path / "cov.fillet"
+    _make_coverage_db(str(p))
+    return str(p)
+
+
+def test_coverage_fixture_really_exercises_the_documented_thresholds():
+    """The fixture's expected tiers follow from the brute-force depth fractions and the stated cut-offs."""
+    for taxid, (_n, _p, ivs, tier) in _COV_TAXA.items():
+        f1, f3 = _depth_fracs(ivs)
+        if tier == "A":
+            assert f3 >= 0.80
+        elif tier == "B":
+            assert (f1 >= 0.80 or f3 >= 0.50) and f3 < 0.80
+        elif tier == "C":
+            assert f1 >= 0.50 and f1 < 0.80 and f3 < 0.50
+        else:
+            assert f1 < 0.50
+
+
+def test_assembly_tiers_A_B_C_D_and_unknown_are_each_assigned(cov_db_path):
+    cands = get_assembly_candidates(cov_db_path, min_tier="?")
+    by_id = {c.taxon_id: c for c in cands}
+    for taxid, (_n, _p, ivs, tier) in _COV_TAXA.items():
+        c = by_id[taxid]
+        assert c.tier == tier, (taxid, c.tier, c.tier_reason)
+        f1, f3 = _depth_fracs(ivs)
+        assert c.cov_ge1 == pytest.approx(f1, abs=1e-9) and c.cov_ge3 == pytest.approx(f3, abs=1e-9)
+        assert c.cov_ref_len == _COV_SLEN
+    assert by_id["9905"].tier == "?"      # only 5 direct reads: below the 10-read minimum
+    assert by_id["9906"].tier == "?"      # 12 direct reads but no alignment coordinates
+    assert by_id["9905"].cov_ge3 is None and by_id["9906"].cov_ge3 is None
+    # ordered A < B < C < D < ?
+    order = [c.tier for c in cands]
+    assert order == sorted(order, key=lambda t: {"A": 0, "B": 1, "C": 2, "D": 3, "COMPETITIVE": 4, "?": 5}[t])
+
+
+@pytest.mark.parametrize("min_tier,expected", [("A", {"A"}), ("B", {"A", "B"}), ("C", {"A", "B", "C"}),
+                                               ("D", {"A", "B", "C", "D"}), ("?", {"A", "B", "C", "D", "?"})])
+def test_assembly_min_tier_filter_with_coverage(cov_db_path, min_tier, expected):
+    got = {c.tier for c in get_assembly_candidates(cov_db_path, min_tier=min_tier)}
+    assert got == expected
+
+
+def test_assembly_tier_boundaries_exact():
+    """The pure tier function at the exact documented cut-offs (>=, not >)."""
+    from fillet.coarse_coverage import assembly_tier
+    assert assembly_tier(1.0, 0.80) == "A" and assembly_tier(1.0, 0.7999) == "B"
+    assert assembly_tier(0.80, 0.0) == "B" and assembly_tier(0.7999, 0.50) == "B" and assembly_tier(0.7999, 0.4999) == "C"
+    assert assembly_tier(0.50, 0.0) == "C" and assembly_tier(0.4999, 0.0) == "D"
+    assert assembly_tier(None, None) == "?" and assembly_tier(0.9, None) == "?"
+
+
+def test_get_candidates_basic(cov_db_path):
+    candidates = get_assembly_candidates(cov_db_path, min_tier="C")
     assert len(candidates) >= 1
-    # E.coli has 250 reads, 35 windows → should be Tier A for bacteria
+    # E. coli: 96 coordinate-bearing reads on one 1 kb reference, ~5x over >90% of it -> Tier A (bacteria)
     ecoli = next((c for c in candidates if "coli" in c.taxon_name.lower()), None)
     assert ecoli is not None
-    assert ecoli.tier in ("A", "B", "D")
+    assert ecoli.tier == "A"
     assert ecoli.genome_type == "bacteria"
+    assert ecoli.primary_accession == "ACC_562"
 
 def test_get_candidates_kingdom_filter(db_path):
     animals = get_assembly_candidates(db_path, kingdom_filter="animals", min_tier="C")
@@ -1665,19 +1788,19 @@ def test_assess_taxon_est_breadth_pct_unchanged_for_default_single_reference():
 # assembly_readiness: format_candidates_table
 # ──────────────────────────────────────────────────────────────
 
-def test_format_candidates_table(db_path):
-    candidates = get_assembly_candidates(db_path, min_tier="C")
+def test_format_candidates_table(cov_db_path):
+    candidates = get_assembly_candidates(cov_db_path, min_tier="C")
     assert len(candidates) > 0
     out = format_candidates_table(candidates, fmt="table")
     assert "Assembly Readiness" in out
     assert "Tier" in out
 
-def test_format_candidates_tsv(db_path):
-    candidates = get_assembly_candidates(db_path, min_tier="C")
+def test_format_candidates_tsv(cov_db_path):
+    candidates = get_assembly_candidates(cov_db_path, min_tier="C")
     out = format_candidates_table(candidates, fmt="tsv")
     lines = out.strip().split("\n")
     assert lines[0].startswith("sample_id")
-    assert len(lines) >= 2
+    assert len(lines) == 1 + len(candidates) and len(candidates) == 3     # A, B, C taxa
 
 def test_format_candidates_json(db_path):
     candidates = get_assembly_candidates(db_path, min_tier="C")
@@ -1696,10 +1819,10 @@ def test_cli_assembly_candidates(db_path):
     rc = main(["assembly-candidates", db_path, "--min-tier", "C"])
     assert rc == 0
 
-def test_cli_assembly_candidates_tsv(db_path, tmp_path):
+def test_cli_assembly_candidates_tsv(cov_db_path, tmp_path):
     from fillet.cli import main
     out = str(tmp_path / "out.tsv")
-    rc = main(["assembly-candidates", db_path, "--format", "tsv", "--output", out])
+    rc = main(["assembly-candidates", cov_db_path, "--format", "tsv", "--output", out])
     assert rc == 0
     assert Path(out).exists()
     content = Path(out).read_text()
@@ -1738,7 +1861,7 @@ def test_assembly_panel_module_constants():
     import sys
     # Import without instantiating Qt widgets
     spec = importlib.util.spec_from_file_location(
-        "assembly_panel",
+        "fillet.gui.assembly_panel",   # W44: panels use relative imports now
         Path(__file__).parent.parent / "src" / "fillet" / "gui" / "assembly_panel.py"
     )
     mod = importlib.util.module_from_spec(spec)
@@ -1755,7 +1878,7 @@ def test_read_fate_panel_module_constants():
     """Read fate panel module loads and exposes expected fate color constants."""
     import importlib.util
     spec = importlib.util.spec_from_file_location(
-        "read_fate_panel",
+        "fillet.gui.read_fate_panel",   # W44
         Path(__file__).parent.parent / "src" / "fillet" / "gui" / "read_fate_panel.py"
     )
     mod = importlib.util.module_from_spec(spec)
@@ -1775,7 +1898,7 @@ def test_assembly_panel_set_db_path_interface():
     import inspect
     import importlib.util
     spec = importlib.util.spec_from_file_location(
-        "assembly_panel",
+        "fillet.gui.assembly_panel",   # W44: panels use relative imports now
         Path(__file__).parent.parent / "src" / "fillet" / "gui" / "assembly_panel.py"
     )
     mod = importlib.util.module_from_spec(spec)
@@ -1791,7 +1914,7 @@ def test_read_fate_panel_set_db_path_interface():
     import inspect
     import importlib.util
     spec = importlib.util.spec_from_file_location(
-        "read_fate_panel",
+        "fillet.gui.read_fate_panel",   # W44
         Path(__file__).parent.parent / "src" / "fillet" / "gui" / "read_fate_panel.py"
     )
     mod = importlib.util.module_from_spec(spec)
@@ -1807,7 +1930,7 @@ def test_analysis_panel_set_db_path_interface():
     import inspect
     import importlib.util
     spec = importlib.util.spec_from_file_location(
-        "analysis_panel",
+        "fillet.gui.analysis_panel",   # W44
         Path(__file__).parent.parent / "src" / "fillet" / "gui" / "analysis_panel.py"
     )
     mod = importlib.util.module_from_spec(spec)

@@ -1,6 +1,6 @@
 # Fillet Installation Guide
 
-**Package**: `fillet` v1.0.0 (see `pyproject.toml`)  
+**Package**: `fillet` v1.1.0 (see `pyproject.toml`)  
 **Python**: 3.10+ (3.11 recommended)  
 **Platforms**: 64-bit Linux, macOS (Linux strongly recommended for full tool support)
 
@@ -103,10 +103,22 @@ pip install -e ".[gui]"
 > display" error. An already-open SSH session started without `-X` can't be upgraded in place;
 > reconnect with the flag set.
 
+> **The repository includes a 65 MB database.** `src/fillet/data/palaeo_db/builtin_palaeo.sqlite`
+> (with `fillet_manifest.json`) is the built-in Quaternary palaeo-occurrence database that
+> Fillet's ecological plausibility check uses for samples older than 500 years (a taxon with
+> fossil records near the site is plausible; one known only from distant regions is flagged).
+> It is tracked in git and packaged in the wheel, so a normal clone or `pip install` has it. If
+> it is missing, Fillet logs a WARNING, and the run README / `00_RUN_INFO.json` / `VERIFY.txt`
+> say that palaeo plausibility is unavailable; re-clone or copy the file back into place (or
+> set `FILLET_PALAEO_DB` to a copy).
+
 ### GUI Dependencies
 
-The GUI requires `PyQt5` on most Linux servers. `PyQt6` conflicts with system harfbuzz/freetype
-on RHEL/Rocky 9 and similar distributions.
+The `[gui]` extra installs `qtpy` with `PyQt6`, plus `numpy`, `scipy`, `scikit-learn` and
+`matplotlib` (numpy is also what builds the GUI cache tables written at export; a core install
+without it simply skips them and the GUI computes the same views live). `qtpy` accepts any of
+PyQt5, PyQt6 or PySide6. On RHEL/Rocky 9 and similar servers `PyQt6` can conflict with system
+harfbuzz/freetype; if it does, use `PyQt5` as below.
 
 ```bash
 # Install PyQt5 via conda (avoids the harfbuzz conflict)
@@ -121,6 +133,19 @@ directory to `LD_LIBRARY_PATH`:
 export LD_LIBRARY_PATH="$CONDA_PREFIX/lib:$LD_LIBRARY_PATH"
 fillet gui
 ```
+
+### Network access
+
+Classification runs never contact the network by default. The only optional online step after
+a run is the reference-annotation pre-fetch (gene, CDS, rRNA and tRNA features of the reference
+accessions, shown in the alignment window and the Coverage tab): it is off by default
+(`[annotations] prefetch = "false"`). Set it to `"auto"` (only when NCBI answers a short probe)
+or `"true"` to fetch automatically, or fetch on demand with `fillet fetch-annotations FILE` or
+the Fetch annotations button. Only accession numbers are sent to NCBI (at most 3 requests per
+second per process), and records are cached in `~/.cache/fillet/annotations` (override with
+`FILLET_ANNOT_CACHE`; `FILLET_NO_ANNOT_PREFETCH=1` disables the automatic step regardless of the
+setting). Download steps (`fillet download-nt`, `fillet update-taxonomy`) naturally need network
+access.
 
 ---
 
@@ -376,7 +401,7 @@ fillet metagenome \
     --min-length 35 \
     --em-iterations 10
 
-# View results interactively (v0.9+ writes Libraries/{sample_id}.fillet, not a bare viewer.sqlite)
+# View results interactively (the library file is written to Libraries/{sample_id}.fillet)
 fillet gui results/sample01/Libraries/sample01.fillet
 ```
 

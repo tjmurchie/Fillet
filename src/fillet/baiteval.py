@@ -755,6 +755,7 @@ def run_bait_eval(
         last_train_file=None,  # no damage-aware matrix -- a bait is not aDNA
         last_min_score=last_min_score,
         last_m=last_m,
+        last_whole_read=False,  # synthetic baits, not damaged reads: keep local alignment (-T 0)
         last_output_format="maf",
         evalue=evalue,
         max_target_seqs=max_target_seqs,

@@ -43,7 +43,8 @@ from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Set
 
-from .align import count_fasta_records, run_chunked_alignment, merge_mafs, merge_query_fastas
+from .align import (count_fasta_records, run_chunked_alignment, merge_mafs, merge_query_fastas,
+                    last_alignment_mode_label)
 from .builddb import expand_taxids, filter_seeds_by_rank, extract_sequences_tier_sorted, build_last_db
 from .progress import PipelineDisplay, BatchSamplesDisplay, hms
 from .batch_display import LiveBatchDisplay
@@ -222,6 +223,22 @@ class _SampleDirs:
             self.last_db_prefix.parent,
         ):
             d.mkdir(parents=True, exist_ok=True)
+
+
+def _move_fillet_with_sidecars(src: Path, dst: Path) -> None:
+    """Move a ``.fillet`` file to ``dst`` together with its ``<file>.guicache`` sidecar (and SQLite journal files).
+
+    The GUI looks for the sidecar only next to the ``.fillet`` file, so the two must always travel together.
+    """
+    src = Path(src)
+    dst = Path(dst)
+    src.rename(dst)
+    for suffix in (".guicache", ".guicache-wal", ".guicache-shm", ".guicache-journal"):
+        side = Path(str(src) + suffix)
+        if side.exists():
+            target = Path(str(dst) + suffix)
+            if not target.exists():
+                side.rename(target)
 
 
 def _setup_batch_dirs(outdir: Path) -> None:
@@ -449,6 +466,23 @@ def reconstruct_preprocess_stats_from_disk(prep_dir: str | Path, lib_id: str) ->
         n_dedup = count_fasta_records(dedup_fasta_path)
         stats["after_dedup"] = n_dedup
         n_before_dedup = stats.get("after_adapter_check", stats.get("after_trim"))
+        n_trim = stats.get("after_trim")
+        if (isinstance(n_trim, int) and n_trim > n_dedup
+                and (not isinstance(n_before_dedup, int) or n_before_dedup <= n_dedup)):
+            # adapter-checked.fasta is missing or STALE (v1-era runs regenerated
+            # it after dedup, so it equals dedup.fasta and would attribute every
+            # dedup drop to the adapter check): recover the adapter-vs-dedup
+            # split from the sequences instead.
+            try:
+                from .read_ledger import reconstruct_preprocess_drops
+                _rep: Dict[str, Any] = {}
+                for _ in reconstruct_preprocess_drops(prep_dir, lib_id, report=_rep):
+                    pass
+                stats["after_adapter_check"] = n_trim - _rep.get("n_adapter", 0)
+                stats["dedup_dropped"] = _rep.get("n_dedup", 0)
+                return stats
+            except Exception:
+                pass
         if isinstance(n_before_dedup, int):
             stats["dedup_dropped"] = n_before_dedup - n_dedup
     return stats
@@ -620,6 +654,18 @@ def run_screening_phase(
     return result
 
 
+def _negative_samples_for_params(sample_sheet: Optional[str]) -> List[str]:
+    """Blank/negative-control sample ids named in the sample sheet (display-only
+    provenance for the RELIC spider's Blank ctrl N/A state). Never raises."""
+    try:
+        from .authenticity_spokes import negative_samples_from_roles
+        from .cli import _sample_roles
+        from .io import read_sample_sheet
+        return negative_samples_from_roles(_sample_roles(read_sample_sheet(sample_sheet)))
+    except Exception:
+        return []
+
+
 def run_metagenome_pipeline(
     *,
     # ── FASTQ / BAM input (Stage 0) ──────────────────────────────────────────
@@ -677,6 +723,7 @@ def run_metagenome_pipeline(
     last_train_file: Optional[str | Path] = None,
     last_min_score: Optional[int] = None,   # -e: min gapped alignment score; None = LAST auto
     last_m: Optional[int] = None,           # -m: max initial matches per query position; None = LAST default (10)
+    last_whole_read: bool = True,           # -T 1 whole-read alignment (default); False = local alignment (-T 0)
     evalue: str = "1e-5",
     max_target_seqs: int = 2000,
     max_hsps: int = 1,
@@ -984,6 +1031,7 @@ def run_metagenome_pipeline(
         disp.info(f"Output:  {outdir}")
         if last_train_file:
             disp.info(f"LAST train: {last_train_file}")
+        disp.info(f"LAST alignment: {last_alignment_mode_label(last_whole_read)}")
         if custom_ref_fastas:
             for ref in custom_ref_fastas:
                 disp.info(f"Custom ref: {ref}")
@@ -1068,8 +1116,15 @@ def run_metagenome_pipeline(
             from .preprocessing import filter_adapters_fasta
             prep_outdir = _dirs.prep_dir
             prep_outdir.mkdir(parents=True, exist_ok=True)
-            checked_fasta = prep_outdir / f"{sample_id}.adapter-checked.fasta"
-            done_flag = prep_outdir / f"{sample_id}.adapter-checked.done"
+            # Deliberately NOT "{sample_id}.adapter-checked.fasta"/".done": that
+            # name belongs to preprocess_reads() (trimmed -> adapter-checked ->
+            # dedup). Re-running the check here on an already-deduplicated
+            # --query used to OVERWRITE that file with a post-dedup copy and
+            # stamp a ".done" saying n_removed=0, which later made the read-fate
+            # ledger's retroactive rebuild label every dedup drop as an adapter
+            # remnant. Keep the query-side check in its own files.
+            checked_fasta = prep_outdir / f"{sample_id}.query-adapter-checked.fasta"
+            done_flag = prep_outdir / f"{sample_id}.query-adapter-checked.done"
             _n_removed = 0
             if not done_flag.exists():
                 if verbose:
@@ -1831,6 +1886,7 @@ def run_metagenome_pipeline(
             last_train_file=str(last_train_file) if last_train_file else None,
             last_min_score=last_min_score,
             last_m=last_m,
+            last_whole_read=last_whole_read,
             evalue=evalue,
             max_target_seqs=max_target_seqs,
             chunk_size=chunk_size,
@@ -1881,6 +1937,7 @@ def run_metagenome_pipeline(
             last_train_file=str(last_train_file) if last_train_file else None,
             last_min_score=last_min_score,
             last_m=last_m,
+            last_whole_read=last_whole_read,
             last_threads=last_threads or threads,
             threads=threads,
             evalue=evalue,
@@ -1988,6 +2045,12 @@ def run_metagenome_pipeline(
     # conditional), since "none" is itself the valid default value, not merely
     # "not supplied" (see udg_treatment parameter docstring above).
     classify_args.__udg_treatment_override__ = udg_treatment
+    # Alignment mode of the MAF being classified (whole-read lastal -T 1 vs local
+    # -T 0): cmd_classify picks the composite-v2 damage anchor
+    # ([summary] composite_v2_damage_anchor_whole_read vs composite_v2_damage_anchor)
+    # from it, because whole-read alignment reports pooled terminal damage rates
+    # ~4x those of local alignment and saturates the gate's damage term otherwise.
+    classify_args.__last_whole_read__ = bool(last_whole_read)
     # Real post-preprocessing input read count for THIS sample -- feeds
     # reads_per_million's denominator so it reflects the true input
     # population rather than silently falling back to a count of assignment
@@ -2007,6 +2070,8 @@ def run_metagenome_pipeline(
     for _flag, _section, key, _caster in QUICK_LCA_FLAGS:
         setattr(classify_args, key, _overrides.get(key, None))
     # Boolean flags that live outside QUICK_LCA_FLAGS (handled by apply_config_overrides).
+    # W77: where this library's damage_mode came from (record only; read by cmd_classify's antiquity record).
+    classify_args.__damage_mode_source__ = _overrides.get("_damage_mode_source")
     classify_args.suppress_unclassified_nodes = bool(_overrides.get("suppress_unclassified_nodes", False))
     classify_args.cross_clade_graduated_off = bool(_overrides.get("cross_clade_graduated_off", False))
 
@@ -2017,7 +2082,7 @@ def run_metagenome_pipeline(
     _flat_fillet = outdir / f"{sample_id}.fillet"
     if _flat_fillet.exists() and not _dirs.fillet_path.exists():
         _dirs.lib_dir.mkdir(parents=True, exist_ok=True)
-        _flat_fillet.rename(_dirs.fillet_path)
+        _move_fillet_with_sidecars(_flat_fillet, _dirs.fillet_path)
 
     sqlite_path = _dirs.fillet_path
     result["sqlite_path"] = str(sqlite_path) if sqlite_path.exists() else None
@@ -2037,7 +2102,7 @@ def run_metagenome_pipeline(
                 # Which composite_authenticity field is the "official"/gating one
                 # (TaxonSummary.composite_authenticity == v1, .composite_authenticity_v2
                 # == v2, reporting-only unless composite_version="hybrid" -- see
-                # relic_lca.py's filter-gate comment). Consumers (GUI RELIC Score,
+                # relic_lca.py's filter-gate comment). Consumers (GUI RELIC C/A display,
                 # filters, offline analysis) must branch on THIS field, never on
                 # whether composite_authenticity_v2 happens to be populated.
                 # Read from the real run's own classify_args (was hardcoded "1" before
@@ -2070,6 +2135,15 @@ def run_metagenome_pipeline(
                 # recorded blank, which made a later merge unable to inherit them.
                 "last_min_score": str(last_min_score) if last_min_score is not None else "",
                 "last_m": str(last_m) if last_m is not None else "",
+                # Alignment mode: True = whole-read (lastal -T 1, default),
+                # False = local alignment (-T 0, what earlier v1 runs used).
+                "last_whole_read": str(bool(last_whole_read)),
+                # Display-only run context for the RELIC spider chart (read by
+                # authenticity_spokes.context_from_pipeline_params): the UDG
+                # library treatment and the blank/negative-control sample ids
+                # ("" = the run has no blank, so Blank ctrl is N/A).
+                "udg_treatment": str(udg_treatment or "none"),
+                "negative_samples": ",".join(_negative_samples_for_params(sample_sheet)),
                 "last_train_file": str(last_train_file or ""),
                 "mode": str(getattr(classify_args, "mode", "") or ""),
                 "ref_mode": str(ref_mode or ""),
@@ -2112,6 +2186,10 @@ def run_metagenome_pipeline(
                 if _key not in _params:
                     val = getattr(classify_args, _key, None)
                     _params[_key] = str(val) if val is not None else ""
+            # Effective evidence-tier config ([authenticity] tier_scheme + thresholds, the T0
+            # [summary] keys) so popups/tooltips can quote the thresholds this run really used.
+            from .evidence_tier import tier_params_for_record as _tier_params
+            _params.update(_tier_params(_load_config(config)))
             write_pipeline_params(sqlite_path, "classify", _params)
         except Exception:
             pass  # non-fatal
@@ -2141,6 +2219,24 @@ def run_metagenome_pipeline(
         result["taxa_with_reads"] = len(assigned_taxids)
         result["reads_with_damage"] = reads_with_damage
         result["mean_damage_score"] = sum(damage_scores) / len(damage_scores) if damage_scores else 0.0
+
+    # Classification-only entry (from_stage=classify / a pre-preprocessed
+    # --query): Stage 0 never ran in this process, so preprocess_stats is {}.
+    # That left pipeline_summary.json / read_fate_summary without an input-read
+    # count (every report percentage "N/A -- no input-read count available").
+    # Fall back to the stats left on disk by the earlier preprocessing run,
+    # then to the caller-supplied post-dedup count.
+    if not result.get("preprocess_stats"):
+        _fb_prep: Dict[str, Any] = {}
+        try:
+            _fb_prep = reconstruct_preprocess_stats_from_disk(_dirs.prep_dir, sample_id)
+        except Exception:
+            _fb_prep = {}
+        if not _fb_prep and after_dedup_override:
+            _fb_prep = {"after_dedup": after_dedup_override}
+        if _fb_prep:
+            result["preprocess_stats"] = _fb_prep
+            result["preprocess_stats_source"] = "reconstructed_from_disk"
 
     # ── Write pipeline_summary.json (incl. read-stage reconciliation) ───────
     try:
@@ -2270,26 +2366,49 @@ def run_metagenome_pipeline(
             _kraken_per_read = result.get("screen_per_read_path")
             _kraken_fmt = "kraken2" if (_kraken_per_read and "kraken2" in str(_kraken_per_read)) else "krakenuniq"
             _raw_taxids_for_ledger = result.get("raw_taxids")
+            from .io import final_classifications_path as _final_cls_resolver
+            _final_cls5 = _existing(_final_cls_resolver(_sample_analyses_dir, sample_id))
 
-            _ledger_rows = build_ledger(
-                sample_id,
-                assignments_tsv_path=_assign_path5,
-                dedup_fasta_path=_dedup_fasta_path,
-                filter_removals_path=_removals_path5,
-                origin_tsv_path=_origin_path5,
-                adapter_dropped_tsv_path=_adapter_dropped5,
-                dedup_dropped_tsv_path=_dedup_dropped_tsv5,
-                kraken_per_read_path=_kraken_per_read,
-                kraken_fmt=_kraken_fmt,
-                kraken_taxid_in_last_db=(_raw_taxids_for_ledger if isinstance(_raw_taxids_for_ledger, set) else None),
-            )
             _ledger_path = _sample_analyses_dir / f"{sample_id}.read_ledger.{read_ledger_format}"
-            _ledger_stats = write_ledger(_ledger_rows, _ledger_path, tier=read_ledger, fmt=read_ledger_format)
-            _ledger_manifest_dict = ledger_manifest(
-                _ledger_path, read_ledger, _ledger_stats["n_rows"],
-                reconciliation=result.get("read_stage_reconciliation"),
-            )
             _ledger_manifest_path = _sample_analyses_dir / f"{sample_id}.read_ledger.manifest.json"
+            if _dedup_fasta_path is not None and (_adapter_dropped5 is None or _dedup_dropped_tsv5 is None):
+                # Classification-only entry (from_stage=classify / pre-preprocessed
+                # query): the live adapter/dedup drop TSVs were never written in
+                # this run. Recover the preprocessing drops from the intermediates
+                # on disk (sequence-based split, see read_ledger.
+                # reconstruct_preprocess_drops) instead of silently shipping a
+                # ledger that lacks every dropped read.
+                from .read_ledger import rebuild_ledger
+                _ledger_manifest_dict = rebuild_ledger(
+                    outdir, sample_id, tier=read_ledger, fmt=read_ledger_format,
+                )
+                _ledger_manifest_dict["reconciliation"] = result.get("read_stage_reconciliation")
+                _ledger_path = Path(_ledger_manifest_dict["ledger_path"])
+            else:
+                _ledger_bstats: Dict[str, Any] = {}
+                _ledger_rows = build_ledger(
+                    sample_id,
+                    assignments_tsv_path=_assign_path5,
+                    dedup_fasta_path=_dedup_fasta_path,
+                    filter_removals_path=_removals_path5,
+                    origin_tsv_path=_origin_path5,
+                    adapter_dropped_tsv_path=_adapter_dropped5,
+                    dedup_dropped_tsv_path=_dedup_dropped_tsv5,
+                    kraken_per_read_path=_kraken_per_read,
+                    kraken_fmt=_kraken_fmt,
+                    kraken_taxid_in_last_db=(_raw_taxids_for_ledger if isinstance(_raw_taxids_for_ledger, set) else None),
+                    final_classifications_path=_final_cls5,
+                    fastp_failed_path=_existing(_dirs.prep_dir / f"{sample_id}.fastp_failed.fastq.gz"),
+                    ar2_discarded_path=_existing(_dirs.prep_dir / f"{sample_id}.discarded.gz"),
+                    stats=_ledger_bstats,
+                )
+                _ledger_stats = write_ledger(_ledger_rows, _ledger_path, tier=read_ledger, fmt=read_ledger_format)
+                _ledger_manifest_dict = ledger_manifest(
+                    _ledger_path, read_ledger, _ledger_stats["n_rows"],
+                    reconciliation=result.get("read_stage_reconciliation"),
+                )
+                _ledger_manifest_dict["fate_counts"] = _ledger_stats.get("fate_counts", {})
+                _ledger_manifest_dict["warnings"] = list(_ledger_bstats.get("warnings", []))
             _ledger_manifest_path.write_text(
                 json.dumps(_ledger_manifest_dict, indent=2, default=str), encoding="utf-8",
             )
@@ -2301,8 +2420,13 @@ def run_metagenome_pipeline(
                 if read_ledger_in_db:
                     from .viewer_sqlite import write_read_ledger as _wrl
                     _wrl(sqlite_path, sample_id, _ledger_path, tier=read_ledger)
-        except Exception:
-            pass  # non-fatal
+        except Exception as _ledger_exc:
+            # Non-fatal for the run, but never silent: the ledger is on by
+            # default, so a failure to build it must be visible.
+            result["read_ledger_error"] = f"{type(_ledger_exc).__name__}: {_ledger_exc}"
+            if verbose:
+                print(f"[Fillet] WARNING: read-fate ledger not written for {sample_id}: "
+                      f"{result['read_ledger_error']}", file=sys.stderr)
 
     if verbose:
         disp.stage_done(stage, "RELIC-LCA classification", [
@@ -2361,6 +2485,7 @@ class AlignClassifyConfig:
     last_train_file: Optional[str | Path] = None
     last_min_score: Optional[int] = None
     last_m: Optional[int] = None
+    last_whole_read: bool = True
     max_hsps: int = 1
     evalue: str = "1e-5"
     max_target_seqs: int = 2000
@@ -2514,6 +2639,17 @@ def run_sample_align_classify(
     mirroring *sim_dedup_dropped_path*'s own same-situation handling exactly.
     """
     kwargs = {f.name: getattr(cfg, f.name) for f in fields(cfg)}
+    # W77: per-library damage mode from the batch metadata (`damage_mode` column: auto|ancient|modern).
+    # Blank/absent = no change at all (the run-wide setting applies, exactly as before). An explicit value
+    # takes the same path as the run-wide --damage-mode for THIS library only, so a library left on auto
+    # is untouched by its neighbours' designations (each library is classified by its own classifier).
+    _sample_dm = str((sample or {}).get("damage_mode") or "").strip().lower()
+    if _sample_dm:
+        from .batchmeta import damage_mode_error
+        _dm_err = damage_mode_error(_sample_dm, str((sample or {}).get("library_id") or sample_id))
+        if _dm_err:
+            raise ValueError(_dm_err)
+        lca_overrides = {**(lca_overrides or {}), "damage_mode": _sample_dm, "_damage_mode_source": "per-sample"}
     return run_metagenome_pipeline(
         query=query,
         fastq_r1=fastq_r1,
@@ -2692,7 +2828,7 @@ _MERGE_PATH_KEYS = frozenset({
 _MERGE_HASH_KEYS = frozenset({"config_sha256"})
 # Reference/alignment settings (compared in both stages).
 _MERGE_ALIGN_KEYS = (
-    "last_db_prefix", "blast_db_dir", "last_m", "last_min_score",
+    "last_db_prefix", "blast_db_dir", "last_m", "last_min_score", "last_whole_read",
     "last_train_file", "evalue", "max_target_seqs", "max_hsps", "ref_mode", "ref_scope",
     "dedup_similarity", "curate_refs", "max_ref_n_fraction", "min_ref_length", "mode",
 )
@@ -2706,7 +2842,7 @@ _MERGE_SCREENING_IGNORED = frozenset({"last_db_prefix"})
 
 # What the CLI would use for a setting no source recorded.
 STAGE_MERGE_DEFAULTS: Dict[str, str] = {
-    "last_m": "1000", "ref_mode": "organelles-prokaryotes", "ref_scope": "all",
+    "last_m": "1000", "last_whole_read": "True", "ref_mode": "organelles-prokaryotes", "ref_scope": "all",
     "evalue": "1e-5", "max_target_seqs": "2000", "max_hsps": "1",
     "dedup_similarity": "0.9", "curate_refs": "True", "max_ref_n_fraction": "0.5",
     "min_ref_length": "300", "mode": "auto", "screener": "auto",
@@ -2920,6 +3056,7 @@ def _settings_to_pipeline_kwargs(settings: Dict[str, str]) -> tuple:
 
     casters: Dict[str, Callable] = {
         "last_m": int, "last_min_score": int, "max_target_seqs": int, "max_hsps": int,
+        "last_whole_read": _bool,
         "dedup_similarity": float, "curate_refs": _bool, "max_ref_n_fraction": float,
         "min_ref_length": int, "min_kraken_reads": int, "min_kraken_unique_kmers": int,
         "max_kraken_dup_rate": float, "em_iterations": int,
@@ -3529,6 +3666,7 @@ def run_batch_metagenome_pipeline(
     last_train_file: Optional[str | Path] = None,
     last_min_score: Optional[int] = None,
     last_m: Optional[int] = None,
+    last_whole_read: bool = True,
     evalue: str = "1e-5",
     max_target_seqs: int = 2000,
     max_hsps: int = 1,
@@ -3705,6 +3843,7 @@ def run_batch_metagenome_pipeline(
         last_train_file=last_train_file,
         last_min_score=last_min_score,
         last_m=last_m,
+        last_whole_read=last_whole_read,
         max_hsps=max_hsps,
         evalue=evalue,
         max_target_seqs=max_target_seqs,

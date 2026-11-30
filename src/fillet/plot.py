@@ -291,11 +291,13 @@ def heatmap(
         data = np.log10(data + 1)
 
     fig, ax = plt.subplots(figsize=figsize)
-    im = ax.imshow(data, aspect="auto", cmap=colormap)
+    from .figure_export import vector_matrix
+    im = vector_matrix(ax, data, cmap=colormap)  # vector cells, not an embedded bitmap
     ax.set_xticks(range(len(sample_list)))
-    ax.set_xticklabels(sample_list, rotation=45, ha="right", fontsize=9)
+    from .figure_export import heatmap_label
+    ax.set_xticklabels([heatmap_label(s_, 24) for s_ in sample_list], rotation=45, ha="right", fontsize=9)
     ax.set_yticks(range(len(taxa_list)))
-    ax.set_yticklabels(taxa_list, fontsize=8)
+    ax.set_yticklabels([heatmap_label(t_, 40) for t_ in taxa_list], fontsize=8)
     cbar = fig.colorbar(im, ax=ax, fraction=0.03, pad=0.04)
     cbar.set_label("log₁₀(reads + 1)" if log_scale else metric.replace("_", " ").title(), fontsize=8)
     ax.set_title(title)
@@ -566,7 +568,7 @@ def _draw_14c_panel(
         # Label (rotated, at median)
         ax.text(
             x, y_med, f"  {d.name}", ha="left", va="center",
-            fontsize=5, color="#cccccc", rotation=0, clip_on=True,
+            fontsize=5, color="#555555", rotation=0, clip_on=True,   # dark grey: legible on the white page
         )
 
     ax.set_xlabel("¹⁴C dates\n(cal BP)", fontsize=7)
@@ -904,8 +906,8 @@ def damage_distribution(
     ax.set_xticklabels(all_taxa_list, rotation=45, ha="right", fontsize=8)
     ax.set_ylabel("Mean damage score")
     ax.set_title(title)
-    ax.axhline(0.02, color="orange", linestyle="--", alpha=0.6, label="2% (Tier 2 threshold)")
-    ax.axhline(0.05, color="red", linestyle="--", alpha=0.6, label="5% (Tier 1 threshold)")
+    ax.axhline(0.02, color="orange", linestyle="--", alpha=0.6, label="2% mean damage (reference line)")
+    ax.axhline(0.05, color="red", linestyle="--", alpha=0.6, label="5% mean damage (reference line)")
     ax.legend(fontsize=8)
     fig.tight_layout()
     return fig
@@ -915,8 +917,17 @@ def damage_distribution(
 # Save helper
 # ---------------------------------------------------------------------------
 
-def save_figure(fig: "Any", path: str | Path, dpi: int = 150) -> None:
-    """Save a matplotlib figure to PNG or SVG based on file extension."""
+def save_figure(fig: "Any", path: str | Path, dpi: int = 150, export_theme: str = "light") -> None:
+    """Save a matplotlib figure to PNG or SVG based on file extension.
+
+    ``export_theme``: 'light' (default; white page, dark ink) or 'dark' (navy page, light ink)."""
+    from .figure_export import apply_vector_defaults
+    from .export_theme import THEMES, apply_export_theme, normalise_theme
+    apply_vector_defaults()  # PDF/SVG: real (Type 42 / <text>) fonts, vector colorbars
+    export_theme = normalise_theme(export_theme)
+    if export_theme == "dark":
+        apply_export_theme(fig, "dark")
     path = Path(path)
     fmt = path.suffix.lstrip(".").lower() or "png"
-    fig.savefig(str(path), format=fmt, dpi=dpi if fmt != "svg" else None, bbox_inches="tight")
+    fig.savefig(str(path), format=fmt, dpi=dpi if fmt != "svg" else None, bbox_inches="tight",
+                facecolor=THEMES[export_theme]["fig_bg"] if export_theme == "dark" else "white")

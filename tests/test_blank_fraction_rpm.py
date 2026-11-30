@@ -56,7 +56,7 @@ def test_shallow_enriched_blank_is_rejected_via_rate_ratio(env):
     # blank_fraction keeps its count-based meaning: 5 / (10 + 5)
     assert row.blank_fraction == pytest.approx(5 / 15, abs=1e-6)
     assert row.blank_rate_ratio == pytest.approx(0.5 / 0.01, abs=1e-6)
-    assert row.authenticity_tier == 0
+    assert row.authenticity_tier == 6   # W24: flagged is tier 6 in scheme c6 (the default)
 
 
 def test_reject_key_zero_disables_ratio_override(env):
@@ -65,7 +65,7 @@ def test_reject_key_zero_disables_ratio_override(env):
     out = summarize_assignments(tax, _shallow_enriched(), sample_roles={"B": "blank"}, config=cfg)
     row = _row(out, "S")
     assert row.blank_rate_ratio == pytest.approx(50.0)
-    assert row.authenticity_tier != 0
+    assert row.authenticity_tier not in (0, 6)
 
 
 def _tiny_blank(n_blank_reads):
@@ -82,20 +82,20 @@ def test_min_blank_reads_guard_blocks_chance_single_read_rejection(env):
         out = summarize_assignments(tax, _tiny_blank(n), sample_roles={"B": "blank"}, config=cfg)
         row = _row(out, "S")
         assert row.blank_rate_ratio >= 3.0
-        assert row.authenticity_tier != 0
+        assert row.authenticity_tier not in (0, 6)
 
 
 def test_min_blank_reads_met_and_ratio_high_rejects(env):
     tax, cfg = env
     out = summarize_assignments(tax, _tiny_blank(3), sample_roles={"B": "blank"}, config=cfg)
-    assert _row(out, "S").authenticity_tier == 0
+    assert _row(out, "S").authenticity_tier == 6   # W24: flagged is tier 6 in scheme c6 (the default)
 
 
 def test_min_blank_reads_zero_disables_guard(env):
     tax, cfg = env
     cfg["summary"]["blank_rate_ratio_min_blank_reads"] = 0
     out = summarize_assignments(tax, _tiny_blank(1), sample_roles={"B": "blank"}, config=cfg)
-    assert _row(out, "S").authenticity_tier == 0
+    assert _row(out, "S").authenticity_tier == 6   # W24: flagged is tier 6 in scheme c6 (the default)
 
 
 def test_default_min_blank_reads_is_three():
@@ -115,7 +115,7 @@ def test_rate_parity_is_not_rejected(env):
     row = _row(out, "S")
     assert row.blank_rate_ratio == pytest.approx(1.0)
     assert row.blank_fraction == pytest.approx(1 / 11)
-    assert row.authenticity_tier != 0
+    assert row.authenticity_tier not in (0, 6)
 
 
 def test_cross_talk_mirror_does_not_reject_overlapping_taxa(env):
@@ -128,7 +128,7 @@ def test_cross_talk_mirror_does_not_reject_overlapping_taxa(env):
     row = _row(out, "S")
     assert row.blank_rate_ratio == pytest.approx(1.0)
     assert row.blank_fraction == pytest.approx(10 / 200)
-    assert row.authenticity_tier != 0
+    assert row.authenticity_tier not in (0, 6)
 
 
 def test_equal_depths_use_raw_count_formula(env):

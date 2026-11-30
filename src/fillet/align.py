@@ -111,6 +111,26 @@ def fillet_blast_fields(with_inspection_fields: bool = True) -> List[str]:
     return fields
 
 
+# ONE central setting for the lastal alignment mode.  Whole-read alignment
+# (``lastal -T 1``) is the default because local alignment clips read termini
+# and so hides the terminal C>T damage that damage-aware scoring depends on.
+DEFAULT_LAST_WHOLE_READ = True
+
+
+def last_whole_read_args(whole_read: bool = DEFAULT_LAST_WHOLE_READ) -> List[str]:
+    """lastal arguments selecting the alignment mode (``-T 1`` = whole read).
+
+    Local alignment is LAST's own default (``-T 0``), so the opt-out adds
+    nothing to the command line.
+    """
+    return ['-T', '1'] if whole_read else []
+
+
+def last_alignment_mode_label(whole_read: bool = DEFAULT_LAST_WHOLE_READ) -> str:
+    """Human/provenance label for the alignment mode."""
+    return 'whole-read (lastal -T 1)' if whole_read else 'local (lastal -T 0)'
+
+
 def _run(cmd: List[str], log_path: Optional[Path] = None) -> None:
     if log_path:
         with log_path.open('a', encoding='utf-8') as log:
@@ -196,6 +216,7 @@ def run_chunked_alignment(
     last_output_format: str = 'tab',  # 'tab' (default, blasttab via maf-convert) or 'maf' (raw MAF, preserves qseq/sseq for damage)
     last_min_score: Optional[int] = None,  # -e: minimum gapped alignment score (None = LAST auto)
     last_m: Optional[int] = None,  # -m: max initial matches per query position (None = LAST default=10); increase for small DBs
+    last_whole_read: bool = DEFAULT_LAST_WHOLE_READ,  # -T 1 whole-read alignment (default); False = local alignment (-T 0)
     verbose: bool = True,
     # Same signal as cli.py's classify_args.live_display_active / metagenome.py's
     # PipelineDisplay(live_display_active=...): a LiveBatchDisplay footer is
@@ -237,6 +258,11 @@ def run_chunked_alignment(
     if resume:
         fp_path = workdir / 'query.fingerprint'
         current_fp = _query_fingerprint(query)
+        if aligner.lower() == 'last':
+            # The alignment mode changes the MAF content, so cached chunks from
+            # the other mode (or from a pre-T1 run, which has no suffix) must
+            # not be reused.
+            current_fp += '|T1' if last_whole_read else '|T0'
         if fp_path.exists() and fp_path.read_text(encoding='utf-8').strip() != current_fp:
             if verbose:
                 print(f"[Fillet align] query FASTA changed since the cached chunks in "
@@ -324,6 +350,7 @@ def run_chunked_alignment(
                 last_cmd.extend(['-e', str(last_min_score)])
             if last_m is not None:
                 last_cmd.extend(['-m', str(last_m)])
+            last_cmd.extend(last_whole_read_args(last_whole_read))
             last_cmd.extend([str(last_db_prefix), str(chunk_fa)])
 
             from ._proc import child_preexec as _child_preexec

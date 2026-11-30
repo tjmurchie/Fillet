@@ -62,20 +62,20 @@ class TestHeaderAndTierTooltips:
 
     def test_header_items_actually_carry_the_tooltip(self):
         panel = AssemblyPanel()
-        tier_col = [i for i, (h, *_) in enumerate(_COLUMNS) if h == "Tier"][0]
+        tier_col = [i for i, (h, *_) in enumerate(_COLUMNS) if h == "Readiness"][0]
         tip = panel._table.headerItem().toolTip(tier_col)
         assert tip != ""
-        assert "A (strong" in tip or "tier" in tip.lower()
+        assert "assembly readiness" in tip.lower() and "evidence tier" in tip.lower()  # says it is NOT the evidence tier
 
     def test_tier_cell_tooltip_uses_this_candidates_own_reason(self):
         panel = AssemblyPanel()
         cand = _candidate(tier="A", tier_reason="reads 500 ≥ 100, windows 30 ≥ 25")
         panel._populate_table([cand])
-        tier_col = [i for i, (h, *_) in enumerate(_COLUMNS) if h == "Tier"][0]
+        tier_col = [i for i, (h, *_) in enumerate(_COLUMNS) if h == "Readiness"][0]
         cell = panel._table.topLevelItem(0)
         tip = cell.toolTip(tier_col)
         assert "reads 500" in tip
-        assert tip.startswith("Tier A:")
+        assert tip.startswith("Assembly readiness A:")
 
 
 class TestHeaderLabelOverlapAndTierSummaryTooltips:
@@ -115,8 +115,9 @@ class TestHeaderLabelOverlapAndTierSummaryTooltips:
 
     def test_tier_summary_tooltip_text_matches_the_named_tier(self):
         panel = AssemblyPanel()
-        assert "Tier A" in panel._tier_labels["A"].toolTip()
-        assert "Tier D" in panel._tier_labels["D"].toolTip()
+        assert "Assembly readiness A" in panel._tier_labels["A"].toolTip()
+        assert "Assembly readiness D" in panel._tier_labels["D"].toolTip()
+        assert panel._tier_labels["A"].text().startswith("Readiness A")
         assert "competitive" in panel._tier_labels["COMPETITIVE"].toolTip().lower()
 
 

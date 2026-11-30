@@ -4,6 +4,374 @@ All notable changes to Fillet are documented here.
 
 ## [Unreleased]
 
+## [1.1.0] - unreleased
+
+- **Release: version 1.1.0; the built-in palaeo plausibility database ships with the repository and wheel.**
+  `src/fillet/data/palaeo_db/builtin_palaeo.sqlite` (about 65 MB, 147,796 records) is now tracked in git and packaged, together
+  with `fillet_manifest.json` (`data/palaeo_db/*.json` added to the package data). A missing file is no longer silent: a WARNING
+  is logged once per run, and `00_README.txt`, `00_RUN_INFO.json` ("palaeo_db") and `VERIFY.txt` state that palaeo plausibility
+  is unavailable for samples older than 500 years and how to obtain the file.
+- **Run records name the exact code.** `00_RUN_INFO.json` / `00_README.txt` record the git commit (read from `.git` or
+  `git rev-parse`) when running from a checkout; an install without git records `release 1.1.0`, or the commit in
+  `src/fillet/_build_info.json` when the release procedure wrote it with `python tools/write_build_info.py`.
+
+- **Changed : stacking warning and the Coverage display value; display / tier only.** (1) A stacking warning
+  (`stacked_locus_warning` / `high_ses_warning`) still makes the Coverage line unmet (never T1), but for a taxon ranked ABOVE
+  species (genus .. domain, clade, tribe, a pooled unranked node with no resolved rank) it no longer excludes T2: such a taxon can be
+  T2 when that is its only unmet line and its displayed Coverage is still >= `c6_t2_min_coverage` (0.25). Species rank and below
+  (species, subspecies, strain, isolate, varietas, forma; an unranked node resolved to species) stay strict: T3 at best.
+  (2) When the warning fires the displayed Coverage value is multiplied by 0.70 - 0.40 x severity (severity from the stack excess
+  score, 1 with fewer than 3 windows per reference); C follows. New Zealand Lactiplantibacillus: Coverage 0.94 -> 0.65, C 0.97 -> 0.86.
+  (3) A depth-evenness term lowers the displayed Coverage of any taxon with uneven depth over its covered bins
+  (`gini_occupied` above 0.45, down to x0.80 at 0.85; evenly covered taxa are not touched). New Zealand Anomalopteryx didiformis:
+  0.92 -> 0.82. (4) New optional `c6_stack_ses_above_species` (default 0 = off): a higher SES bar for the warning above species rank.
+  New `[authenticity]` keys: `c6_stack_cov_penalty`, `c6_stack_cov_factor_max`, `c6_stack_cov_factor_min`, `c6_stack_sev_ses_lo`,
+  `c6_stack_sev_ses_span`, `c6_stack_sev_low_windows`, `c6_stack_above_species_t2`, `c6_stack_ses_above_species`, `c6_even_penalty`,
+  `c6_even_gini_lo`, `c6_even_gini_hi`, `c6_even_factor_min` (the three `*_penalty` / `*_t2` switches turn each part off; all
+  recorded with the run, and a file recorded before they existed is shown without them). (5) Taxa ranked below species in NCBI
+  (serotype, serogroup, biotype, pathogroup, pathovar, genotype, morph, forma specialis, subvariety) count as species level for
+  this rule; `species group`, `species subgroup` and `subgenus` count as above species. Over the 12 final simulated libraries
+  (1,023 taxa): T1 361, T2 190, T3 467, T4 5; 117 warned, above-species, near-correct taxa are in T2 rather than T3, no unwarned
+  taxon is affected, and no false positive is in T2 (0 of 190; T3 3 of 467). Classification (assignments, posteriors, calls,
+  flags) is byte-identical; the flag rule in `relic_lca` is unchanged. Updated: tier reason / legend / explainers / manual,
+  `C6_TIER_PRECISION_PHRASE`, tests (`tests/test_w91_recalibration.py`, with a committed golden fixture of the previous tier
+  behaviour in `tests/data/evidence_tier_switches_off_golden.json`).
+- **Fixed: the Coverage tab follows the opened file's recorded authenticity settings.** Its "Coverage spoke" value used the code
+  defaults, so for a file written before the stacking / evenness adjustments existed it could disagree with the spider chart.
+  It now uses the same per-file context as the spider chart and the Authentication tab.
+- **Changed: the annotation pre-fetch is off by default.** `[annotations] prefetch` now defaults to `"false"`, so a run never
+  contacts NCBI unless you opt in (`"auto"` or `"true"`); `fillet fetch-annotations` and the Fetch annotations button still
+  work, and `FILLET_NO_ANNOT_PREFETCH=1` disables the automatic step regardless of the setting. In batch runs the `<file>.guicache`
+  sidecar now moves into `Libraries/` together with its `.fillet` file (it used to be left behind in the run directory).
+
+- **Added : warning when a blank / negative control resolves as ancient.** If a library that is a blank / negative
+  control (sample-sheet or batch-metadata role in the same vocabulary the Blank ctrl spoke uses) has its damage-mode
+  decision resolve to `ancient` (by the probe or otherwise), Fillet now says: "Control library <name> resolved as ANCIENT
+  (probe mean X over N reads): possible carry-over / cross-contamination from ancient libraries". Shown in the verbose log,
+  `00_RUN_INFO.json` (`antiquity.control_resolved_ancient: true` plus `control_warnings`), `00_README.txt` and the Parameters
+  tab "Damage mode decision" section. Warning only: controls stay on `damage_mode = auto` and no classification result changes
+  (tested byte for byte). The antiquity record gains an `is_control` field.
+- **Added : the per-library ancient/modern decision is recorded, and a library's damage mode can be set in the batch
+  metadata.** (1) For every library the classifier now stores the damage mode it resolved (`ancient` or `modern`), how it was
+  decided (`forced:ancient`, `forced:modern`, `udg:full`, `probe`, `whole-sample`, `first-pass`, or a below-threshold result),
+  the probe mean with the number of computable reads and reads scanned, and the threshold. It is written to the `.fillet`
+  (`meta.antiquity_json` and `pipeline_params` rows `antiquity.<sample>.<field>`), `00_RUN_INFO.json` (block `antiquity`),
+  `00_README.txt` and the verbose log, and shown in the Parameters tab. When no read has a computable damage score the stored
+  mean is empty. This is output only: classification results are unchanged (checked byte for byte against the previous
+  classifier). New module `antiquity_record.py`; new `ViewerDB.antiquity_decisions()`. (2) New optional batch-metadata column
+  `damage_mode` (`auto`, `ancient` or `modern`): it sets the mode for that library only, overriding the run-wide
+  `--damage-mode`; blank keeps the run-wide setting, so existing sheets behave as before, and an unknown value is an error.
+  `sample_age_type` remains descriptive only. Updated: manual 9.8, the `run.damage_mode` explainer, the metadata template.
+
+- **Changed (docs/wording only): observed tier precision restated from the final gated outputs of twelve simulated
+  libraries; "no false positive in T1/T2" retracted.** Twelve libraries (1,023 taxa): T1 361 taxa (35.3% of taxa, 50.5% of direct
+  reads; 1 false positive), T2 190 (0), T3 467 (3 false positives), T4 5 (0). The nine earlier libraries, used to calibrate the
+  tier thresholds (in-sample): T1 235 (0 false positives), T2 147 (0), T3 308 (1), T4 4. New Zealand and East Africa were not used
+  for any tuning (out-of-sample): T1 1 of 88 false positive. The T1 false positive is East Africa Elephas maximus (reads of
+  Loxodonta africana, a sister species; 121 of 143 direct reads false; every assessable line met), which no tier can catch; the T3
+  ones are NZ Emeus and Emeus crassus (reads of the little bush moa) and Patagonia Camelidae sp. PDM-2021. Earlier figures that
+  came from an offline proxy ignoring the stacking warning were withdrawn. `authenticity_spokes.C6_T1_SHARE_PHRASE` reads "about a
+  third of the taxa (35.3%; 50.5% of direct reads) across the twelve simulated libraries"; `C6_TIER_PRECISION_PHRASE` (counts only)
+  feeds the tier explainer limits. Updated: manual, getting started, design, default_config comment, the "Select well-supported"
+  tooltip. T1 stays "strongly supported", not a guarantee; T3-T5 are not an FP-free guarantee either.
+
+- **Changed: the Authentication tab is three columns with two plot choosers; the damage plot's x axis is a selectable coverage
+  measure.** (1) The tab is one row: the text metrics on the left and two plots; the lower strip of profile plots and the
+  split between a top and a bottom half are gone. A drop-down above each plot (Left plot, Right plot) picks any plot, grouped as
+  Classification, Damage, Spokes and Profiles (posterior vs reads, terminal C to T vs coverage, C vs A, Damage vs Coverage,
+  Posterior vs Robustness, Reads vs Identity, Blank vs Damage, the spoke heat strip, mini radars and the three kingdom profiles);
+  the choice is remembered. Each plot has its own `?` help, settings and PNG/PDF/SVG export, and the header Export menu writes both.
+  "More plots..." opens the old scrolling gallery. The Colour control moved into the header row; the view row appears only for the
+  many-taxa modes; the header compacts (shorter labels, a Size menu) and wraps at narrow widths. The dividers (text column, between
+  the plots) are visible 7 px bars with grip dots and are remembered. (2) The x axis of the terminal-C-to-T plots follows a new
+  X axis choice: Coverage spoke (default, the value the spider chart shows), Breadth (bases at least 1x), Bin evenness (coarse),
+  Observed / expected breadth, or Mean depth (log). Corner captions name the plotted measure ("weak coverage", "low breadth", ...)
+  instead of asserting poor coverage, and a one-line note under the plot states the measure. When a file lacks the chosen measure
+  the plot falls back to breadth and says so. Tooltips and the new explainer `authtab.coverage_measures` describe what each measure
+  can and cannot show (a large genome at a modest read count has a small breadth by arithmetic). Spoke formulas and tiers are
+  unchanged. (3) One tooltip owner per plot: hovering a dot shows that taxon's numbers and the plot-level help appears only over empty
+  areas or behind the `?` icon (before, the plot-wide tooltip replaced the dot tooltip). (4) Dot size: header `Dots - +` and a Fixed
+  toggle, plus Dot size and Size by in each plot's menu (2 to 40 pt, remembered, applied to exports). (5) A node without a per-sample
+  table is drawn as one point instead of an empty area; gallery cards follow the strip height; the matplotlib "non-positive xlim on a
+  log-scaled axis" warning on each refresh no longer occurs. Tests: `tests/test_w67_auth_layout.py`.
+
+- **Changed: the large alignment window no longer blocks on big references.** On a 3.4 Mb bacterial reference opened from
+  a network drive the window took long to open and then stopped responding when zoomed in. Profiling showed that the slow work
+  (a `blastdbcmd` reference lookup, payload point queries into the multi-GB file, the gene-track query, the window query and
+  lane packing) ran on the GUI thread inside the paint and view-change handlers. Now: (1) every such step runs in a worker
+  (`gui/alignment_workers.JobWorker`) stamped with a generation token; results of superseded jobs are dropped and the jobs
+  poll a `cancelled()` predicate; (2) a zoom or drag only updates the view; the reads of the new view are loaded once it has been
+  quiet for 80 ms, packed once per window bucket and kept in a small cache (panning back is instant), and the previous frame
+  stays on screen with a thin "updating" line; (3) a paint draws at most 3,000 read boxes (an even subset, with the on-canvas
+  note "showing N of M reads at this zoom; zoom in"), a very big window is loaded as a one-in-k sample instead of being cut off,
+  and a paint or a hover never decodes a read, fetches reference letters or queries the file; letters are decoded in the
+  background for the 600 reads nearest the centre; failed reference fetches are remembered for 30 s (they were retried on every
+  paint before); (4) the opening probe, the reference list and the provider itself are built off the GUI thread, the bottom bar
+  names the step (Opening, Indexing taxon, Loading reads, Resolving strands, Decoding reads, Fetching reference letters) with a
+  Cancel button, and when the file has a precomputed coverage cache the best reference and its depth profile are shown while
+  the reads are still being indexed. Test suites set `FILLET_ALN_SYNC_LOAD=1` (`tests/conftest.py`) to run the same job
+  functions inline; `tests/test_w68_alignment_large.py` runs the asynchronous path on a 3.4 Mb / 50,000-read fixture.
+
+- **Added: reference annotations are pre-fetched for the viewer; new `annotations` cache and `fillet fetch-annotations`.**
+  (1) New library `annotations_fetch.py`: derives the reference accessions the viewer shows (taxa with at least 10 direct reads;
+  Assembly/Coverage cache or bounded indexed queries), then looks up the annotation cache (`~/.cache/fillet/annotations`,
+  `<accession.version>.gb`), configured local GenBank directories/GBFF files, and finally NCBI `efetch` (`gbwithparts`) in
+  batches with at most 3 requests per second (10 with an API key from the environment), retry/back-off, atomic resumable
+  writes, integrity checks and soft failure (offline or failing network gives a summary, never an error); references longer
+  than `[annotations] max_record_bp` (2 Mb) are skipped. (2) New cache `annotations` in the GUI-cache registry (tables
+  `gui_annotations`, `gui_annotation_records`) with compact gene/CDS/rRNA/tRNA/misc_RNA/D-loop/misc_feature rows parsed from
+  the cached records; the alignment window's gene track uses it automatically and falls back to the GenBank cache and the
+  manual *Fetch annotations* button. (3) `[annotations] prefetch = auto|true|false` (default `auto`, `max_records`, `per_taxon`,
+  `max_seconds`, `local_dirs`): a post step after the `.fillet` is written, guarded so it never fails a run and never changes
+  a result (only the cache directory and the `.guicache` sidecar are written); `fillet fetch-annotations FILE [--taxa
+  top:N|all-shown|FILE.txt] [--cache DIR] [--offline] [--max-records N] [--dry-run] [--api-key-env VAR]` does the same for
+  existing files. (4) The Coverage tab lists per-gene reads, breadth and mean depth in the reference label's tooltip when
+  annotations exist. Code: `annotations_fetch.py`, `gui_cache.py`, `viewer_sqlite.py`, `alnview/provider.py`,
+  `gui/coverage_panel.py`, `cli.py`; tests: `tests/test_w65_annotations.py`.
+
+- **Added: precomputed Damage and Coverage caches, one shared pass in `fillet add-gui-cache`.** (1) New display-only
+  tables written inside the `.fillet` at export (`[export] gui_cache_damage`, `gui_cache_coverage`, both default true, from
+  the hits the export already decodes): `gui_damage_taxon` (per sample x taxon: C->T and G->A counts and reference-C/G
+  observation counts at 5'/3' positions 1-25, read totals, a fragment-length histogram for 25-90 bp) and `gui_cov_ref` +
+  `gui_cov_taxon` (per sample x taxon x reference: read counts, reference length, the 1,000-bin depth array the coverage score
+  uses, and every read interval packed). Counts are additive over reads, so the Damage tab sums them over a node's descendants
+  (leaf, internal, merged multi-node) and shows the exact all-read curves, fragment-length plot and pooled terminal rates
+  without decoding reads; the caption reads "all N reads (precomputed)" instead of "<=400-read preview", and the button
+  becomes *Recompute from reads* (live recomputation for verification). The Coverage tab's default view of a freshly selected
+  node uses all reads: the coverage score is bit-identical to the live computation over the same reads, the per-reference
+  depth profile is computed over every read, and the read bars are an evenly spaced sample of at most 2,000; choosing a cap or
+  *Load entire node* in the bar still reads the reads live. (2) `fillet add-gui-cache FILE [--only assembly|topn|damage|coverage]`
+  now produces every missing payload-fed cache (assembly, damage, coverage) in ONE sequential rowid-ordered pass that decodes
+  each payload once (topn stays index-only); a valid in-file cache is not rebuilt; `--check` compares damage/coverage rows with
+  an independent live recomputation. Missing, stale, partial, newer-format or corrupt caches, virtual nodes and other
+  parameters silently use the live path. Classification columns, summaries and gates are identical with the hooks on or off
+  (tested). Cost on this host: about 300 s CPU per million read rows (slice benchmark), I/O bound on NFS (about 5 to 12 minutes
+  for a 10 GB file), about 1 to 2 MB per 10,000 reads. Code: `gui_cache.py`, `viewer_sqlite.py`, `gui/damage_panel.py`,
+  `gui/coverage_panel.py`; tests: `tests/test_w63_gui_cache_p1.py`.
+
+- **Added: Authentication tab touch-ups, multi-taxon view, profile plots and the authenticity overview PDF.**
+  (1) The two bottom plots are resizable (H+/H-/W+/W-/Fit, remembered in QSettings `auth/*`; they scroll when larger than
+  the panel), drawn on a constrained-layout figure with the legend outside the axes and fitted titles/labels, in the app
+  theme (Solarized Dark, Light Classic, ...): no overlapping or clipped text at any size (`auth_plots.find_overlaps` is the
+  test). A single sample no longer repeats its name beside the dot. (2) New *Show* selector: Selected node | Top N by reads
+  (10/25/50/100/custom) | Top N in a clade | Entire kingdom | Selected nodes, with rank filter, min reads, colour (zone / tier /
+  kingdom), labels for the K largest taxa only (collision-free; the rest on hover with C, A and tier), optional hexbin / smoothed
+  density, and `taxonSelected(taxid)` on click (selects the taxon in the tree). (3) A scrolling strip of profile plot cards:
+  per-kingdom profile plots, C vs A, Damage vs Coverage, Posterior vs Robustness, Reads vs Identity, Blank vs Damage, a spoke
+  heat strip and mini radars; per-card settings and PNG/PDF/SVG export (white by default). All numbers come from
+  `authenticity_spokes.metrics_to_values` / `ca_scores` and `posterior_zones` (nothing recomputed). (4) `<prefix>_auth_overview.pdf`
+  is written at the end of every run (config `[export] auth_overview_pdf = true`): all taxa on kingdom-organised posterior /
+  damage / C-A scatter plots coloured by tier, a subset labelled, a legend page; editable vector (Type 42, no raster, white).
+  Post hoc: `fillet auth-overview FILE.fillet [--out X.pdf]`; GUI: Export menu of the tab. Output only: it reads the finished
+  `.fillet` file and classification outputs are unchanged. New explainers `authtab.plots` and `export.auth_overview`. Code:
+  `auth_plots.py`, `gui/auth_plot_cards.py`, `gui/auth_panel.py`; tests: `tests/test_w62_auth_plots.py`.
+
+- **Added: large alignment window, round 2 : strands and letters out of the box, annotations, Geneious-style options,
+  scroll bar and hover.** (1) Old files do not store `query_strand`, so the window looks each read's strand up in the real
+  reference with `blastdbcmd`. The NT BLAST database is now found automatically (new `alnview/refdb.py`): the remembered
+  `alignment/blastdb` QSettings choice, then `$FILLET_NT_BLASTDB`, then the database recorded in the file's `pipeline_params`
+  (`classify/blast_db_dir`), then the standard snapshot location. A *Reference database...* button and Annotations-menu entry
+  choose another one; the status bar/banner says "Resolving strands via <db> ..." or "No reference DB configured: click to
+  set" (or the exact `blastdbcmd` failure) instead of a bare "strand unresolved". Lookups run in a worker for the visible reads
+  only, are clustered into <=30 kb ranges (one `blastdbcmd -entry ACC -range a-b` call each, <=8 per pass, 20 s timeout), are
+  written to the sidecar once, and are throttled for 30 s after a failure. Files that store the strand need no lookup.
+  (2) *Fetch annotations* downloads the GenBank record via NCBI efetch (or FlyGuide `extract_barcode_loci.py`) only after a click
+  that shows the URL and a size estimate; cached under `~/.cache/fillet/annotations`; never automatic; failures are reported.
+  (3) View options: display mode (dots / letters / differences only), base colour schemes (standard, Clustal-like,
+  colour-blind-safe, monochrome), mismatch highlight styles, shading by identity, read order (start / identity / posterior /
+  strand / damage), row height, font size, kb/bp ruler, show/hide tracks, consensus letters or sequence-logo row; all remembered
+  in QSettings (`alignment/*`) and applied to PNG/SVG exports. (4) A horizontal scroll bar bound to the view range; the read
+  under the cursor is outlined with its row tinted and a tooltip (id, identity, strand); optional crosshair column.
+  (5) The read popup wraps long lines (word wrap, width cap), selectable text, and Copy reason / alignment buttons.
+  `alignment_window.LARGE_VIEW_LABEL = "Large view alignment"` is the label for the bottom-panel button. Tests:
+  `tests/test_w61_alignment_window_features.py` (the test suite sets `FILLET_ALN_NO_AUTODB=1` so no test touches the real
+  database; `tests/conftest.py`).
+
+- **Added: precomputed GUI caches + `fillet add-gui-cache`; fixed the bottom-panel query plan.** (1) `ViewerDB.reads()`
+  (Alignment, Coverage, Damage) passed the selected samples as `sample_id IN (...)`, which made SQLite walk the whole
+  `read_assignment` table on a one-sample file (a 10 GB file: the panels never finished). The sample column is now
+  `+sample_id` (and the clause is dropped when every sample is selected), so the taxon index is used; same result set.
+  (2) New display-only tables stored inside the `.fillet` at export (`[export] gui_cache_assembly`, `gui_cache_topn`, both
+  default true): `assembly_candidates` (per sample x taxon x reference: reads, reference length, bases at >=1x/>=3x, breadth,
+  mean depth, longest gap, readiness grade, competing flag) and `gui_topn_reads` (top-500 read rowids per sample x taxon),
+  registered in `gui_cache_meta`. Built from the in-memory hits in the same transaction; classification columns, summaries and
+  gates are identical with the hooks on or off (tested). (3) `fillet add-gui-cache FILE [--only assembly|topn] [--force]
+  [--sample] [--threads] [--nice] [--limit-reads] [--dry-run] [--inplace] [--out] [--check]` builds the same tables for existing
+  files into a `<file>.guicache` sidecar (the original is never rewritten; atomic install; refuses while another writer has the
+  file open) which the GUI and `fillet assembly-candidates` ATTACH read-only; stale, partial or newer-format caches are ignored.
+  (4) The Assembly tab uses the cache when present (instant); otherwise it streams rows (all taxa at once, then each taxon's
+  reference and grade, largest first), shows progress, supports Refresh/cancel, and shows a banner with a *Build cache (sidecar)*
+  button. The reference accession tie rule is now deterministic (most reads, ties to the smallest accession). Tests:
+  `tests/test_w59_gui_cache_assembly.py`, `tests/test_w59_p0_reads_topn.py`.
+
+- **Calibrated defaults for whole-read LAST alignment: above-genus outside-best-hit floor margin 0.0 and the high-rank composite
+  authenticity gate 0.60 (with lca-above fraction 0.25); see manual section 8.16.** `[assignment]
+  outside_best_hit_floor_above_genus_min_score_margin = 0.0` raises a call above genus to the LCA with every tied-or-better best
+  hit that lies outside it (species and genus calls keep the 5.0 margin; -1 uses the shared margin for every rank), and
+  `[summary] min_composite_authenticity_v2_high_rank = 0.60` with `composite_high_rank_min_lca_above_fraction = 0.25` holds
+  internal rows above order rank that mostly collect plurality calls to a 0.60 v2 bar (0.0 = off). Measured on the four simulated
+  validation regions: FP_moderate Patagonia 2,986 -> 347, WEurope 888 -> 355, exact-species calls unchanged, correct-or-near
+  reads +2,595 / +487 / +109 / +59, mean TAS-FN within 0.008 (some correct high-level rows, e.g. Glires, are held to the stricter
+  bar and their reads move up one rank). `placeholder_lift` is "off". `00_RUN_INFO.json` records the effective values under
+  `config_non_default._effective_calibration` (`runinfo.effective_calibration_block()` also reads the key of earlier builds).
+  Tests: `tests/test_calibrated_defaults.py`, `test_targeted_gate_clauses`, `test_outside_floor_above_genus_margin`.
+
+- **Added: in-app explainers and the large alignment window are wired into the GUI (W41a).** Round `?` buttons / labels / F1 tips
+  on the toolbar filters, Taxon details, legend, display options, run dialog, Top Taxa, Assembly, Read fate, Plausibility audit,
+  Damage, Coverage and Alignment panels open plain-language pages (`explainers.py`, `explainers_content_*.py`); Help > Explainer
+  index lists them. `docs/EXPLAINERS_GENERATED.md` is generated from the registry: regenerate it with
+  `python -m fillet.explainers --write docs/EXPLAINERS_GENERATED.md` whenever tier wording or page text changes (a test fails
+  when it is stale; add this to the release checklist). The inspector header has a Large view button and the tree / list
+  context menus an "Open large alignment window" action (several windows allowed; files over ~1 GB ask before building the
+  alignment index; "Show in coverage plot" outlines the view on the Coverage tab; "Jump to ledger row" opens the read ledger).
+  Fixed: the Min. support filter now applies the same levels in the list view as in the tree (Moderate, 3 reads and 10 reads
+  used to show everything there); the tree's floating toolbar, details section labels and the alignment table's green/blue
+  read text are legible on light themes.
+
+- **Changed: Community Analysis tab detached for v1.** The tab is hidden (module flag `COMMUNITY_ANALYSIS_ENABLED = False`
+  in `gui/analysis_panel.py`; developers can set env `FILLET_ENABLE_COMMUNITY=1`) because an audit found the taxon-table
+  builder and default filters give wrong results on real data. No code was removed (`community_engine.py`,
+  `community_panel.py` and their tests are intact); it will be verified and re-enabled in a later release. There is no
+  community CLI subcommand. Hiding it also removes the eager per-load recomputation. Tests: `tests/test_community_detached.py`.
+
+- **Changed: every exported figure now defaults to a WHITE page with dark text, lines, ticks and legends;
+  a dark (navy) export stays available as an explicit option.** New `fillet.export_theme` module: setting `export/theme`
+  (`light` default | `dark`; GUI "Export: Light/Dark" combo in the chart and community export bars, a checkbox in the
+  main Export menu, an "Export theme" row in Pub Export) and CLI flag `--export-theme {light,dark}` on `fillet plot` and
+  `fillet classify` (damage-plots PDF). Covered: analysis-panel PNG/SVG/clipboard/export-all/Pub Export, community plots,
+  damage panel PNG/SVG, tree/coverage/Krona PNG and SVG (SVGs now carry a background rectangle), benchmark dashboard,
+  damage-plots PDF/PNG, HTML report. Tier-coloured labels keep their hue but are darkened to WCAG 4.5:1 on white.
+  Also: the analysis canvas no longer writes the dark style into the global matplotlib rcParams (it leaked into later PDFs),
+  heatmap/correlation in-cell values pick black or white from the cell colour, the heatmap tier strip is no longer
+  upside down relative to the rows, and the GUI (chart canvas, spider widget, label colours) follows Light themes.
+
+- **Fixed: damage measures reported accurately under `-T 1` everywhere (display, summary and export labelling; no
+  threshold, gate or classification change).** (1) A `.fillet` that does not record `last_whole_read` is read as local alignment
+  (`-T 0`) by the spoke context (it was assumed whole-read, which judged damaged `-T 0` libraries "not damaged" and dropped
+  Damage from A). (2) A file without stored terminal counts / interior background no longer labels divergent taxa "damaged"
+  from the default background: the damage state is "inconclusive" (regenerate to supply counts). (3) The details pane's "Max
+  damage" row (largest single-read score among ~1% of reads, noise growing with depth, wrong tooltip) is replaced by
+  significance-gated pooled "Peak C→T 5' (%)" / "Peak G→A 3' (%)" with a 95% lower bound. (4) "Mean damage" and Authentication
+  tooltips corrected (the ">0.1 = genuine aDNA" rule was false for bacteria in damaged libraries; it is the diluted per-read score,
+  not the Damage spoke) and percent units are used in the pane, selection summary, status bar, auth panel and plots. (5)
+  Merged nodes: the mean damage score is a hard-read-weighted pool like the terminal rates (it was a maximum). (6) Position 1 is
+  no longer used for the Authentication scatter (live override), the tree damage colour, the Damage-panel `terminus_ready` value
+  (now the pooled 5-position rate, skipped below 20 observations) or the damage-plot header (now "C→T (pooled pos. 1-5)"); under
+  `-T 0` position 1 is 0 and under `-T 1` it is ~1.5x the pooled rate. `compute_damage_pattern` additionally returns
+  `ct_5p_n` / `ga_3p_n`. (7) `fillet_damage.csv` (11 columns kept): `damage` documented as the diluted mean per-read score;
+  `significance` is now a Z-like score of the terminal excess over the interior background (empty without stored counts),
+  `rho_Ac` is empty (not computed), `MAP_valid` is true only when the significance-gated damage peak is non-zero (it was true
+  for every row). Readers must accept empty `significance` / `rho_Ac`. (8) `damage_tier1/2` marked legacy; manual notes that the
+  `auto` damage-mode margin is thin for bacteria-heavy damaged libraries. Test changes: `test_output_structure_w16` golden
+  `fillet_damage.csv`, `test_metamerge_export` (significance/rho_Ac/MAP_valid), `test_auth_panel` (live pos-1 tests),
+  `test_w22_gui_wording` (row names), `test_relic_ca`, `test_spoke_redesign`; new `tests/test_damage_measures_t1.py`.
+- **Changed: evidence tier scheme `c6` is the new default (display and output selection only).** Tiers now run T1
+  (strongest evidence of being ancient) to T5, and **flagged (user contaminant, blank fraction > 0.5, high blank rate ratio) is
+  tier 6 instead of tier 0**. The evidence lines mirror the RELIC spokes: Damage, Coverage (a stacking warning now makes the
+  Coverage line unmet; the separate stacking line is gone), Posterior, Reads, Blank ctrl (only with a blank control),
+  Robustness (new), Identity (new; species rank only) and Ecological plausibility (new; assessable only when a plausibility
+  result exists; the pollen/fossil/regional support bonus stays on this line), using the spokes' own quantities. T1 is much
+  stricter: every assessable line met and at least 5 assessable (`c6_min_lines_for_t1`); T2 at most one unmet and at least
+  three met **and the only tolerated unmet line is a moderate Coverage shortfall** (Coverage value >= `c6_t2_min_coverage`
+  = 0.25, no stacking warning); any other unmet line or a deeper coverage shortfall gives T3 ("T2: very likely present, some lack
+  of coverage"); T3 at most two unmet and at least two met; T4 at least one met; T5 none. The c5
+  damage caps are unchanged. New `[authenticity]` keys `c6_min_lines_for_t1 = 5`, `c6_min_robustness = 0.70` (was 0.60
+  in the first cut), `c6_min_identity = 0.70` (chosen from the simulated benchmark outputs; the c5 thresholds are shared).
+  Measured on the simulated benchmark: T1 holds a minority to about half of the taxa in damaged libraries (the old text claimed
+  60-70%), none in undamaged/UDG libraries; no false-positive taxon reached T1 or T2 even before the composite gate
+  (92 true positives in T1 of 760 pre-gate taxa; the shipped tier text no longer quotes a percentage). `tier_scheme
+  = "c5"` (T0-T5) and `"legacy"` stay selectable; files record their scheme and old files keep tier 0 for flagged (the charts
+  draw it as T6, `tier_rank` still ranks it worst). Updated: spoke popups/hover, glossary, RELIC overview text, tree/auth
+  panel/analysis charts/legend/colours dialog, Min. support and selection tooltips, damage-plot selection (tier 6 never
+  plotted), plausibility review, manual 9.3, getting started, design. Test fixes: `test_relic_acronym_consistency` (no second
+  RELIC expansion literal in `runinfo.py`), `test_captive_prone_and_review` (field-order assertions).
+- **Changed: GUI/text wording for the c5 evidence tier and a wording sweep (w22).** The evidence-tier surfaces (spider T badge
+  "n/N" and tooltip, spoke popup, glossary, tree hover and legend, Authentication panel, Details row, Top Taxa "T" column,
+  analysis charts, manual 9.3, getting started, design) now describe the file's own scheme: `c5` (provisional; counts the
+  lines assessable for the taxon, with the damage gate) or `legacy` (seven lines, "n/7"), quoting the thresholds recorded in
+  the run parameters (code defaults for older files). Retired wording removed ("Authentication tier", "T1 Excellent ...",
+  "Authentic"/"Modern/contaminant?" zone labels). One glyph per tier everywhere. The RELIC overview window gets the file's
+  scheme. The assembly grades A-D are now called "Assembly readiness" (they are not the evidence tier). Min. support tooltip
+  says plainly that the default (Confident) hides lower-confidence taxa and lists the levels from the live thresholds. The
+  "Well-supported" menu entries describe what they really do. Run dialog: RELIC-LCA defaults read from the shipped config,
+  tooltips for every setting, "Aligner && Screening" tab label fixed. Taxon-details tooltips completed. Raw code identifiers
+  removed from Plausibility Audit and Read Fate tooltips.
+- **Added: `query_strand` in the per-hit payload (w22).** `RelicLCAClassifier._hit_details` now also writes the read's own
+  alignment strand (`"+"`, `"-"`, or `""` for non-LAST hits) beside `sstrand` (needed by the alignment viewer). Additive key;
+  no classification output changes.
+
+- **Changed: output structure (w16; see `docs/OUTPUT_STRUCTURE.md`).** (1) The per-read result file is now
+  `<sample>.FINAL_read_classifications.tsv` with ALL-CAPS `FINAL_TAXID/FINAL_NAME/FINAL_RANK` (raw columns unchanged); the
+  old `<sample>.final_classifications.tsv` is kept for one release as a real copy with the OLD lower-case header
+  (`--no-legacy-final-classifications` skips it); `io.final_classifications_path()` resolves new-then-old; the read ledger
+  uses it. (2) `<sample>.read2tax.tsv` / `<sample>.lineage_counts.tsv` (and the batch-root `fillet_read2tax.tsv` /
+  `fillet_lineage_counts.tsv`) now hold the FINAL gated, rolled-up calls, not the raw assignment (same columns). MetaMerge
+  tables are byte-identical to before. (3) `00_README.txt`, `00_INDEX.tsv`, `00_RUN_INFO.json`, `COMMAND.txt`,
+  `VERIFY.txt` written at run start and end, a per-sample `<sample>.README.txt`, and `fillet make-readme <run_dir>` for
+  finished/classify-only runs. (4) Damage-plot PNG pages and `<sample>.viewer.json` are now opt-in
+  (`--damage-plot-pages`, `--viewer-json`); `--benchmark-subfolder` is reserved (no-op). `RunData/`, `shared_last_db/` and
+  `simulation_*` locations unchanged.
+- **Added: RELIC overview window; reworded evidence framing.** Clicking the word RELIC in the spider-chart header
+  (faint dotted underline, pointing hand and tooltip on hover) opens a plain-language overview window for readers with no
+  background (`relic_overview.py`, `gui/relic_overview_window.py`): the seven spokes (each linking to its popup), C and A, the
+  ring and the eco badge; the whole RELIC-LCA pipeline step by step with a flow diagram, describing the shipped defaults;
+  the evidence tiers (single function `tier_explanation_text(scheme)`, swappable for a recalibrated scheme); and guidance on
+  reading the evidence together. Four glossary entries added (LAST, hit, regional prior, roll-up). The earlier negative
+  wording about green scores is replaced everywhere by the positive framing "each measure is one line of evidence; together they
+  build a case for the call; read them together", still stating that a single spoke or score does not by itself establish that
+  a taxon is present or ancient. Display only; no formula, gate or default changed.
+
+- **Fixed/changed: read-fate ledger (`read_ledger.py`, `read_fate.py`).** (1) Retroactive rebuild no
+  longer labels every dropped read `adapter_remnant`: the adapter-vs-dedup split is derived from the
+  sequences (`trimmed minus dedup`; a drop whose sequence survives in `dedup.fasta` is a dedup drop,
+  otherwise an adapter drop, confirmed by re-running the adapter predicate), never from a stale
+  `adapter-checked.fasta`/`.done`; unexplained drops are counted and warned about. The query-side
+  adapter check of a pre-deduplicated `--query` now writes `*.query-adapter-checked.*` instead of
+  overwriting the preprocessing intermediate that caused the stale file. (2) A no-alignment read is
+  no longer dropped from the ledger when another record shares its read ID: dedup.fasta records are
+  matched to assignment rows by read ID + sequence (multiset), so every record appears exactly once.
+  (3) The ledger now carries the RAW taxon (`assigned_*`) and the FINAL taxon (`final_taxid/name/rank`,
+  `was_filtered`, `filter_reason`); reads whose taxon was removed by a composite-authenticity/stacking
+  filter are `assigned_rolled_up` (classified at the nearest surviving ancestor), no longer "lost".
+  `read_fate_report.txt` totals: `FINAL ASSIGNED` includes rolled-up reads, `NOVEL / UNKNOWN` is only
+  aligned-but-unclassified, no-alignment reads are reported. (4) Report percentages work for
+  classification-only reruns (input-read fallback to trimmed reads), the 70-column box no longer clips
+  lines, preprocessing-discard files (fastp `--failed_out`, AdapterRemoval `.discarded.gz`) are emitted as
+  `preprocess_trim` rows when present. (5) `--read-ledger` now defaults to `compact` for
+  `metagenome`/`batch`/`batch-metagenome` (`--read-ledger off` opts out).
+
+- **Changed: whole-read LAST alignment (`lastal -T 1`) is now the default.** Fillet's LAST
+  configuration scores the WHOLE read. This is not how local alignment runs by default: LAST's own
+  `-T 0` clips read termini wherever that raises the alignment score. That clipping hid terminal
+  damage (aligned C>T at read positions 0-1 was 0%, so damage-aware scoring was blind at the read
+  ends) and can occasionally produce false positives (a minor effect: on the damaged subset
+  best-hit moderate FP fell 354 -> 318 and severe FP 35 -> 19, while classification-level FP was
+  flat on full Yukon). Fillet uses LAST for two reasons together: the custom damage-tolerant
+  scoring matrix (`nt_adna.train`, kept; no alternative beat it under `-T 1`) and forced
+  full-read alignment rather than letting termini drop to improve the score. Whole-read alignment
+  aligns 100% of each read: 5' C>T at positions 0-4 measured 19.5/12.7/9.2/5.9/4.3% against
+  18.3/11.4/7.2/4.6/3.2% true, a blank control stayed flat at 0.2-0.3%, and on a full-library
+  Yukon test TAS-FN rose from 0.7128 to 0.7253. New option
+  `--last-whole-read/--no-last-whole-read` (default on) on `run-align`, `workflow`, `metagenome`,
+  `batch-metagenome` and `batch`; `--no-last-whole-read` restores local alignment. The mode is
+  printed in the run log and recorded in the run settings (`last_whole_read`, also inherited and
+  compared when stages are merged). Cached alignment chunks made in the other mode are not
+  reused. `bait-eval` keeps local alignment (synthetic baits are not damaged reads).
+  **Earlier v1 runs used local alignment and under-measured terminal damage**; their damage
+  columns, `mean_damage_score` and any `damage_mode = "auto"` decision are not comparable with
+  runs made under this default (see the manual, Section 7.2a).
+
+- **Fixed: simulation scoring no longer silently drops reads whose true taxon cannot be resolved.**
+  Reads whose source accession/species did not resolve to a taxid were skipped without notice, so
+  their taxa were absent from the simulation summaries (about 2% of read pairs in one Patagonia
+  panel and about 2.9% in one Ontario panel, from three species). Now: `NZ_`/version variants of an
+  accession match the NT index; species names resolve via NCBI synonyms, merged taxids resolve to
+  the current taxid and deleted taxids fall back to the name; an explicit `taxid` manifest column is
+  preferred; a run-start preflight checks every manifest accession; unresolved accessions raise a
+  stderr WARNING and are written to `{prefix}.simulation_unresolved_truth.tsv`; and the new
+  `--simulation-strict` / `fillet score-simulation --strict` flag fails instead of warning. Earlier
+  simulation summaries silently excluded unresolved taxa.
+
 - **Changed: plausibility researcher inputs are validated up front.** `fillet batch` and
   `fillet plausibility` read `--plausible-taxa`, `--plausible-taxon`, `--captive-prone` and
   `--never-implausible` up front (and still re-read them for each table build); a bad or

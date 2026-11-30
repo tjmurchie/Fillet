@@ -265,7 +265,7 @@ def _lbl(text: str, bold: bool = False) -> QLabel:
         f = l.font()
         f.setBold(True)
         l.setFont(f)
-    l.setStyleSheet("color: #c0cfe0;")
+    # no hard-coded colour: the label inherits QPalette.WindowText so it stays legible in light AND dark themes
     return l
 
 
@@ -932,7 +932,7 @@ class _PlotSlot(QWidget):
     def render(self) -> None:
         if not _MPL_OK or self._fig is None:
             return
-        bg = "#0d1117" if not self._pub_mode else "white"
+        bg = "#0d1117" if not self._pub_mode else self._export_bg()
         self._fig.clear()
         self._fig.set_facecolor(bg)
         if self._mat.size == 0 or len(self._samples) == 0:
@@ -973,15 +973,48 @@ class _PlotSlot(QWidget):
 
     # ── Axis styling ──────────────────────────────────────────────────────────
 
+    def _export_bg(self) -> str:
+        from ..export_theme import THEMES, normalise_theme
+        return THEMES[normalise_theme(getattr(self, "_export_theme_active", None))]["fig_bg"]
+
+    def render_export_figure(self, theme=None):
+        """Render this slot's chart into a throw-away Figure on the export theme (white page by default; the
+        explicit 'dark' option keeps navy) and return it.  The on-screen figure/canvas are untouched.
+        (Makes the formerly dead ``_pub_mode`` switch real.)"""
+        import matplotlib
+        from matplotlib.figure import Figure
+        from matplotlib.backends.backend_agg import FigureCanvasAgg
+        from ..export_theme import rc_for, apply_export_theme, normalise_theme, get_export_theme
+        from ..figure_export import apply_vector_defaults, VECTOR_RC
+        apply_vector_defaults()
+        theme = normalise_theme(theme) if theme else get_export_theme()
+        rc = dict(rc_for(theme))
+        rc.update(VECTOR_RC)
+        saved = (self._fig, self._canvas, self._pub_mode, getattr(self, "_export_theme_active", None))
+        try:
+            with matplotlib.rc_context(rc):
+                size = tuple(self._fig.get_size_inches())
+                fig = Figure(figsize=size, facecolor=rc["figure.facecolor"])
+                self._fig, self._canvas = fig, FigureCanvasAgg(fig)
+                self._pub_mode = True
+                self._export_theme_active = theme
+                self.render()
+                apply_export_theme(fig, theme)
+        finally:
+            self._fig, self._canvas, self._pub_mode, self._export_theme_active = saved
+        return fig
+
     def _ax_style(self, ax) -> None:
         if self._pub_mode:
-            ax.set_facecolor("white")
+            from ..export_theme import THEMES, normalise_theme
+            t = THEMES[normalise_theme(getattr(self, "_export_theme_active", None))]
+            ax.set_facecolor(t["axes_bg"])
             for sp in ax.spines.values():
-                sp.set_color("#333")
-            ax.tick_params(colors="#222")
-            ax.xaxis.label.set_color("#111")
-            ax.yaxis.label.set_color("#111")
-            ax.title.set_color("#111")
+                sp.set_color(t["spine"])
+            ax.tick_params(colors=t["fg"])
+            ax.xaxis.label.set_color(t["fg"])
+            ax.yaxis.label.set_color(t["fg"])
+            ax.title.set_color(t["fg"])
         else:
             ax.set_facecolor("#131a28")
             for sp in ax.spines.values():
@@ -1374,11 +1407,13 @@ class _PlotSlot(QWidget):
         data = mat[top_rows]
         labels = [self._taxa_labels[i] for i in top_rows if i < len(self._taxa_labels)]
         cmap = "Blues" if self._pub_mode else "viridis"
-        im = ax.imshow(data, aspect="auto", cmap=cmap)
+        from ..figure_export import vector_matrix
+        im = vector_matrix(ax, data, cmap=cmap)  # vector cells (no bitmap)
         ax.set_xticks(range(len(self._samples)))
-        ax.set_xticklabels(self._samples, rotation=40, ha="right", fontsize=7)
+        from ..figure_export import heatmap_label
+        ax.set_xticklabels([heatmap_label(s_, 24) for s_ in self._samples], rotation=40, ha="right", fontsize=7)
         ax.set_yticks(range(len(labels)))
-        ax.set_yticklabels(labels, fontsize=7)
+        ax.set_yticklabels([heatmap_label(l_) for l_ in labels], fontsize=7)
         ax.set_title("Heatmap (log1p reads, top 40 taxa)", fontsize=9)
         try:
             self._fig.colorbar(im, ax=ax, fraction=0.03, pad=0.02, label="log1p reads")
@@ -1598,15 +1633,21 @@ class _PlotSlot(QWidget):
             return
         ext = os.path.splitext(path)[1].lower() or ".png"
         dpi = 300 if ext == ".png" else None
-        self._fig.savefig(path, dpi=dpi, bbox_inches="tight",
-                          facecolor=self._fig.get_facecolor())
+        self.save_themed(path, dpi=dpi)
+
+    def save_themed(self, target, fmt=None, dpi=None, theme=None) -> None:
+        """Save this slot's chart on the export theme (white by default); ``target`` = path or file object."""
+        from ..export_theme import THEMES, normalise_theme, get_export_theme
+        th = normalise_theme(theme) if theme else get_export_theme()
+        fig = self.render_export_figure(th)
+        fig.savefig(target, format=fmt, dpi=dpi, bbox_inches="tight",
+                    facecolor=THEMES[th]["fig_bg"], edgecolor="none")
 
     def get_figure_bytes(self, fmt: str = "png") -> bytes:
         if self._fig is None:
             return b""
         buf = io.BytesIO()
-        self._fig.savefig(buf, format=fmt, dpi=150,
-                          bbox_inches="tight", facecolor=self._fig.get_facecolor())
+        self.save_themed(buf, fmt=fmt, dpi=150)
         return buf.getvalue()
 
 
@@ -1913,21 +1954,21 @@ class CommunityAnalysisPanel(QWidget):
         lay.setSpacing(8)
 
         self._stats_permanova = QLabel("PERMANOVA: —")
-        self._stats_permanova.setStyleSheet("color: #c0cfe0; font-size: 9px;")
+        self._stats_permanova.setStyleSheet("font-size: 9px;")
         self._stats_permanova.setToolTip(_TT["permanova"])
         lay.addWidget(self._stats_permanova)
 
         lay.addWidget(_vsep())
 
         self._stats_anosim = QLabel("ANOSIM: —")
-        self._stats_anosim.setStyleSheet("color: #c0cfe0; font-size: 9px;")
+        self._stats_anosim.setStyleSheet("font-size: 9px;")
         self._stats_anosim.setToolTip(_TT["anosim"])
         lay.addWidget(self._stats_anosim)
 
         lay.addWidget(_vsep())
 
         self._stats_betadisper = QLabel("betadisper: —")
-        self._stats_betadisper.setStyleSheet("color: #c0cfe0; font-size: 9px;")
+        self._stats_betadisper.setStyleSheet("font-size: 9px;")
         self._stats_betadisper.setToolTip(_TT["betadisper"])
         lay.addWidget(self._stats_betadisper)
 
@@ -2001,6 +2042,8 @@ class CommunityAnalysisPanel(QWidget):
         lay.addWidget(btn_stats)
 
         lay.addStretch()
+        from ..export_theme import make_export_theme_combo
+        lay.addWidget(make_export_theme_combo())
         return w
 
     # ── Canvas management ─────────────────────────────────────────────────────
@@ -2336,12 +2379,13 @@ class CommunityAnalysisPanel(QWidget):
             return
         fmt_choices = {"PNG (*.png)": "png", "SVG (*.svg)": "svg", "PDF (*.pdf)": "pdf"}
         fmt = "png"
+        from ..figure_export import apply_vector_defaults
+        apply_vector_defaults()
         for slot_idx, slot in enumerate(self._slots):
             chart_name = slot._chart.lower().replace(" ", "_")
             path = os.path.join(folder, f"community_{slot_idx+1}_{chart_name}.{fmt}")
             try:
-                slot._fig.savefig(path, dpi=300 if fmt == "png" else None,
-                                  bbox_inches="tight", facecolor=slot._fig.get_facecolor())
+                slot.save_themed(path, dpi=300 if fmt == "png" else None)
             except Exception:
                 pass
         QMessageBox.information(self, "Exported", f"Saved {len(self._slots)} plots to:\n{folder}")

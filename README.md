@@ -10,8 +10,7 @@
 
 [![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL--3.0-blue.svg)](LICENSE)
 [![Python ≥3.10](https://img.shields.io/badge/python-%E2%89%A53.10-blue)](https://www.python.org)
-[![Tests](https://img.shields.io/badge/tests-4823%20passing-brightgreen)](#tests)
-[![Version](https://img.shields.io/badge/version-1.0.0-orange)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-1.1.0-orange)](CHANGELOG.md)
 
 Fillet is part of the [TackleBox](https://github.com/tjmurchie/TackleBox) suite of targeted
 ancient DNA research tools developed at the [Hakai Institute](https://www.hakai.org/).
@@ -92,7 +91,7 @@ _Benchmark note: Results from gargammel-simulated aDNA datasets. Simulation desi
 - **RELIC-LCA**: probabilistic, EM-refined Lowest Common Ancestor classifier — see [How RELIC-LCA works](#how-relic-lca-works) for the full multi-stage pipeline
 - **RefKing reference database**: kingdom-partitioned NCBI NT subset (complete bacterial genomes; organelles for eukaryotes; chloroplasts for plants), built once per batch (or per sample in single-sample mode) — the DB build is the slowest step so batching multiple samples together saves days; filtered to remove adapter contamination, duplicate sequences, and reference-DB errors
 - **Complete pipeline, one command**: paired FASTQ → preprocessing (fastp) → KrakenUniq screening → dynamically-built, per-sample-set RefKing LAST DB → LAST alignment → RELIC-LCA classification
-- **Multi-proxy authenticity scoring**: DNA damage + reference breadth + LCA posterior + read count + stacking/Gini metrics → composite score per taxon, plus a separate blank-fraction (negative control) check and evidence-line-count authentication tier; UniqWeight and a GBIF/Neotoma-derived ecological plausibility prior act upstream, at alignment scoring and EM time respectively
+- **Multi-proxy authenticity scoring**: DNA damage + reference breadth + LCA posterior + read count + stacking/Gini metrics → a classification-quality score (C) and an authenticity score (A) per taxon, a composite gate score, a separate blank-fraction (negative control) check, and a six-level evidence tier (T1-T6) that tallies the independent lines of evidence; UniqWeight and a GBIF/Neotoma-derived ecological plausibility prior act upstream, at alignment scoring and EM time respectively
 - **Interactive Qt GUI**: MEGAN-like taxonomy tree, per-read alignment inspection, damage plots, 7-spoke LCA-assessment spider charts, virtual unclassified branch, plausibility badges (fossil support and ecological plausibility for region/age), full plot creation and export to publication figures or R code for further customization, community ecology workspace (ordination, diversity, PERMANOVA), assembly candidates, read fate funnel
 - **Batch mode**: metadata spreadsheet → all samples processed → `.fltcomp` multi-sample SQLite viewer, replicate merging, blank-fraction contamination estimation
 - **Ecological plausibility**: `fillet plausibility` queries GBIF + Neotoma/PBDB to build a regional taxa prior; plausible taxa flagged with `eco_support` in GUI
@@ -614,9 +613,9 @@ with genuine environmental signal. A `blank_fraction` near 1 means the taxon app
 strongly in the blank as in the sample — almost certainly contamination. Values between
 0.1 and 0.5 are flagged as "borderline" and carry reduced composite authenticity scores.
 A second, depth-normalised rule (`blank_rate_ratio`, the taxon's per-library-read rate in the
-pooled blanks over its rate in the sample) also sends a taxon to tier 0 at or above
+pooled blanks over its rate in the sample) also flags a taxon (tier T6) at or above
 `[summary] blank_rate_ratio_reject` (default 3.0, guarded by `blank_rate_ratio_min_blank_reads`);
-both are uncalibrated heuristics and 0 disables them. Blank-control rows themselves are tier 5.
+both are uncalibrated heuristics and 0 disables them. Blank-control rows themselves are not graded.
 
 The blank fraction is displayed as one of the seven spokes on the spider chart (inverted:
 high spoke = low contamination risk) as **Blank ctrl**.
@@ -688,22 +687,33 @@ composite = 0.04 × posterior_ok        (mean_posterior, clamped 0-1)
           + 0.18 × reads_ok            (evidence_reads, log-scaled, saturates ~10,000)
 ```
 
-This composite score is distinct from the **authentication tier** (`authenticity_tier`, 0–5),
-which is not a score threshold but a count of independent positive evidence lines — damage,
-breadth, posterior, blank-control absence (when negative controls exist in the batch), and
-ecological/palynological/fossil-record support:
+The composite score gates which taxa are reported. It is distinct from the **evidence tier**
+(`authenticity_tier`, T1-T6; default scheme `c6`), which is not a score threshold but a yes/no
+tally of independent evidence lines, one per spoke of the spider chart below plus ecological
+plausibility: Damage, Coverage, Posterior, direct Reads, Blank ctrl (only when the run has a
+blank control), Robustness, Identity (species rank and below) and plausibility. Only lines that
+can be assessed for the taxon count, so a missing blank control or regional table is never held
+against it. A stacking warning never gives T1; at species rank and below it is also at best T3.
+The tier is a display and output-selection number only: nothing in classification reads it.
+The tier names follow the MetaMerge support levels:
 
-| Tier | Badge | Criteria |
-|------|-------|---------|
-| 1 — Highest authenticity | ★ (green) | ≥4 evidence lines, and damage ≥ 0.05 |
-| 2 — High authenticity | ● (blue) | ≥3 evidence lines, and damage ≥ 0.02 |
-| 3 — Moderate authenticity | ◆ (gold) | ≥2 evidence lines |
-| 4 — Marginal authenticity | ▲ (orange) | 1 evidence line |
-| 5 — Minimal evidence | ○ (blue-grey) | 0 evidence lines |
-| 0 — Not authenticated / flagged | ✕ (red) | Manually marked contaminant, blank_fraction > 0.5, or blank_rate_ratio at or above its threshold |
+| Tier | Badge | MetaMerge support level | Criteria (scheme c6) |
+|------|-------|-------------------------|----------------------|
+| T1 | ★ | Very high confidence | every assessable line met, at least five lines assessable |
+| T2 | ● | High confidence | at least three lines met, nothing unmet except possibly a moderate Coverage shortfall; also the cap for an undamaged or UDG-treated library |
+| T3 | ◆ | Supported | at most two lines unmet, at least two met |
+| T4 | ▲ | Tentative | at least one line met (also the cap for damage clearly below the library's) |
+| T5 | ○ | Weak support | no line met: detected, nothing else |
+| T6 | ✕ | Blank-associated | flagged: marked as contaminant, blank fraction above 0.5, or a high blank rate ratio |
+
+Damage can only lower a tier, never raise it. The thresholds were calibrated on simulated
+benchmark libraries and are provisional until validated on real data; the previous schemes
+(`c5`, `legacy`) stay selectable and each file records the scheme it was made with. See
+`FILLET_MANUAL.md` §9.3. A T1 is "strongly supported", not a guarantee: a call to a
+near-identical sister species can meet every line.
 
 A separate 3-level `confidence_tier` (HIGH/MEDIUM/LOW) summarises raw evidence *quality*
-(read count, stacking, window breadth) independently of the tier/badge system above.
+(read count, stacking, window breadth) independently of the evidence tier above.
 
 ---
 
@@ -717,29 +727,35 @@ quintiles of the 0–1 range). The normalisation logic lives in `authenticity_sp
 (no Qt dependency) and is shared identically between the GUI (`gui/spider_widget.py`)
 and the static plots (`damage_plots.py`).
 
-| Spoke | Metric | What it shows |
-|---|---|---|
-| **Damage** | peak (max, not averaged) terminal C→T/G→A rate, `max_terminus_ct_5p`/`max_terminus_ga_3p` | The strongest single-position deamination signal — the hallmark of ancient DNA. Norms: <5% red, ~5% mid-scale, ≥10% green |
-| **Coverage** | mean of 4 sub-signals: breadth, windows (log-scaled), evenness (`1 − coverage_gini`), non-stacking (`1 − stack_concentration`) | Merges the former separate Breadth/Windows spokes with Gini evenness and stacking concentration — genuine taxa score well on all four at once; a stacking false positive at one conserved locus fails all four at once |
-| **Posterior** | `mean_posterior` | Average Bayesian posterior from RELIC-LCA — confidence of the LCA assignment. High Posterior + low Coverage is the classic single-locus-stacking false-positive signature |
-| **Reads** | `direct_weighted_reads` (log-scaled, saturates at 1,000) | EM-weighted reads assigned directly to this taxon (not via LCA pullup) |
-| **Blank ctrl** | `1 − blank_fraction` | Absence from negative controls — high spoke = not contamination |
-| **Robustness** | mean of Entropy (`mean_entropy`, normalised against this node's own rank-specific entropy-pullup ceiling) and UniqWeight (`mean_hit_uniqueness`) | Merges the former separate Entropy and UniqWeight concepts — both ask "could another taxon plausibly explain this same evidence?" UniqWeight defaults to a flattering 1.0 when a run didn't use it, which this spoke cannot currently distinguish from a genuinely unique locus (a known limitation) |
-| **Identity** | mean percent identity (`mean_pident`) discounted by mean query coverage (`mean_qcov`), then rescaled so 85% → 0.0 (red floor) and 100% → 1.0 | Sequence-level support for the exact assignment. **The spoke value is not the raw percent identity** — a near-perfect 99%, full-coverage hit reads as ~0.93 on this spoke, not 0.99, because the scale is stretched across the 85–100% range where real TP/FP discrimination happens rather than across the full 0–100% range |
+| Spoke | What it shows |
+|---|---|
+| **Damage** | Excess terminal C→T / G→A rate above the interior background (95% lower bound), so a handful of reads cannot fill the wedge; green at 5% excess or more (whole-read alignment). Red means no detectable deamination: expected for modern or UDG-treated libraries, and it does not by itself make a call wrong. N/A with fewer than 20 terminal observations or in a UDG-treated library |
+| **Coverage** | How evenly the reads cover the best reference compared with random placement of the same number of reads, plus the largest unexplained gap; shallow but even coverage scores high. The displayed value is further lowered when a stacking warning fires (graded by the stack excess score) and, a little, when the read depth is very uneven (spiky depth within the covered region, at most to 0.80 of the value); both adjustments are display and tier only and are recorded with the run |
+| **Posterior** | Mean EM posterior rescaled 0.80 → 0 and 1.00 → 1. High Posterior with low Coverage is the classic single-locus-stacking false-positive signature |
+| **Reads** | Reads assigned to this taxon and its descendants on a log scale (10 → 0.2, 200 → 0.6, 1,000 → 0.8, 5,000 or more → 1) |
+| **Blank ctrl** | How strongly the taxon is depleted in blank controls relative to the sample (per-read rates, evidence-weighted). N/A when the run has no blank |
+| **Robustness** | Low read-level ambiguity (entropy against the rank's own ceiling) and unique, non-conserved loci: could another taxon explain the same evidence? |
+| **Identity** | Percent identity after discounting terminal deamination mismatches (99.5% → 1, 95% → 0). Low values suggest an unsampled relative, so the call may be right only at a higher rank. **Not** the raw percent identity |
 
-The **RELIC Score** (`composite_authenticity`, normalised — see [Stage 12](#stage-12--composite-authenticity-score-and-authentication-tiers))
-is shown as a coloured ring/border around the whole chart rather than as an 8th spoke: it is
-a weighted recombination of most of the individual spokes (breadth, gini, reads, damage, SES,
-posterior, windows) plus a global stacking-excess term not otherwise shown, so it's not an
-independent evidence axis — kept visually and conceptually separate from the spokes that feed it.
-It uses the same 5-colour scale as the spokes.
+An N/A spoke (grey, drawn at mid-radius) means "not measurable here", never "good" or "bad",
+and is left out of the scores. The chart carries two scores in its header:
 
-A taxon with all seven spokes extended to the outer ring, and a green RELIC Score border, has
-strong damage evidence, broad even reference coverage, high EM confidence, abundant direct
-reads, is absent from blank controls, shows low ambiguity/conservation risk, and has strong
-sequence identity. Real ancient DNA taxa typically show a distinctive "wing" shape: high
-Damage, Coverage, and Identity, with moderate Reads and Posterior (many reads are
-LCA-assigned to ancestor nodes, and EM posteriors are naturally < 1 in complex communities).
+- **C (classification quality)**: is this the right organism at this rank? A weighted geometric
+  mean of Coverage, Reads, Posterior and Robustness (Identity can only lower it, at species
+  rank). One weak spoke visibly lowers C. It is drawn dashed when Coverage is N/A.
+- **A (authenticity)**: does it look ancient and endogenous rather than a contaminant? Built from
+  the taxon's own damage and, when the run has blank controls, its depletion in the blanks. A
+  shows a dash when nothing can be judged, never a perfect score.
+
+The chart ring is split: the arc over Damage and Blank ctrl is coloured by A, the arc over the
+other five spokes by C. The evidence tier (T1-T6, see Stage 12) is shown as a badge in the centre
+with the number of lines met out of those assessed, and a neutral ecological-context badge sits
+under the scores. C and A are evidence strengths, not probabilities, and false positives built
+from reads of a close relative can still score well: read them together with the tier, the
+ecological badge and the blank result. Real ancient DNA taxa typically show a distinctive "wing"
+shape: high Damage, Coverage and Identity, with moderate Reads and Posterior (many reads are
+LCA-assigned to ancestor nodes, and EM posteriors are naturally below 1 in complex communities).
+See `FILLET_MANUAL.md` §11.3.
 
 ---
 
@@ -854,8 +870,8 @@ fillet gui path/to/Libraries/Batched-Compare/batch.fltcomp   # multi-sample view
 ```
 
 **Panels:**
-- **Taxonomy tree**: Reingold-Tilford layout, pie-chart nodes, per-sample proportions, 6-level authentication tier badges (★●◆▲○✕), sqrt/linear/log radius scaling, smart collapse for large trees
-- **Spider chart**: 7-spoke filled-wedge chart (Damage, Coverage, Posterior, Reads, Blank ctrl, Robustness, Identity) with RELIC Score shown as a border ring — at-a-glance RELIC evidence summary per taxon
+- **Taxonomy tree**: Reingold-Tilford layout, pie-chart nodes, per-sample proportions, six-level evidence tier badges T1-T6 (★●◆▲○✕), sqrt/linear/log radius scaling, smart collapse for large trees
+- **Spider chart**: 7-spoke filled-wedge chart (Damage, Coverage, Posterior, Reads, Blank ctrl, Robustness, Identity) with the C (classification quality) and A (authenticity) scores in the header and a split ring coloured by C and A, and the T1-T6 evidence tier in the centre — an at-a-glance RELIC evidence summary per taxon
 - **Top taxa table**: switchable normalisation (reads / RPM / relative abundance), quality flags, damage scores, review marks
 - **Coverage panel**: per-reference read depth tracks for any selected taxon — visualise breadth vs stacking
 - **Damage panel**: C→T 5′ / G→A 3′ frequency curves, fragment length distribution; loads a ≤ 400-read fast preview immediately — click "Load All Reads" for the full profile
@@ -978,7 +994,7 @@ python -m pytest -x -q --ignore=tests/test_mini_db_scalability.py
 ```
 
 Run from the repo root. `test_mini_db_scalability.py` is excluded because it hangs on a real
-`lastdb` subprocess call rather than failing cleanly. 4584 tests pass.
+`lastdb` subprocess call rather than failing cleanly.
 
 ---
 

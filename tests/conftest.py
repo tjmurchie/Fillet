@@ -67,6 +67,24 @@ def _isolate_qt_settings(tmp_path_factory, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _no_alignment_blastdb_autodetect(monkeypatch):
+    """W61: AlignmentProvider auto-detects the NT BLAST database (settings / env / file / standard location). Tests must
+    never reach the real NAS database implicitly; the W61 tests that exercise detection delete this variable."""
+    monkeypatch.setenv("FILLET_ALN_NO_AUTODB", "1")
+    # W68: the alignment canvas runs its heavy jobs in worker threads; the older tests assume 'set_view() then read
+    # canvas.loaded', so they get the inline (synchronous) runner.  tests/test_w68_alignment_large.py sets this to "0".
+    monkeypatch.setenv("FILLET_ALN_SYNC_LOAD", "1")
+    monkeypatch.delenv("FILLET_NT_BLASTDB", raising=False)
+
+
+@pytest.fixture(autouse=True)
+def _no_annotation_prefetch(monkeypatch):
+    """W65: a classification run pre-fetches reference annotations from NCBI when [annotations] prefetch allows it.
+    Tests must never reach the network (or write ~/.cache) implicitly; the W65 tests that exercise the hook delete this."""
+    monkeypatch.setenv("FILLET_NO_ANNOT_PREFETCH", "1")
+
+
+@pytest.fixture(autouse=True)
 def _isolate_lastdb_reservation_dir(tmp_path, monkeypatch):
     """Every test gets its own lastdb cross-process reservation directory (see
     builddb._lastdb_launch_lock / _wait_for_lastdb_headroom) so test runs never

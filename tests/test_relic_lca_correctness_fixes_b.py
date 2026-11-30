@@ -253,6 +253,10 @@ def _tie_classifier(tax, symmetric=None, **weights):
     cfg = load_config(None)
     if symmetric is not None:
         cfg["weights"]["cross_clade_tie_symmetric"] = symmetric
+    if symmetric is False:
+        # legacy-behaviour tests: also switch off the above-genus outside-best-hit lift (default 0.0),
+        # which would otherwise raise the legacy confident Mammalia call to Amniota
+        cfg["assignment"]["outside_best_hit_floor_above_genus_min_score_margin"] = -1.0
     cfg["weights"].update(weights)
     return RelicLCAClassifier(tax, cfg)
 
@@ -515,6 +519,7 @@ class TestCrossCladeTieFloorUnderEm:
 
         cfg = load_config(None)
         cfg["weights"]["cross_clade_tie_symmetric"] = False
+        cfg["assignment"]["outside_best_hit_floor_above_genus_min_score_margin"] = -1.0  # legacy behaviour (shared margin)
         out = RelicLCAClassifier(tie_taxonomy, cfg).classify_groups_with_em(
             iter(_tie_em_groups(tie_taxonomy)), sample_id="s", em_iterations=1)
         assert out[-1].assigned_taxid == "28216"

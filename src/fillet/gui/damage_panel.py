@@ -21,10 +21,13 @@ try:
         QPainter, QColor, QBrush, QPen, QFont, QFontMetrics,
         QPainterPath, QLinearGradient,
     )
-    from qtpy.QtCore import Qt, QRectF, Signal, QThread, QObject, QPointF
+    from qtpy.QtCore import Qt, QRectF, Signal, QThread, QObject, QPointF, QSettings
 except ImportError:
     raise
 
+from .explainer_widgets import ExplainerButton   # W41a
+from .load_guard import keep_alive_until_finished   # W66
+from .damage_style import DamageStyle, LEGEND_POSITIONS, PALETTES, make_preset, preset_names, load_style, save_style
 from .main_window import (
     C_BG, C_TEXT, C_DIM, SAMPLE_PALETTE, _render_scene_to_svg,
 )
@@ -49,7 +52,7 @@ _FLD_MIN_LEN = 25          # min fragment length shown in FLD
 _MIN_Y_DMG = 0.01          # always show at least 1% on damage y-axis
 
 # Light-mode plot colors
-_PLOT_BG   = QColor("#f8f8f8")   # panel fill — near white
+_PLOT_BG   = QColor("#ffffff")   # panel fill — white (W28: exports default to a white page)
 _PLOT_AXIS = QColor("#333333")   # axis labels, tick marks, border
 _PLOT_GRID = QColor("#e0e0e0")   # horizontal grid lines
 
@@ -75,12 +78,14 @@ class _DmgWorker(QObject):
 
     def __init__(self, db_path: str, taxids: List[str],
                  selected_samples: Optional[List[str]],
-                 limit: Optional[int] = _DMG_READ_LIMIT):
+                 limit: Optional[int] = _DMG_READ_LIMIT,
+                 use_cache: bool = True):
         super().__init__()
         self._db_path = db_path
         self._taxids = taxids
         self._selected = selected_samples
         self._limit = limit
+        self._use_cache = use_cache      # W63: serve the exact all-read numbers from the precomputed damage cache when present
         self._max_desc = _MAX_DESCENDANTS if limit is not None else _MAX_DESCENDANTS_FULL
         self.db_con = None            # set once run() opens its own sqlite connection
         self._cancelled = False
@@ -105,11 +110,20 @@ class _DmgWorker(QObject):
                    self._taxids, (self._selected or [])[:3], self._limit)
         try:
             from ..viewer_sqlite import ViewerDB
-            from ..relic_lca import compute_damage_pattern
+            from ..gui_cache import live_damage_group
             db = ViewerDB(self._db_path)
             self.db_con = db.con
             try:
                 self.progress.emit(0, 3)
+                if self._use_cache and hasattr(db, "damage_cache_patterns"):
+                    # W63: a SUM of the precomputed per-taxon counts over the node's descendants (exact, all reads);
+                    # None (no/stale/partial cache, virtual node...) falls through to the live path below.
+                    _cached = db.damage_cache_patterns(self._taxids, self._selected, _N_POS, _FLD_MIN_LEN, _FLD_MAX_LEN)
+                    if _cached is not None:
+                        self.progress.emit(3, 3)
+                        _log.debug("_DmgWorker.run served from the damage cache: %d groups", len(_cached))
+                        self.finished.emit(_cached)
+                        return
                 # None = no filter active (show everything); [] = the user
                 # explicitly unchecked every sample (show nothing) -- these are
                 # NOT the same thing, a truthy check here collapsed them.
@@ -157,44 +171,9 @@ class _DmgWorker(QObject):
 
                 results = []
                 for sid, reads_list in groups:
-                    alignments = []
-                    for r in reads_list:
-                        for hit in (r.get("hits") or []):
-                            # Prefer recovered/extended columns (RELIC-LCA holistic-fix,
-                            # Cluster 3 soft-clip recovery) when present -- see
-                            # viewer_sqlite.py's damage_pattern() for the same pattern.
-                            q = hit.get("qseq_ext") or hit.get("qseq") or ""
-                            s = hit.get("sseq_ext") or hit.get("sseq") or ""
-                            if q and s:
-                                alignments.append((q, s))
-                                break
-                    pat = compute_damage_pattern(alignments, n_pos=_N_POS)
-                    pat["total_reads"] = len(reads_list)
-
-                    lengths = []
-                    for r in reads_list:
-                        rl = int(r.get("read_len") or 0)
-                        if rl == 0:
-                            seq = r.get("read_sequence") or ""
-                            if not seq:
-                                for hit in (r.get("hits") or []):
-                                    seq = hit.get("qseq") or ""
-                                    if seq:
-                                        break
-                            rl = len(seq)
-                        lengths.append(rl)
-                    lengths = [l for l in lengths if _FLD_MIN_LEN <= l <= _FLD_MAX_LEN]
-                    if lengths:
-                        cnt = Counter(lengths)
-                        total_l = sum(cnt.values())
-                        pat["fld"] = {k: cnt[k] / total_l for k in sorted(cnt)}
-                        pat["fld_mean"] = sum(k * v for k, v in cnt.items()) / total_l
-                        pat["fld_mode"] = max(cnt, key=cnt.get)
-                    else:
-                        pat["fld"] = {}
-                        pat["fld_mean"] = 0.0
-                        pat["fld_mode"] = 0
-                    results.append((sid, pat))
+                    # W63: the per-group computation (first hit with qseq/sseq, extended columns preferred; fragment
+                    # lengths 25-90) lives in gui_cache.live_damage_group, shared with the cache check and tests.
+                    results.append((sid, live_damage_group(reads_list, _N_POS, _FLD_MIN_LEN, _FLD_MAX_LEN)))
 
                 self.progress.emit(3, 3)
                 _log.debug("_DmgWorker.run done: %d groups", len(results))
@@ -277,7 +256,8 @@ class _OverlayLoader(QObject):
             self.all_done.emit(list(self._results))
             return
         name, color, taxids = self._groups[self._idx]
-        thread = QThread()
+        thread = QThread()                       # W66: unparented + process-wide graveyard (see load_guard)
+        keep_alive_until_finished(thread)
         worker = _DmgWorker(self._db_path, taxids, self._selected, limit=self._limit)
         worker.moveToThread(thread)
         thread.started.connect(worker.run)
@@ -287,12 +267,24 @@ class _OverlayLoader(QObject):
         worker.error.connect(self._on_group_error)
         worker.finished.connect(thread.quit)
         worker.error.connect(thread.quit)
-        thread.finished.connect(worker.deleteLater)
+        # W66: worker is NOT deleteLater()-ed from the thread (the destructor would run in the worker thread and deadlock on the GIL against a main-thread QObject.connect); Python frees it on the GUI thread
         thread.finished.connect(thread.deleteLater)
+        # W60: the previous group's QThread is still inside run() when its `finished` slot (this chain) starts the
+        # next group.  Overwriting self._thread dropped the last Python reference to a RUNNING QThread ->
+        # "QThread: Destroyed while thread is still running" -> qFatal -> abort (Tyler's multi-select crash).
+        # Keep every loader thread alive until its own `finished` fires.
+        self._thread_graveyard.append(thread)
+        thread.finished.connect(lambda _t=thread: self._release_thread(_t))
         self._thread = thread
         self._worker = worker
         thread.start()
         self.progress.emit(self._idx, len(self._groups))
+
+    def _release_thread(self, t) -> None:
+        try:
+            self._thread_graveyard.remove(t)
+        except (ValueError, RuntimeError):
+            pass
 
     def _on_group_done(self, name: str, color, patterns: list) -> None:
         if self._cancelled:
@@ -387,6 +379,7 @@ class _DamagePlot(QWidget):
         self._light_mode: bool = False
         self._overlay_groups: list = []   # List[(name, QColor, patterns)]
         self._overlay_mode: bool = False
+        self._style: DamageStyle = DamageStyle()   # W60
         self.setMinimumHeight(160)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
 
@@ -419,6 +412,15 @@ class _DamagePlot(QWidget):
         self._loading_n_reads = n_reads
         self.update()
 
+    def set_style(self, style: DamageStyle) -> None:
+        """W60: apply a DamageStyle (colours, widths, fill, grid, fonts, legend); repaint."""
+        self._style = style
+        self._font_scale = float(style.font_scale)
+        self.update()
+
+    def damage_style(self) -> DamageStyle:
+        return self._style
+
     def set_font_scale(self, v: float) -> None:
         self._font_scale = v
         self.update()
@@ -429,21 +431,58 @@ class _DamagePlot(QWidget):
 
     # ── dynamic color helpers ─────────────────────────────────────────────────
 
+    # W33: the on-screen (non "Light" toggle) plot follows the ACTIVE app theme (live main-window colours; under
+    # Dark Navy these equal the old _DARK_PLOT_* constants). Exports use the _PLOT_* white set via light_mode.
     @property
     def _pb(self) -> QColor:  # plot background
-        return _PLOT_BG if self._light_mode else _DARK_PLOT_BG
+        if not self._style.use_app_theme:
+            return QColor(self._style.bg)
+        if self._light_mode:
+            return _PLOT_BG
+        from .main_window import C_PANEL
+        return C_PANEL
 
     @property
     def _pa(self) -> QColor:  # axis labels / ticks / border
-        return _PLOT_AXIS if self._light_mode else _DARK_PLOT_AXIS
+        if not self._style.use_app_theme:
+            return QColor(self._style.axis)
+        if self._light_mode:
+            return _PLOT_AXIS
+        from .main_window import C_DIM as _cd, C_BG as _cb
+        from ..export_theme import ensure_contrast, luminance
+        if luminance((_cb.redF(), _cb.greenF(), _cb.blueF())) > 0.5:   # light theme: dim ink stays readable
+            r, g, b = ensure_contrast((_cd.redF(), _cd.greenF(), _cd.blueF()), (_cb.redF(), _cb.greenF(), _cb.blueF()), 4.5)
+            return QColor.fromRgbF(r, g, b)
+        return _cd
 
     @property
     def _pg(self) -> QColor:  # grid lines
-        return _PLOT_GRID if self._light_mode else _DARK_PLOT_GRID
+        if not self._style.use_app_theme:
+            return QColor(self._style.grid)
+        if self._light_mode:
+            return _PLOT_GRID
+        from .main_window import C_BORDER
+        return C_BORDER
 
     @property
     def _fill_alpha(self) -> float:
-        return 0.28 if self._light_mode else 0.18
+        if not self._style.fill_on:
+            return 0.0
+        if not self._style.use_app_theme:
+            return float(self._style.fill_alpha)
+        return 0.28 if self._light_mode else float(self._style.fill_alpha)
+
+    def _outer_bg(self) -> QColor:
+        if not self._style.use_app_theme:
+            return QColor(self._style.bg)
+        return self._pb if self._light_mode else C_BG
+
+    def _grid_pen(self) -> QPen:
+        pen = QPen(self._pg)
+        pen.setWidthF(0.8)
+        dashed = self._style.grid_dashed if not self._style.use_app_theme else (not self._light_mode)
+        pen.setStyle(Qt.DashLine if dashed else Qt.SolidLine)
+        return pen
 
     # ── paint ─────────────────────────────────────────────────────────────────
 
@@ -474,7 +513,7 @@ class _DamagePlot(QWidget):
         H = self.height()
 
         # background (outer widget bg; use panel bg in light mode, app bg in dark mode)
-        p.fillRect(0, 0, W, H, QBrush(self._pb if self._light_mode else C_BG))
+        p.fillRect(0, 0, W, H, QBrush(self._outer_bg()))
 
         if not self._patterns:
             p.setPen(QPen(self._pa))
@@ -571,8 +610,8 @@ class _DamagePlot(QWidget):
 
             # Determine colors
             if sc is None:
-                ct_col = QColor(_CT_COLOR)
-                ga_col = QColor(_GA_COLOR)
+                ct_col = QColor(self._style.ct_color)
+                ga_col = QColor(self._style.ga_color)
             else:
                 ct_col = QColor(sc)
                 ga_col = QColor(sc)
@@ -604,10 +643,9 @@ class _DamagePlot(QWidget):
 
     def _draw_grid(self, p: QPainter, x0: int, pw: int, plot_h: int, base_y: int, y_max: float) -> None:
         """Draw subtle horizontal grid lines."""
-        grid_pen = QPen(self._pg)
-        grid_pen.setWidthF(0.8)
-        grid_pen.setStyle(Qt.SolidLine if self._light_mode else Qt.DashLine)
-        p.setPen(grid_pen)
+        if not self._style.grid_on:
+            return
+        p.setPen(self._grid_pen())
         for frac in (0.25, 0.50, 0.75, 1.0):
             yt = base_y - frac * plot_h
             p.drawLine(int(x0), int(yt), int(x0 + pw), int(yt))
@@ -709,7 +747,7 @@ class _DamagePlot(QWidget):
         p.drawLine(int(x0), int(base_y), int(x0 + pw), int(base_y))
 
         # Solid line (R geom_line linewidth=0.7; scaled to 1.5 for screen readability)
-        line_pen = QPen(color, 1.5)
+        line_pen = QPen(color, float(self._style.line_width))
         line_pen.setCapStyle(Qt.RoundCap)
         line_pen.setJoinStyle(Qt.RoundJoin)
         p.setPen(line_pen)
@@ -720,12 +758,28 @@ class _DamagePlot(QWidget):
         p.drawPath(line_path)
 
         # Small dots at each position (R geom_point(size=0.9))
-        dot_r = max(1.5, 2.5 * self._font_scale * 0.65)
-        p.setPen(QPen(Qt.NoPen))
-        p.setBrush(QBrush(color))
-        for pt in pts:
-            p.drawEllipse(pt, dot_r, dot_r)
-        p.setBrush(Qt.NoBrush)
+        if self._style.show_points:
+            dot_r = max(1.5, 2.5 * self._font_scale * 0.65)
+            p.setPen(QPen(Qt.NoPen))
+            p.setBrush(QBrush(color))
+            for pt in pts:
+                p.drawEllipse(pt, dot_r, dot_r)
+            p.setBrush(Qt.NoBrush)
+
+        # W60: interior level = mean rate at positions 11-25 (the undamaged part of the read), dashed
+        if self._style.show_interior and n > 11:
+            vals = []
+            for r in rates[10:n]:
+                try:
+                    vals.append(float(r or 0))
+                except (TypeError, ValueError):
+                    pass
+            if vals:
+                iy = screen_y(sum(vals) / len(vals))
+                ipen = QPen(color, max(0.8, float(self._style.line_width) * 0.6))
+                ipen.setStyle(Qt.DashLine)
+                p.setPen(ipen)
+                p.drawLine(int(x0), int(iy), int(x0 + pw), int(iy))
 
     def _draw_x_labels_ct(self, p: QPainter, x0: int, pw: int, base_y: int) -> None:
         """Draw x-axis tick labels + title for CT panel."""
@@ -793,13 +847,11 @@ class _DamagePlot(QWidget):
         y_max_fld = max(y_max_fld * 1.15, 1e-4)
 
         # Grid lines
-        grid_pen = QPen(self._pg)
-        grid_pen.setWidthF(0.8)
-        grid_pen.setStyle(Qt.SolidLine if self._light_mode else Qt.DashLine)
-        p.setPen(grid_pen)
-        for frac in (0.25, 0.50, 0.75, 1.0):
-            yt = base_y - frac * plot_h
-            p.drawLine(int(x0), int(yt), int(x0 + pw), int(yt))
+        if self._style.grid_on:
+            p.setPen(self._grid_pen())
+            for frac in (0.25, 0.50, 0.75, 1.0):
+                yt = base_y - frac * plot_h
+                p.drawLine(int(x0), int(yt), int(x0 + pw), int(yt))
 
         # Bars for each sample
         for si, (sid, pat) in enumerate(self._patterns):
@@ -807,7 +859,7 @@ class _DamagePlot(QWidget):
             if not fld:
                 continue
             sc = self._sample_color(si, sid)
-            bar_color = QColor(_FLD_COLOR) if sc is None else QColor(sc)
+            bar_color = QColor(self._style.fld_color) if sc is None else QColor(sc)
             alpha = max(0.35, 0.78 - si * 0.10) if n_samp > 1 else 0.88
             bar_color.setAlphaF(alpha)
             for length, proportion in fld.items():
@@ -870,11 +922,11 @@ class _DamagePlot(QWidget):
         p.setFont(QFont("Segoe UI", font_sz, QFont.Bold))
 
         # CT panel title — coloured italic label at top center
-        p.setPen(QPen(_CT_COLOR))
+        p.setPen(QPen(QColor(self._style.ct_color)))
         p.drawText(QRectF(ct_x0, 2, ct_w, _MARGIN_T - 2), Qt.AlignCenter, "5′ C→T")
 
         # GA panel title
-        p.setPen(QPen(_GA_COLOR))
+        p.setPen(QPen(QColor(self._style.ga_color)))
         p.drawText(QRectF(ga_x0, 2, ga_w, _MARGIN_T - 2), Qt.AlignCenter, "3′ G→A")
 
         # FLD panel title
@@ -894,7 +946,7 @@ class _DamagePlot(QWidget):
         """Draw CT/GA/FLD for multiple node groups, each with a distinct base color."""
         p.setRenderHint(QPainter.Antialiasing)
         W, H = self.width(), self.height()
-        p.fillRect(0, 0, W, H, QBrush(self._pb if self._light_mode else C_BG))
+        p.fillRect(0, 0, W, H, QBrush(self._outer_bg()))
 
         groups = self._overlay_groups
         if not groups:
@@ -937,6 +989,8 @@ class _DamagePlot(QWidget):
         self._draw_y_axis(p, ga_x0, plot_h, base_y, y_max, axis_title="", left_offset=ct_x0 + ct_w)
 
         n_groups = len(avg_groups)
+        avg_groups = [(nm, QColor(self._style.node_color(i, col.name())), *rest)
+                      for i, (nm, col, *rest) in enumerate(avg_groups)]
         for gi, (name, color, ct_avg, ga_avg, fld_norm, _) in enumerate(avg_groups):
             alpha = max(0.5, 0.85 - gi * 0.08) if n_groups > 1 else 0.85
             ct_col = QColor(color)
@@ -950,7 +1004,7 @@ class _DamagePlot(QWidget):
         self._draw_x_labels_ct(p, ct_x0, ct_w, base_y)
         self._draw_x_labels_ga(p, ga_x0, ga_w, base_y)
         self._draw_axes_labels(p, ct_x0, ga_x0, fld_x0, ct_w, ga_w, fld_w, base_y, plot_h, y_max)
-        self._draw_overlay_legend(p, ct_x0, ct_w, avg_groups)
+        self._draw_overlay_legend(p, ct_x0, ct_w, avg_groups, ga_x0=ga_x0, ga_w=ga_w, plot_h=plot_h)
 
     def _draw_overlay_fld(
         self, p: QPainter, avg_groups: list,
@@ -1000,9 +1054,11 @@ class _DamagePlot(QWidget):
 
     def _draw_overlay_legend(
         self, p: QPainter, ct_x0: int, ct_w: int, avg_groups: list,
+        ga_x0: int = 0, ga_w: int = 0, plot_h: int = 0,
     ) -> None:
-        """Node legend box in the top-right corner of the CT panel."""
-        if not avg_groups:
+        """Node legend box in the corner chosen by the style (top-right of the CT panel by default)."""
+        pos = self._style.legend_pos
+        if not avg_groups or pos in ("hidden", "below"):
             return
         font_sz = max(6, int(7 * self._font_scale))
         p.setFont(QFont("Segoe UI", font_sz))
@@ -1013,6 +1069,11 @@ class _DamagePlot(QWidget):
         box_h = len(avg_groups) * lh + 8
         box_x = ct_x0 + ct_w - box_w - 6
         box_y = _MARGIN_T + 4
+        if pos == "top-left":
+            box_x = ct_x0 + 6
+        elif pos == "bottom-right":
+            box_x = ga_x0 + ga_w - box_w - 6 if ga_w else box_x
+            box_y = _MARGIN_T + max(plot_h, box_h + 8) - box_h - 6
         bg = QColor(self._pb)
         bg.setAlphaF(0.88)
         p.fillRect(QRectF(box_x, box_y, box_w, box_h), QBrush(bg))
@@ -1031,14 +1092,51 @@ class _DamagePlot(QWidget):
                 nm += "…"
             p.drawText(QRectF(box_x + 14, cy, box_w - 16, lh), Qt.AlignVCenter | Qt.AlignLeft, nm)
 
-    def render_to_pixmap(self):
+    def _export_bg(self, theme):
+        from ..export_theme import normalise_theme, get_export_theme
+        theme = normalise_theme(theme) if theme else get_export_theme()
+        return theme, (_PLOT_BG if theme == "light" else C_BG)
+
+    def render_to_pixmap(self, theme=None):
+        """Render the plot to a pixmap on the export theme (white by default; ``theme='dark'`` for navy).
+        The on-screen light/dark mode is restored afterwards."""
         from qtpy.QtGui import QPixmap
-        pm = QPixmap(self.size())
-        pm.fill(C_BG)
-        rp = QPainter(pm)
-        self.render(rp)
-        rp.end()
+        theme, bg = self._export_bg(theme)
+        saved = self._light_mode
+        self._light_mode = (theme == "light")
+        try:
+            pm = QPixmap(self.size())
+            pm.fill(bg)
+            rp = QPainter(pm)
+            self.render(rp)
+            rp.end()
+        finally:
+            self._light_mode = saved
         return pm
+
+    def render_to_svg(self, path: str, theme=None) -> None:
+        """True vector SVG: paint the widget straight onto a QSvgGenerator (text stays <text>, curves stay
+        paths).  The old SVG export embedded render_to_pixmap() as a bitmap inside an <svg> wrapper.
+        Background follows the export theme (white by default)."""
+        from qtpy.QtSvg import QSvgGenerator
+        from qtpy.QtCore import QSize
+        theme, bg = self._export_bg(theme)
+        saved = self._light_mode
+        self._light_mode = (theme == "light")
+        try:
+            w, h = max(1, self.width()), max(1, self.height())
+            gen = QSvgGenerator()
+            gen.setFileName(path)
+            gen.setSize(QSize(w, h))
+            gen.setViewBox(QRectF(0, 0, w, h))
+            gen.setTitle("Fillet damage plot")
+            gen.setDescription("Generated by Fillet")
+            p = QPainter(gen)
+            p.fillRect(QRectF(0, 0, w, h), bg)
+            self.render(p)
+            p.end()
+        finally:
+            self._light_mode = saved
 
 
 # ─── Main panel widget ─────────────────────────────────────────────────────────
@@ -1097,6 +1195,7 @@ class DamagePanel(QWidget):
             "Lines represent individual samples; shaded area = filled ribbon below line."
         )
         hdr.addWidget(self._title_label)
+        hdr.addWidget(ExplainerButton("damage.plot"))      # W41a
         hdr.addStretch()
 
         self._reads_label = QLabel("")
@@ -1104,18 +1203,20 @@ class DamagePanel(QWidget):
         self._reads_label.setToolTip(
             "Number of reads used to compute the damage plot for this taxon.\n"
             "Preview mode uses up to 400 reads for fast display.\n"
-            "Click 'Load All' for the full read set (may be slow on NFS)."
+            "Click 'Load entire node' for every read of the node (may be slow on NFS; very large nodes ask first)."
         )
         hdr.addWidget(self._reads_label)
+        hdr.addWidget(ExplainerButton("damage.fragment_length"))      # W56: explains the fragment-length panel (right)
 
-        self._btn_load_all = QPushButton("Load All Reads")
+        self._btn_load_all = QPushButton("Load entire node")
         self._btn_load_all.setFixedHeight(22)
         self._btn_load_all.setEnabled(False)
         self._btn_load_all.setToolTip(
-            "Reload the damage plot using ALL reads for this taxon.\n"
+            "Reload the damage plot using ALL reads of the selected node (descendants included).\n"
             "Default quick-load uses ≤400 reads — sufficient for most display purposes.\n"
             "Use this before exporting for publication.\n"
-            "WARNING: may take several minutes on NFS-mounted databases."
+            "WARNING: may take several minutes on NFS-mounted databases; nodes over 20,000 reads ask first and at "
+            "most 200,000 reads are used."
         )
         self._btn_load_all.clicked.connect(self._reload_full)
         hdr.addWidget(self._btn_load_all)
@@ -1141,6 +1242,14 @@ class DamagePanel(QWidget):
         btn_font_dn.clicked.connect(self._font_smaller)
         hdr.addWidget(btn_font_dn)
 
+        self._btn_style = QPushButton("Style…")        # W60
+        self._btn_style.setFixedHeight(22)
+        self._btn_style.setToolTip("Colours, line widths, fill, background/grid, fonts, legend position and per-node "
+                                   "palette of this plot; presets: GUI dark, PDF style, Publication white. "
+                                   "Remembered, and used when you export.")
+        self._btn_style.clicked.connect(self._open_style_dialog)
+        hdr.addWidget(self._btn_style)
+
         self._btn_png = QPushButton("PNG / SVG")
         self._btn_png.setFixedHeight(22)
         self._btn_png.setToolTip("Export damage plot as PNG or SVG")
@@ -1150,13 +1259,61 @@ class DamagePanel(QWidget):
         layout.addLayout(hdr)
 
         self._plot = _DamagePlot()
-        self._plot.set_font_scale(self._font_scale)
+        self._settings = QSettings("TackleBox", "Fillet")
+        self._style = load_style(self._settings)
+        self._plot.set_style(self._style)
+        self._font_scale = self._plot._font_scale
+        self._last_overlay_results = None
         layout.addWidget(self._plot, stretch=1)
 
         # Legend row (per-sample colour dots, shown when > 1 sample)
         self._legend_row = QHBoxLayout()
         self._legend_row.setSpacing(10)
         layout.addLayout(self._legend_row)
+
+    def set_style(self, style: DamageStyle, persist: bool = True) -> None:
+        """Apply (and remember) a plot style; refresh the legend row for the current data."""
+        self._style = style
+        self._plot.set_style(style)
+        self._font_scale = self._plot._font_scale
+        if persist:
+            save_style(self._settings, style)
+        if self._last_overlay_results is not None and self._plot._overlay_mode:
+            self._fill_overlay_legend(self._last_overlay_results)
+
+    def damage_style(self) -> DamageStyle:
+        return self._style
+
+    def _open_style_dialog(self) -> None:
+        from .damage_style_dialog import DamageStyleDialog
+        dlg = DamageStyleDialog(self._style, self)
+        dlg.styleChanged.connect(self.set_style)
+        self._style_dialog = dlg
+        dlg.show()
+
+    def cancel_load(self) -> None:
+        """Cancel whatever this tab is loading (status-bar x / Esc)."""
+        self._timeout_timer.stop()
+        if self._overlay_loader is not None:
+            self._overlay_loader.cancel()
+            self._overlay_loader = None
+        try:
+            if self._thread is not None and self._thread.isRunning():
+                if self._worker is not None:
+                    self._worker.cancel()
+                self._thread.requestInterruption()
+                self._thread.quit()
+                self._thread.wait(300)
+        except RuntimeError:
+            pass
+        self._keep_until_done(self._thread)
+        self._thread = None
+        self._worker = None
+        self._load_gen = getattr(self, "_load_gen", 0) + 1     # a late result of the cancelled load is ignored
+        self._plot.set_loading(False)
+        self._title_label.setText("Load cancelled")
+        self._title_label.setStyleSheet(f"color: {C_DIM.name()}; font-style: italic;")
+        self._ensure_load_finished()
 
     def _ensure_load_finished(self) -> None:
         """Emit load_finished exactly once per load cycle (belt-and-suspenders).
@@ -1176,10 +1333,12 @@ class DamagePanel(QWidget):
     def _font_bigger(self) -> None:
         self._font_scale = min(2.0, self._font_scale * 1.2)
         self._plot.set_font_scale(self._font_scale)
+        self._style.font_scale = self._font_scale
 
     def _font_smaller(self) -> None:
         self._font_scale = max(0.5, self._font_scale / 1.2)
         self._plot.set_font_scale(self._font_scale)
+        self._style.font_scale = self._font_scale
 
     def set_sample_colors(self, colors: Dict[str, QColor]) -> None:
         self._sample_colors = dict(colors)
@@ -1191,7 +1350,10 @@ class DamagePanel(QWidget):
         db,
         selected_samples: Optional[List[str]] = None,
         limit: Optional[int] = _DMG_READ_LIMIT,
+        use_cache: bool = True,
     ) -> None:
+        # W63: use_cache=False (the "Recompute from reads" button) forces the live computation from the reads.
+        self._use_cache_now = bool(use_cache)
         # Store state for "Load All" reload. None vs [] must both survive
         # verbatim here -- a truthy "if selected_samples" collapsed an
         # explicit empty selection into "no filter", same bug as _DmgWorker's
@@ -1200,13 +1362,16 @@ class DamagePanel(QWidget):
         self._last_db_path = db.path
         self._last_selected = list(selected_samples) if selected_samples is not None else None
         self._current_limit = limit
+        if self._overlay_loader is not None:          # W60: a superseded overlay load must not paint over this one
+            self._overlay_loader.cancel()
+            self._overlay_loader = None
 
         loading_mode = "Loading all reads" if limit is None else "Loading damage"
         self._title_label.setText(f"{loading_mode} for {taxon_name}...")
         self._title_label.setStyleSheet(f"color: {C_DIM.name()}; font-style: italic;")
         self._reads_label.setText("")
         self._btn_load_all.setEnabled(False)
-        self._btn_load_all.setText("Load All Reads")
+        self._btn_load_all.setText("Load entire node")
         self._plot.clear()
         self._plot.set_loading(True)
         self._clear_legend()
@@ -1228,20 +1393,25 @@ class DamagePanel(QWidget):
         self._taxon_name = taxon_name
         self._primary_taxid = taxids[0] if taxids else ""
         self._load_finished_emitted = False   # arm the guard for this load cycle
-        thread = QThread(self)
-        worker = _DmgWorker(db.path, taxids, selected_samples, limit=limit)
+        self._load_gen = getattr(self, "_load_gen", 0) + 1     # W56: results of superseded loads are ignored
+        gen = self._load_gen
+        thread = QThread()                       # W66: unparented + process-wide graveyard (see load_guard)
+        keep_alive_until_finished(thread)
+        worker = _DmgWorker(db.path, taxids, selected_samples, limit=limit, use_cache=bool(use_cache))
         worker.moveToThread(thread)
         thread.started.connect(worker.run)
-        worker.finished.connect(self._on_loaded)
-        worker.error.connect(self._on_error)
+        worker.finished.connect(lambda patterns, _g=gen: self._on_loaded(patterns) if _g == self._load_gen else None)
+        worker.error.connect(lambda msg, _g=gen: self._on_error(msg) if _g == self._load_gen else None)
         worker.progress.connect(self.progress)   # forward to panel-level signal
         worker.finished.connect(thread.quit)
         worker.error.connect(thread.quit)
-        thread.finished.connect(self._timeout_timer.stop)
+        # (a superseded thread's `finished` must neither stop the NEW load's timeout timer, nor emit the NEW load's
+        #  load_finished early, nor clear the NEW thread's reference -- W56)
+        thread.finished.connect(lambda _g=gen: self._timeout_timer.stop() if _g == self._load_gen else None)
         # Safety net: if worker exits without emitting finished/error, still complete.
-        thread.finished.connect(self._ensure_load_finished)
-        thread.finished.connect(self._clear_thread)
-        thread.finished.connect(worker.deleteLater)
+        thread.finished.connect(lambda _g=gen: self._ensure_load_finished() if _g == self._load_gen else None)
+        thread.finished.connect(lambda _t=thread: self._clear_thread(_t))
+        # W66: worker is NOT deleteLater()-ed from the thread (the destructor would run in the worker thread and deadlock on the GIL against a main-thread QObject.connect); Python frees it on the GUI thread
         thread.finished.connect(thread.deleteLater)
         self._thread = thread
         self._worker = worker
@@ -1272,7 +1442,9 @@ class DamagePanel(QWidget):
         self._title_label.setStyleSheet("color: #c8a010; font-style: italic;")
         self._ensure_load_finished()
 
-    def _clear_thread(self) -> None:
+    def _clear_thread(self, thread=None) -> None:
+        if thread is not None and thread is not self._thread:
+            return      # a superseded thread finishing late must not drop the current thread's reference (W56)
         self._thread = None
         self._worker = None
 
@@ -1297,16 +1469,27 @@ class DamagePanel(QWidget):
             self._thread_graveyard.pop()
 
     def _reload_full(self) -> None:
-        """Reload damage plot using all reads (no cap). May be slow on NFS."""
+        """Reload the damage plot with ALL reads of the node ("Load entire node"). May be slow on NFS.
+
+        W56: a node larger than LARGE_NODE_READS asks first (count is an index-only COUNT), and "all" is bounded by
+        the memory ceiling ALL_HARD_CEILING instead of being unlimited."""
         if self._last_taxids is None or self._last_db_path is None:
             return
         from ..viewer_sqlite import ViewerDB
+        from .load_limit_bar import ALL_HARD_CEILING, LARGE_NODE_READS, confirm_large_node
         db = ViewerDB(self._last_db_path)
+        try:
+            n = db.count_reads(self._last_taxids, descendants=True)
+        except Exception:
+            n = 0
+        if n > LARGE_NODE_READS and not getattr(self, "_confirm_large", confirm_large_node)(self, n, "reads"):
+            return
         name = getattr(self, "_taxon_name", "?")
         self.load_damage(
             self._last_taxids, name, db,
             selected_samples=self._last_selected,
-            limit=_DMG_READ_LIMIT_FULL,
+            limit=_DMG_READ_LIMIT_FULL if _DMG_READ_LIMIT_FULL is not None else ALL_HARD_CEILING,
+            use_cache=False,          # W63: this button always recomputes from the reads (verification / no cache)
         )
 
     def load_overlay(
@@ -1321,7 +1504,9 @@ class DamagePanel(QWidget):
         if self._overlay_loader is not None:
             self._overlay_loader.cancel()
             self._overlay_loader = None
-        # Cancel any single-node load in progress
+        # Cancel any single-node load in progress (W60: and make its late result inert, it would otherwise replace the
+        # overlay with a single-node plot and a stray per-sample legend)
+        self._load_gen = getattr(self, "_load_gen", 0) + 1
         self._timeout_timer.stop()
         try:
             if self._thread is not None and self._thread.isRunning():
@@ -1358,17 +1543,9 @@ class DamagePanel(QWidget):
             self._ensure_load_finished()
             return
         try:
+            self._last_overlay_results = results
             self._plot.set_overlay_data(results)
-            self._clear_legend()
-            for name, color, pats in results:
-                total = sum(p.get("total_reads", 0) for _, p in pats)
-                dot = QLabel("■")
-                dot.setStyleSheet(f"color: {color.name()}; font-size: 10pt;")
-                lbl = QLabel(f"{name} ({total:,} reads)")
-                lbl.setStyleSheet(f"color: {C_DIM.name()}; font-size: 8pt;")
-                self._legend_row.addWidget(dot)
-                self._legend_row.addWidget(lbl)
-            self._legend_row.addStretch()
+            self._fill_overlay_legend(results)
             total_all = sum(p.get("total_reads", 0) for _, pats in
                             [(n, pats) for n, _, pats in results] for _, p in pats)
             self._title_label.setText(
@@ -1380,6 +1557,22 @@ class DamagePanel(QWidget):
             self._title_label.setStyleSheet(f"color: {C_DIM.name()};")
         finally:
             self._ensure_load_finished()
+
+    def _fill_overlay_legend(self, results: list) -> None:
+        """Legend row under the plot (only when the style puts the legend 'below'; otherwise the plot draws it)."""
+        self._clear_legend()
+        if self._style.legend_pos != "below":
+            return
+        for i, (name, color, pats) in enumerate(results):
+            total = sum(p.get("total_reads", 0) for _, p in pats)
+            col = QColor(self._style.node_color(i, color.name()))
+            dot = QLabel("■")
+            dot.setStyleSheet(f"color: {col.name()}; font-size: 10pt;")
+            lbl = QLabel(f"{name} ({total:,} reads)" if total else f"{name} (no reads)")
+            lbl.setStyleSheet(f"color: {C_DIM.name()}; font-size: 8pt;")
+            self._legend_row.addWidget(dot)
+            self._legend_row.addWidget(lbl)
+        self._legend_row.addStretch()
 
     def _on_overlay_error(self, msg: str) -> None:
         self._plot.set_loading(False)
@@ -1401,11 +1594,12 @@ class DamagePanel(QWidget):
         self._thread = None
         self._worker = None
         self._plot.clear()
+        self._last_overlay_results = None
         self._title_label.setText("Damage pattern")
         self._title_label.setStyleSheet(f"color: {C_DIM.name()}; font-style: italic;")
         self._reads_label.setText("")
         self._btn_load_all.setEnabled(False)
-        self._btn_load_all.setText("Load All Reads")
+        self._btn_load_all.setText("Load entire node")
         self._last_taxids = None
         self._last_db_path = None
         self._last_selected = None
@@ -1429,8 +1623,10 @@ class DamagePanel(QWidget):
             for _, p in patterns
         )
 
-        is_full = self._current_limit is None
-        is_capped = (not is_full) and (total >= (self._current_limit or _DMG_READ_LIMIT))
+        from .load_limit_bar import ALL_HARD_CEILING
+        from_cache = bool(patterns) and all(p.get("from_cache") for _, p in patterns)     # W63
+        is_full = self._current_limit is None or self._current_limit >= ALL_HARD_CEILING
+        is_capped = (not from_cache) and (not is_full) and (total >= (self._current_limit or _DMG_READ_LIMIT))
 
         if not has_data:
             self._title_label.setText(
@@ -1440,27 +1636,36 @@ class DamagePanel(QWidget):
             self._title_label.setText(f"{name}  -  {total:,} reads")
         self._title_label.setStyleSheet(f"color: {C_TEXT.name()};")
 
-        if is_full:
+        if from_cache:
+            self._reads_label.setText(f"all {total:,} reads (precomputed)")
+            self._reads_label.setStyleSheet(f"color: {C_DIM.name()}; font-size: 8pt;")
+            self._reads_label.setToolTip(
+                "Computed from ALL reads of this node (descendants included): the per-taxon damage counts were "
+                "precomputed when the file was written (or by 'fillet add-gui-cache') and are summed here.\n"
+                "'Recompute from reads' re-derives the same numbers live from the stored alignments.")
+            self._btn_load_all.setEnabled(self._last_db_path is not None)
+            self._btn_load_all.setText("Recompute from reads")
+        elif is_full:
             self._reads_label.setText("(all reads)")
             self._reads_label.setStyleSheet(f"color: {C_DIM.name()}; font-size: 8pt;")
             self._reads_label.setToolTip("Full read set loaded.")
             self._btn_load_all.setEnabled(False)
-            self._btn_load_all.setText("All Reads Loaded")
+            self._btn_load_all.setText("Entire node loaded")
         elif is_capped:
             self._reads_label.setText("≤400-read preview")
             self._reads_label.setStyleSheet("color: #c8a010; font-size: 8pt;")
             self._reads_label.setToolTip(
                 "Damage is computed from a ≤400-read preview for speed.\n"
-                "Click 'Load All Reads' to reload using the full read set.\n"
+                "Click 'Load entire node' to reload using every read of the node.\n"
                 "The preview is sufficient for most analysis; use full load before exporting."
             )
             self._btn_load_all.setEnabled(self._last_db_path is not None)
-            self._btn_load_all.setText("Load All Reads")
+            self._btn_load_all.setText("Load entire node")
         else:
             self._reads_label.setText("")
             self._reads_label.setToolTip("")
             self._btn_load_all.setEnabled(False)
-            self._btn_load_all.setText("Load All Reads")
+            self._btn_load_all.setText("Load entire node")
 
         try:
             self._plot.set_data(patterns, self._sample_colors)
@@ -1478,14 +1683,20 @@ class DamagePanel(QWidget):
                     self._legend_row.addWidget(lbl)
                 self._legend_row.addStretch()
 
-            # Emit per-sample terminus C→T rates for spider/auth panel updates.
-            # Use the first position of ct_5p (5′ terminus) — the aDNA signal position.
+            # Emit per-sample terminal C→T rates for the auth panel.
+            # W23: the POOLED rate over the first 5 aligned positions (not position 1 alone: it is 0
+            # under local alignment, -T 0, and ~1.5x the pooled rate under whole-read, -T 1), and a
+            # sample with fewer than 20 reference-C observations in that window is left out (an empty
+            # denominator used to emit 0.0, indistinguishable from "no damage").
             if self._primary_taxid and has_data:
+                from fillet.authenticity_spokes import pooled_terminal_from_pattern
                 per_sample_ct: dict = {}
                 for sid, pat in patterns:
-                    ct_list = pat.get("ct_5p") or []
-                    per_sample_ct[sid] = float(ct_list[0]) if ct_list else 0.0
-                self.terminus_ready.emit(self._primary_taxid, per_sample_ct)
+                    _ct5, _ga5 = pooled_terminal_from_pattern(pat)
+                    if _ct5 is not None:
+                        per_sample_ct[sid] = float(_ct5)
+                if per_sample_ct:
+                    self.terminus_ready.emit(self._primary_taxid, per_sample_ct)
         except Exception as exc:
             self._title_label.setText(f"Render error: {exc}")
             self._title_label.setStyleSheet(f"color: {C_DIM.name()};")
@@ -1506,11 +1717,7 @@ class DamagePanel(QWidget):
         if not path:
             return
         if path.lower().endswith(".svg"):
-            from qtpy.QtWidgets import QGraphicsScene
-            scene = QGraphicsScene()
-            pm = self._plot.render_to_pixmap()
-            item = scene.addPixmap(pm)
-            _render_scene_to_svg(scene, scene.sceneRect(), path)
+            self._plot.render_to_svg(path)  # vector (was: pixmap embedded in the SVG)
         else:
             pm = self._plot.render_to_pixmap()
             # QPixmap.save() reports failure (unwritable dir, disk full) by

@@ -401,8 +401,8 @@ class TestSpeciesOnlyFilter:
             ("100", "TestGenus", "genus", "10", 200),   # LCA-called at genus too
             ("1000", "TestSpecies", "species", "100", 500),
         ])
-        all_cands = get_assembly_candidates(db_path, min_tier="D")
-        species_cands = get_assembly_candidates(db_path, min_tier="D", species_only=True)
+        all_cands = get_assembly_candidates(db_path, min_tier="?")
+        species_cands = get_assembly_candidates(db_path, min_tier="?", species_only=True)
         assert {c.taxon_id for c in all_cands} == {"10", "100", "1000"}
         assert {c.taxon_id for c in species_cands} == {"1000"}
 
@@ -414,7 +414,7 @@ class TestSpeciesOnlyFilter:
             ("1000", "TestSpecies", "species", "100", 500),
             ("1001", "TestSubspecies", "subspecies", "1000", 300),
         ])
-        species_cands = get_assembly_candidates(db_path, min_tier="D", species_only=True)
+        species_cands = get_assembly_candidates(db_path, min_tier="?", species_only=True)
         assert {c.taxon_id for c in species_cands} == {"1000", "1001"}
 
 

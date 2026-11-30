@@ -437,28 +437,32 @@ def _spider_node_item(tier):
     return item
 
 
+def _poly_edge_color_names(painter):
+    """Colours of every pen set on the painter (v4: the data-polygon edge carries the tier colour; the
+    old tier-coloured border circle became the split C/A ring)."""
+    return {c.args[0].color().name() for c in painter.setPen.call_args_list
+            if c.args and hasattr(c.args[0], "color")}
+
+
 class TestSpiderNodeTierColours:
     def test_tier_zero_uses_the_canonical_red_not_grey(self):
         item = _spider_node_item(tier=0)
         painter = MagicMock()
         item._draw_spider_node(painter, r=10.0)
-        outer_border_pen = painter.setPen.call_args_list[-1].args[0]
-        assert outer_border_pen.color().name() == _AUTH_TIER_COLORS[0].darker(130).name()
+        assert _poly_edge_color_names(painter) & {_AUTH_TIER_COLORS[0].name()}
 
     def test_tier_five_uses_the_canonical_blue_grey_not_red(self):
         item = _spider_node_item(tier=5)
         painter = MagicMock()
         item._draw_spider_node(painter, r=10.0)
-        outer_border_pen = painter.setPen.call_args_list[-1].args[0]
-        assert outer_border_pen.color().name() == _AUTH_TIER_COLORS[5].darker(130).name()
+        assert _poly_edge_color_names(painter) & {_AUTH_TIER_COLORS[5].name()}
 
     def test_tiers_one_through_four_match_canonical_palette(self):
         for tier in (1, 2, 3, 4):
             item = _spider_node_item(tier=tier)
             painter = MagicMock()
             item._draw_spider_node(painter, r=10.0)
-            outer_border_pen = painter.setPen.call_args_list[-1].args[0]
-            assert outer_border_pen.color().name() == _AUTH_TIER_COLORS[tier].darker(130).name()
+            assert _poly_edge_color_names(painter) & {_AUTH_TIER_COLORS[tier].name()}
 
 
 class TestSpiderNodeNaNRadiusIsNeutralNotTheFloor:
@@ -489,18 +493,44 @@ class TestSpiderNodeNaNRadiusIsNeutralNotTheFloor:
         item._spider_vals = [float("nan"), 0.5, 0.5, 0.5, 0.5, 0.5, 0.5]
         radii = self._polygon_vertex_radii(item, r=10.0)
         assert radii[0] == pytest.approx(_SPIDER_NA_RADIUS_FRAC * 10.0)
-        assert radii[0] != pytest.approx(0.05 * 10.0), (
-            "a NaN spoke must not render at the old near-zero floor radius"
-        )
+        # fix round 2: a mid-radius (0.5) N/A vertex read like a 50% value; the
+        # N/A vertex now sits at the centre sliver (the true-length convention).
+        assert radii[0] < 0.2 * 10.0, "a NaN spoke must not read like a mid-radius value"
+
+    def test_undamaged_library_damage_is_drawn_grey_hatched_not_scored(self):
+        from qtpy.QtCore import Qt
+        from fillet.authenticity_spokes import SpokeContext
+        import fillet.gui.tree_graphics as tg
+        tg.set_spoke_context(SpokeContext(library_excess=0.0))
+        try:
+            data = {"taxid": "9", "name": "Test", "rank": "species", "flags": [],
+                    "metrics": {"authenticity_tier": 1, "by_sample": {},
+                                "terminus_ct_n": 5000, "terminus_ga_n": 5000,
+                                "interior_ct_rate": 0.01, "interior_ga_rate": 0.01,
+                                "terminus_ct_5p": 0.01, "terminus_ga_3p": 0.01,
+                                "cumulative_hard_reads": 5000, "direct_weighted_reads": 500,
+                                "evidence_reads": 10},
+                    "children": []}
+            item = _NodeItem(_LayoutNode(data, depth=0, parent=None), radius=10.0,
+                             color=QColor("#888888"), sample_colors={})
+        finally:
+            tg.set_spoke_context(None)
+        assert item._spider_dmg_muted
+        painter = MagicMock()
+        item._draw_spider_node(painter, r=10.0)
+        brushes = [c.args[0] for c in painter.setBrush.call_args_list if c.args]
+        assert any(getattr(b, "style", lambda: None)() == Qt.BDiagPattern for b in brushes)
 
     def test_real_values_unaffected_by_the_nan_handling(self):
         item = _spider_node_item(tier=1)
         item._spider_vals = [0.0, 0.3, 0.7, 1.0, 0.5, 0.5, 0.5]
         radii = self._polygon_vertex_radii(item, r=10.0)
-        assert radii[0] == pytest.approx(0.05 * 10.0)  # floor still applies to real 0.0
-        assert radii[1] == pytest.approx(0.3 * 10.0)
-        assert radii[2] == pytest.approx(0.7 * 10.0)
-        assert radii[3] == pytest.approx(1.0 * 10.0)
+        # v4: vertices are in DISPLAY order (Damage, Blank ctrl, Coverage, Reads, Posterior, ...)
+        assert radii[0] == pytest.approx(0.05 * 10.0)  # Damage: floor still applies to real 0.0
+        assert radii[1] == pytest.approx(0.5 * 10.0)   # Blank ctrl
+        assert radii[2] == pytest.approx(0.3 * 10.0)   # Coverage
+        assert radii[3] == pytest.approx(1.0 * 10.0)   # Reads
+        assert radii[4] == pytest.approx(0.7 * 10.0)   # Posterior
 
 
 class TestEcoSupportBadge:

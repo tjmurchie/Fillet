@@ -18,7 +18,7 @@ from qtpy.QtWidgets import (
     QCheckBox, QProgressBar, QLineEdit,
     QShortcut, QSpinBox, QDoubleSpinBox, QInputDialog, QMenu, QAction,
     QDialog, QDialogButtonBox, QFormLayout, QGroupBox, QTabWidget,
-    QPlainTextEdit,
+    QPlainTextEdit, QSplitter, QTabBar, QToolButton,
 )
 from qtpy.QtGui import (
     QIcon, QPixmap, QPainter, QColor, QBrush, QPen,
@@ -26,7 +26,14 @@ from qtpy.QtGui import (
 )
 from qtpy.QtCore import Qt, QSize, QRect, QPoint, QSettings, Signal, QTimer, QUrl, QObject, QThread, QEvent
 
+from .explainer_widgets import ExplainerButton, ExplainerHub, attach_explainer, explainer_label   # W41a
 from fillet.authenticity_spokes import worst_sample_tier_and_badge
+from fillet.authenticity_spokes import (
+    TIER_SHORT as _TIER_SHORT, TIER_GLYPHS as _TIER_GLYPHS, TIER_LEGACY_NOTE as _TIER_LEGACY_NOTE,
+    tier_legend_text as _tier_legend_text, tier_tooltip_text as _tier_tooltip_text,
+    tier_fraction_text as _tier_fraction_text,
+    terminal_damage_summary, peak_rate_text, mean_damage_score_text,
+)
 from fillet.sim_colors import (
     SIM_FP_MODERATE_SPECIES as _FP_MODERATE_SPECIES_HEX,
     SIM_FP_MODERATE_ANCESTRAL as _FP_MODERATE_ANCESTRAL_HEX,
@@ -195,7 +202,7 @@ THEMES: Dict[str, dict] = {
     },
     "Dracula": {
         "C_BG":    "#282a36", "C_PANEL": "#313244",
-        "C_BORDER":"#44475a", "C_TEXT":  "#f8f8f2", "C_DIM": "#6272a4",
+        "C_BORDER":"#44475a", "C_TEXT":  "#f8f8f2", "C_DIM": "#8f9bc7",   # W33: #6272a4 was 2.6:1 on the panel
         "qt_window":"#313244", "qt_base": "#282a36", "qt_alt": "#343645",
         "qt_tip":  "#3c3e4e", "qt_btn":  "#44475a",
         "qt_high": "#bd93f9", "qt_text": "#f8f8f2",
@@ -209,12 +216,15 @@ THEMES: Dict[str, dict] = {
     },
     "Solarized Light": {
         "C_BG":    "#fdf6e3", "C_PANEL": "#eee8d5",
-        "C_BORDER":"#cdc9bc", "C_TEXT":  "#073642", "C_DIM": "#93a1a1",
+        "C_BORDER":"#cdc9bc", "C_TEXT":  "#073642", "C_DIM": "#657b83",   # W33: #93a1a1 was 2.6:1 on the page
         "qt_window":"#eee8d5", "qt_base": "#fdf6e3", "qt_alt": "#f4efdc",
         "qt_tip":  "#fdf6e3", "qt_btn":  "#e5dfc8",
         "qt_high": "#268bd2", "qt_text": "#073642",
     },
 }
+
+# Theme used on a fresh profile (no saved display/theme). A saved choice always wins (W33).
+DEFAULT_THEME = "Solarized Dark"
 
 # Per-panel tree view style presets — override C_TREE_BG/TEXT/DIM independent of main theme.
 _TREE_STYLES: Dict[str, Optional[dict]] = {
@@ -228,7 +238,7 @@ _TREE_STYLES: Dict[str, Optional[dict]] = {
 
 def apply_theme(name: str) -> None:
     """Mutate the module-level QColor singletons to match the named theme and update Qt palette."""
-    t = THEMES.get(name, THEMES["Dark Navy"])
+    t = THEMES.get(name, THEMES[DEFAULT_THEME])
     C_BG.setNamedColor(t["C_BG"])
     C_PANEL.setNamedColor(t["C_PANEL"])
     C_BORDER.setNamedColor(t["C_BORDER"])
@@ -263,7 +273,7 @@ def apply_theme(name: str) -> None:
     app.setPalette(pal)
 
 
-def apply_tree_style(style: str, theme_name: str = "Dark Navy") -> None:
+def apply_tree_style(style: str, theme_name: str = DEFAULT_THEME) -> None:
     """Mutate C_TREE_BG/TEXT/DIM to reflect the chosen tree-panel style.
 
     Call this after apply_theme() so overrides take effect.
@@ -272,7 +282,7 @@ def apply_tree_style(style: str, theme_name: str = "Dark Navy") -> None:
     ts = _TREE_STYLES.get(style)
     if ts is None:
         # Auto: re-sync from main theme (apply_theme already did this, nothing extra needed)
-        t = THEMES.get(theme_name, THEMES["Dark Navy"])
+        t = THEMES.get(theme_name, THEMES[DEFAULT_THEME])
         C_TREE_BG.setNamedColor(t["C_BG"])
         C_TREE_TEXT.setNamedColor(t["C_TEXT"])
         C_TREE_DIM.setNamedColor(t["C_DIM"])
@@ -469,6 +479,7 @@ class TopTaxaTable(QTableWidget):
     node_selected = Signal(dict)
     show_in_tree_requested = Signal(str)  # taxid
     extract_requested = Signal(str)       # taxid
+    open_alignment_requested = Signal(str, str)   # W41a: taxid, name
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -503,6 +514,9 @@ class TopTaxaTable(QTableWidget):
         act_extract = QAction(f"Extract reads for '{name}'…", self)
         act_extract.triggered.connect(lambda: self.extract_requested.emit(taxid))
         menu.addAction(act_extract)
+        act_aln = QAction("Open large alignment window", self)      # W41a
+        act_aln.triggered.connect(lambda: self.open_alignment_requested.emit(taxid, name))
+        menu.addAction(act_aln)
         menu.addSeparator()
         act_copy_name = QAction("Copy name", self)
         act_copy_name.triggered.connect(lambda: QApplication.clipboard().setText(name))
@@ -534,17 +548,16 @@ class TopTaxaTable(QTableWidget):
         sf = getattr(self, "_support_filter", "all")
 
         def _passes_support(n: dict) -> bool:
-            reads = int((n.get("metrics") or {}).get("hard_reads") or 0)
-            flags = n.get("flags") or []
+            # W41a: the list view applies the SAME rule as the tree (tree_graphics._SUPPORT_LEVELS /
+            # _node_passes_support), on the taxon's own clade-level numbers. (It used to treat only
+            # Confident/High/Flagged and silently show everything for Moderate, 3 reads and 10 reads.)
             if sf == "all":
                 return True
-            if sf == "confident":
-                return reads >= 10 and "low_read_support" not in flags
-            if sf == "high":
-                return reads >= 100 and "low_read_support" not in flags
-            if sf == "flagged":
-                return len(flags) > 0
-            return True
+            from .tree_graphics import _LayoutNode, _node_passes_support
+            try:
+                return _node_passes_support(_LayoutNode(n, 0), sf)
+            except Exception:
+                return True
 
         nm = self._name_filter
         min_r = self._min_reads
@@ -552,13 +565,8 @@ class TopTaxaTable(QTableWidget):
 
         def _node_damage(n: dict) -> float:
             m = n.get("metrics") or {}
-            d = float(m.get("mean_damage_score") or 0)
-            if d == 0:
-                by_s = m.get("by_sample") or {}
-                if by_s:
-                    vals = [float((sm or {}).get("mean_damage_score") or 0) for sm in by_s.values()]
-                    d = sum(vals) / len(vals) if vals else 0
-            return d
+            from ..authenticity_spokes import node_mean_damage_score   # W41b (B7): pooled, non-blank, hard-read-weighted
+            return node_mean_damage_score(m)
 
         filtered = [
             n for n in self._nodes
@@ -679,8 +687,11 @@ def _hash_path(path: str) -> str:
     return hashlib.md5(path.encode()).hexdigest()[:12]
 
 
-def _render_scene_to_svg(scene, rect, path: str) -> None:
-    """Render a QGraphicsScene to an SVG file via QSvgGenerator."""
+def _render_scene_to_svg(scene, rect, path: str, background=None) -> None:
+    """Render a QGraphicsScene to an SVG file via QSvgGenerator.
+
+    ``background`` (QColor, optional): paint a full-page background rect first (QSvgGenerator output is
+    transparent otherwise, which leaves light-coloured labels unreadable on a white page)."""
     from qtpy.QtSvg import QSvgGenerator
     gen = QSvgGenerator()
     gen.setFileName(path)
@@ -690,20 +701,96 @@ def _render_scene_to_svg(scene, rect, path: str) -> None:
     gen.setDescription("Generated by Fillet")
     painter = QPainter(gen)
     painter.setRenderHint(QPainter.Antialiasing)
+    if background is not None:
+        painter.fillRect(rect, background)
     scene.render(painter, source=rect)
     painter.end()
 
 
+def export_scene_themed(scene_getter, path: str, theme: Optional[str] = None, refresh=None,
+                        rect_fn=None, title: str = "Fillet taxonomy tree") -> None:
+    """Export a QGraphicsScene as PNG/SVG on the export-theme background (white by default).
+    Thin wrapper over :func:`fillet.export_theme.export_scene_themed`."""
+    from ..export_theme import export_scene_themed as _impl
+    _impl(scene_getter, path, theme, refresh=refresh, rect_fn=rect_fn, title=title)
+
+
 # ─── Taxon detail panel ───────────────────────────────────────────────────────
+
+class _ElidedLabel(QLabel):
+    """W39: single-line label that elides with '…' instead of forcing the column wider.
+    The full text is always available as a tooltip (plus any extra tip text), so a long
+    row header can never push the value column off-screen."""
+
+    def __init__(self, text: str = "", max_width: int = 130, parent=None):
+        super().__init__(text, parent)
+        self._full = text
+        self._extra_tip = ""
+        self._max_w = int(max_width)
+        self.setWordWrap(False)
+        self.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Preferred)
+
+    def full_text(self) -> str:
+        return self._full
+
+    def setExtraTip(self, tip: str) -> None:
+        self._extra_tip = tip or ""
+        QLabel.setToolTip(self, self._extra_tip)   # keep toolTip() truthful; display is handled in event()
+
+    def is_elided(self) -> bool:
+        return self.fontMetrics().horizontalAdvance(self._full) > self._avail_width()
+
+    def _avail_width(self) -> int:
+        w = self.width() if self.width() > 0 else self._max_w
+        return max(10, min(w, self._max_w) - 2 * self.margin() - 2)
+
+    def sizeHint(self) -> QSize:
+        fm = self.fontMetrics()
+        w = min(fm.horizontalAdvance(self._full) + 4, self._max_w)
+        return QSize(w, super().sizeHint().height())
+
+    def minimumSizeHint(self) -> QSize:
+        return QSize(36, super().minimumSizeHint().height())
+
+    def paintEvent(self, ev) -> None:
+        p = QPainter(self)
+        p.setPen(self.palette().color(self.foregroundRole()))
+        p.setFont(self.font())
+        txt = self.fontMetrics().elidedText(self._full, Qt.ElideRight, max(10, self.width() - 2))
+        p.drawText(self.rect(), int(Qt.AlignLeft | Qt.AlignTop), txt)
+        p.end()
+
+    def event(self, ev) -> bool:
+        if ev.type() == QEvent.ToolTip:
+            from qtpy.QtWidgets import QToolTip
+            parts = []
+            if self.fontMetrics().horizontalAdvance(self._full) > max(10, self.width() - 2):
+                parts.append(self._full)
+            if self._extra_tip:
+                parts.append(self._extra_tip)
+            if parts:
+                QToolTip.showText(ev.globalPos(), "\n\n".join(parts), self)
+            else:
+                QToolTip.hideText()
+            ev.accept()
+            return True
+        return super().event(ev)
+
 
 class TaxonDetailPanel(QWidget):
     navigate_requested = Signal(str)  # taxid — emitted when a breadcrumb link is clicked
 
     # Field tooltip definitions — shown when tips are enabled
     _FIELD_TIPS: Dict[str, str] = {
-        "Hard reads":
-            "Number of reads directly assigned to this taxon (not inherited from children). "
+        "Direct reads":
+            "Number of reads assigned directly to this taxon (not inherited from its children). "
             "A read counts here only when RELIC-LCA's final LCA descent stops at exactly this node.",
+        "Clade reads":
+            "Reads assigned to this taxon plus all of its descendants (the clade total). "
+            "Always at least as large as the direct reads.",
+        "Hard reads":
+            "Reads counted whole (one read = one count), as opposed to weighted reads, which split a read "
+            "between candidate taxa by posterior.",
         "Weighted reads":
             "Sum of per-read posterior probabilities at this node. More reliable than hard reads — "
             "a read assigned with 0.7 confidence contributes 0.7, not 1.",
@@ -713,6 +800,21 @@ class TaxonDetailPanel(QWidget):
         "Conflicted reads":
             "Reads where two or more alignment paths pointed to incompatible taxa. "
             "Assigned to their LCA but flagged as uncertain.",
+        "Conflicted fraction":
+            "Share of this taxon's direct reads whose candidate taxa lie in different, unrelated branches "
+            "of the tree (cross-clade conflict). At 50% or more a [~] marker is shown: treat the call as tentative.",
+        "Covered windows":
+            "Number of distinct 50-base stretches of reference sequence (summed over all references) that "
+            "received at least one read. Real genomes are hit in many places; a false positive from one "
+            "conserved locus is hit in only a few.",
+        "Win/ref (mean)":
+            "Covered windows divided by the number of unique references: the average number of distinct "
+            "50-base stretches hit per reference. Very low values together with a high stack score point to "
+            "a single conserved locus rather than a genome.",
+        "Max per-ref SES":
+            "Stack excess score of the worst reference: how much more concentrated the reads are in the "
+            "busiest 50-base stretch than an even spread would predict (about 1 = evenly spread; large = "
+            "pile-up on one spot, a classic false-positive sign).",
         "Blank fraction":
             "Fraction of this taxon's weighted reads that also appear in negative controls "
             "(extraction blanks, field blanks, library blanks). Values >0.1 suggest laboratory contamination.",
@@ -731,18 +833,32 @@ class TaxonDetailPanel(QWidget):
             "near 0 = reads spread evenly (credible).",
         "Unique refs":
             "Number of distinct reference sequences that received at least one aligned read.",
-        "Mean damage":
-            "Average ancient DNA damage score across all assigned reads. "
-            "Computed as mean of C→T rate at the 5' terminus and G→A rate at 3' terminus. "
-            "Values >0.1 are consistent with genuine ancient DNA.",
-        "Max damage":
-            "Highest single-read damage score. Useful for detecting individual highly-damaged reads "
-            "that may anchor the damage estimate.",
+        # W23: units are PERCENT in this pane (same as the spoke popup and the damage plots).
+        "Mean damage (%)":
+            "Mean per-read damage score, in percent: for each read, the mean of its C→T rate over the first 5 "
+            "aligned positions and its G→A rate over the last 5 (a window with no reference C or G counts as 0), "
+            "averaged over this taxon's reads (hard-read-weighted pool across samples). It is diluted: about "
+            "0.6-0.85x the pooled terminal rate (see the Peak rows) and about 0.4x the position-1 rate, and it "
+            "also counts ordinary sequencing differences. It is NOT the Damage spoke, which tests the terminal "
+            "excess above the interior background. There is no universal cut-off for 'genuine aDNA': bacteria "
+            "in a damaged library sit at about 5-9% and a divergent modern taxon in an undamaged library can "
+            "reach 3%, so judge it against the library (Damage spoke and library tick), not against a fixed value.",
+        "Peak C→T 5' (%)":
+            "Pooled C→T rate over the first 5 aligned positions of the reads of this taxon (and its descendants; "
+            "sum of C→T counts over sum of reference-C observations), in percent. Shown only when it exceeds the "
+            "interior (positions 11-20) background significantly (exact binomial test, Sidak-corrected); otherwise "
+            "n/a. 95% LB = one-sided Wilson lower bound (shown when the peak was measured on this taxon itself). "
+            "Position 1 alone is not used: it is 0 under local alignment (-T 0) and about 1.5x this value under "
+            "whole-read alignment (-T 1).",
+        "Peak G→A 3' (%)":
+            "Pooled G→A rate over the last 5 aligned positions of the reads of this taxon (and its descendants), in "
+            "percent. Shown only when it exceeds the interior background significantly (exact binomial test, "
+            "Sidak-corrected); otherwise n/a. 95% LB = one-sided Wilson lower bound (shown when the peak was "
+            "measured on this taxon itself). Position 1 alone is not used (0 under -T 0, about 1.5x under -T 1).",
         "Authenticity":
-            "Multi-proxy authenticity tier (★/●/◆/▲/○/✕). "
-            "Tier 1 (★) = 4+ independent lines of evidence incl. strong damage; Tier 0 (✕) = flagged/unreliable. "
-            "Evidence lines: damage, breadth, LCA posterior, blank fraction, "
-            "ecological prior, palynology, fossil record.",
+            "Damage scores and the evidence tier (★/●/◆/▲/○/✕). The tier is a yes/no tally of evidence lines, "
+            "not an authenticity verdict.",
+        "Evidence tier": _tier_legend_text(None) + "\n" + _TIER_LEGACY_NOTE,
         "RPM":
             "Reads per million — hard reads normalised by total input reads × 10⁶. "
             "Enables comparison across libraries with different sequencing depths.",
@@ -834,14 +950,45 @@ class TaxonDetailPanel(QWidget):
         self._title = QLabel("No selection")
         self._title.setFont(QFont("Segoe UI", 12, QFont.Bold))
         self._title.setWordWrap(True)
-        outer.addWidget(self._title)
+        _title_row = QHBoxLayout()      # W41a: title + "?" button for the details table
+        _title_row.setContentsMargins(0, 0, 0, 0)
+        _title_row.setSpacing(4)
+        _title_row.addWidget(self._title, 1)
+        self._details_explainer_btn = ExplainerButton("details.table")
+        _title_row.addWidget(self._details_explainer_btn, 0, Qt.AlignTop)
+        outer.addLayout(_title_row)
 
         # Scroll area holds the dynamic content rebuilt on each show_node()
         self._scroll = QScrollArea()
         self._scroll.setWidgetResizable(True)
         self._scroll.setFrameShape(QFrame.NoFrame)
         self._scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
-        outer.addWidget(self._scroll, 1)
+        self._scroll.setMinimumHeight(60)
+
+        # W13: the details table (top) and the spider chart (bottom) share the dock height through a vertical
+        # QSplitter so the chart can use much more of the space; the divider position is remembered (QSettings).
+        self._detail_splitter = QSplitter(Qt.Vertical)
+        self._detail_splitter.setObjectName("detail_splitter")
+        self._detail_splitter.setChildrenCollapsible(False)
+        self._detail_splitter.setHandleWidth(7)
+        self._detail_splitter.setStyleSheet("QSplitter::handle { background:#2c3a4a; margin:1px 40px; border-radius:2px; }"
+                                            "QSplitter::handle:hover { background:#5588aa; }")
+        self._detail_splitter.addWidget(self._scroll)
+        _spider_box = QWidget()
+        _spider_box_lay = QVBoxLayout(_spider_box)
+        _spider_box_lay.setContentsMargins(0, 0, 0, 0)
+        _spider_box_lay.setSpacing(0)
+        self._detail_splitter.addWidget(_spider_box)
+        self._detail_splitter.setStretchFactor(0, 11)    # default split: details ~48%, chart ~52% of the height
+        self._detail_splitter.setStretchFactor(1, 12)
+        self._detail_splitter.splitterMoved.connect(self._save_detail_splitter)
+        outer.addWidget(self._detail_splitter, 1)
+        _st = self._settings.value(self.SPLITTER_KEY)
+        if _st:
+            try:
+                self._detail_splitter.restoreState(_st)
+            except Exception:
+                pass
 
         # Spider graph — authenticity radar chart (updates on each node selection)
         _spider_hdr_row = QHBoxLayout()
@@ -861,11 +1008,12 @@ class TaxonDetailPanel(QWidget):
         )
         self._spider_refresh_btn.clicked.connect(self._refresh_display)
         _spider_hdr_row.addWidget(self._spider_refresh_btn)
-        outer.addLayout(_spider_hdr_row)
+        _spider_box_lay.addLayout(_spider_hdr_row)
 
         from .spider_widget import SpiderGraphWidget
         self._spider = SpiderGraphWidget()
-        outer.addWidget(self._spider)
+        self._spoke_ctx = None   # authenticity_spokes.SpokeContext, set per opened .fillet
+        _spider_box_lay.addWidget(self._spider, 1)
 
         # Cache of the last real show_node()/show_multi_nodes() call, so the
         # refresh button above can replay it without needing fresh data from
@@ -913,6 +1061,29 @@ class TaxonDetailPanel(QWidget):
         self._inner = QWidget()
         self._scroll.setWidget(self._inner)
 
+    SPLITTER_KEY = "taxonDetails/splitterState"
+    DEFAULT_CHART_FRACTION = 0.52     # share of the splitter height given to the chart when there is no saved state
+
+    def showEvent(self, e) -> None:
+        super().showEvent(e)
+        if not getattr(self, "_split_default_done", False):
+            self._split_default_done = True
+            if not self._settings.value(self.SPLITTER_KEY):
+                QTimer.singleShot(0, self._apply_default_split)
+
+    def _apply_default_split(self) -> None:
+        h = self._detail_splitter.height()
+        if h > 0:
+            chart = int(h * self.DEFAULT_CHART_FRACTION)
+            self._detail_splitter.setSizes([h - chart, chart])
+
+    def _save_detail_splitter(self, *_a) -> None:
+        """Remember the details/chart divider between sessions."""
+        try:
+            self._settings.setValue(self.SPLITTER_KEY, self._detail_splitter.saveState())
+        except Exception:
+            pass
+
     def set_sample_colors(self, colors: Dict[str, QColor]) -> None:
         self._sample_colors = colors
 
@@ -941,48 +1112,65 @@ class TaxonDetailPanel(QWidget):
         key = f"taxonNotes/{self._notes_db_hash}/{taxid}"
         return self._settings.value(key, "")
 
+    def set_spoke_context(self, ctx) -> None:
+        """Register the per-file SpokeContext (alignment mode, UDG, blank
+        control, library damage) used for every spider render of this .fillet."""
+        self._spoke_ctx = ctx
+
     def update_spider_terminus_ct(self, metrics: dict, name: str, terminus_ct: float) -> None:
-        """Refresh the spider Damage spoke using live terminus C→T from DmgWorker."""
-        if self._spider is not None:
-            self._spider.set_node(metrics, label=name, terminus_ct=terminus_ct)
+        """DEPRECATED no-op. The spider's Damage value used to be overridden here
+        with the live per-position C->T from DmgWorker, which made the GUI differ
+        from the PDF. The spoke now comes only from the shared stored-metrics
+        computation (authenticity_spokes.spoke_panel); the live computation keeps
+        feeding the Damage PANEL only."""
+        return
 
     def set_tips_enabled(self, enabled: bool) -> None:
         """Toggle hover tips on all currently-shown field name labels."""
         self._tips_enabled = enabled
         cursor = Qt.WhatsThisCursor if enabled else Qt.ArrowCursor
         for name, lbl in self._field_labels.items():
-            lbl.setToolTip(self._FIELD_TIPS.get(name, "") if enabled else "")
+            _tip = self._FIELD_TIPS.get(name, "") if enabled else ""
+            if isinstance(lbl, _ElidedLabel):
+                lbl.setExtraTip(_tip)      # W39: full text of an elided header is shown regardless
+            else:
+                lbl.setToolTip(_tip)
             lbl.setCursor(cursor)
 
     # ── helpers ────────────────────────────────────────────────────────────────
 
     def _make_field_label(self, name: str) -> QLabel:
         """Create a dim-coloured field-name label and register it for tip toggling."""
-        lbl = QLabel(name)
+        # W39: elided (full text in tooltip), capped width, so a long header never widens the label column
+        lbl = _ElidedLabel(name, max_width=self.LABEL_MAX_W)
         lbl.setStyleSheet("color: #7890a0; font-size: 9pt;")
-        lbl.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Preferred)
-        lbl.setMaximumWidth(130)
-        lbl.setWordWrap(False)
+        lbl.setMaximumWidth(self.LABEL_MAX_W)
         if self._tips_enabled:
-            lbl.setToolTip(self._FIELD_TIPS.get(name, ""))
+            lbl.setExtraTip(self._FIELD_TIPS.get(name, ""))
             lbl.setCursor(Qt.WhatsThisCursor)
         self._field_labels[name] = lbl
         return lbl
 
+    LABEL_MAX_W = 130
+
     @staticmethod
     def _make_value_label(text: str) -> QLabel:
+        # W39: left-aligned directly beside its header; long values wrap (no horizontal scrolling)
         lbl = QLabel(text)
         lbl.setStyleSheet(
-            "color: #e6edf3; font-family: Consolas, monospace; font-size: 9pt;"
+            "color: palette(window-text); font-family: Consolas, monospace; font-size: 9pt;"
         )
-        lbl.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        lbl.setAlignment(Qt.AlignLeft | Qt.AlignTop)
+        lbl.setWordWrap(True)
+        lbl.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        lbl.setMinimumWidth(40)
         lbl.setTextInteractionFlags(
             Qt.TextSelectableByMouse | Qt.TextSelectableByKeyboard
         )
         return lbl
 
     @staticmethod
-    def _make_section_header(title: str, tooltip: str = "") -> QWidget:
+    def _make_section_header(title: str, tooltip: str = "", explainer_id: str = "") -> QWidget:
         """Thin rule + small-caps section label between metric groups."""
         w = QWidget()
         row = QHBoxLayout(w)
@@ -1001,14 +1189,18 @@ class TaxonDetailPanel(QWidget):
         line.setStyleSheet("background: #2c3a4a; max-height: 1px; margin-top: 4px;")
         row.addWidget(lbl)
         row.addWidget(line, 1)
+        if explainer_id:      # W41a: "?" button opening the explainer page for this section
+            row.addWidget(ExplainerButton(explainer_id))
         return w
 
     @staticmethod
     def _make_grid() -> QGridLayout:
         g = QGridLayout()
         g.setContentsMargins(0, 0, 0, 0)
-        g.setHorizontalSpacing(12)
+        g.setHorizontalSpacing(10)
         g.setVerticalSpacing(2)
+        g.setColumnMinimumWidth(0, 130)   # W39: uniform label column across sections (values line up)
+        g.setColumnStretch(0, 0)
         g.setColumnStretch(1, 1)
         return g
 
@@ -1070,15 +1262,16 @@ class TaxonDetailPanel(QWidget):
         by_sample = m.get("by_sample") or {}
 
         top_dmg = float(m.get("mean_damage_score") or 0)
-        top_max_dmg = float(m.get("max_damage_score") or 0)
         if top_dmg == 0 and by_sample:
-            dmg_vals = [float((sm or {}).get("mean_damage_score") or 0)
-                        for sm in by_sample.values()]
-            top_dmg = sum(dmg_vals) / len(dmg_vals) if dmg_vals else 0
-            top_max_dmg = max(
-                (float((sm or {}).get("max_damage_score") or 0) for sm in by_sample.values()),
-                default=0,
-            )
+            # W23: hard_reads-weighted pool of the non-blank samples (the same pooling as the
+            # terminal rates and as ViewerDB.payload()), not an unweighted mean or a maximum.
+            _dv = [(float((sm or {}).get("mean_damage_score") or 0),
+                    float((sm or {}).get("hard_reads") or (sm or {}).get("cumulative_hard_reads") or 0))
+                   for sm in by_sample.values() if not (sm or {}).get("is_negative_control")]
+            _tw = sum(w for _v, w in _dv)
+            top_dmg = (sum(v * w for v, w in _dv) / _tw if _tw > 0
+                       else (sum(v for v, _w in _dv) / len(_dv) if _dv else 0))
+        _tdmg = terminal_damage_summary(m, taxid)
 
         stk = float(m.get("stack_concentration") or m.get("top_locus_fraction") or 0)
 
@@ -1093,7 +1286,8 @@ class TaxonDetailPanel(QWidget):
         vbox.addWidget(self._make_section_header(
             "Classification",
             "RELIC-LCA classification metrics: read counts and posterior probability "
-            "scores from the read-evidence-weighted LCA algorithm."
+            "scores from the read-evidence-weighted LCA algorithm.",
+            "details.reads",
         ))
         g1 = self._make_grid()
         r = 0
@@ -1129,7 +1323,8 @@ class TaxonDetailPanel(QWidget):
         vbox.addWidget(self._make_section_header(
             "Coverage",
             "Reference genome coverage metrics: how evenly reads spread across "
-            "the reference sequence (breadth), read pile-up depth, and contamination fraction."
+            "the reference sequence (breadth), read pile-up depth, and contamination fraction.",
+            "details.coverage",
         ))
         g2 = self._make_grid()
         r = 0
@@ -1183,18 +1378,38 @@ class TaxonDetailPanel(QWidget):
 
         if top_dmg > 0 or (auth_tier is not None and auth_badge):
             vbox.addWidget(self._make_section_header(
-                "Authenticity",
-                "Ancient DNA authenticity evidence: damage scores (C→T deamination), "
-                "authenticity tier (★ tier 1 = strongest evidence), and estimated damage rate."
+                "Damage and evidence",
+                "Damage scores (C→T deamination), the evidence tier (★ tier 1 = every assessable evidence line "
+                "met; a yes/no tally, not an authenticity verdict), and the estimated damage rate.",
+                "details.damage",
             ))
             g3 = self._make_grid()
             r = 0
             if top_dmg > 0:
-                self._add_metric_row(g3, r, "Mean damage", f"{top_dmg:.3f}"); r += 1
-                self._add_metric_row(g3, r, "Max damage",  f"{top_max_dmg:.3f}"); r += 1
+                self._add_metric_row(g3, r, "Mean damage (%)", mean_damage_score_text(top_dmg)); r += 1
+                # W23: replaces "Max damage" (a per-read maximum over the ~1% of reads with >= 3
+                # reference C and G at the ends: noise that grows with depth) by the significance-gated
+                # pooled terminal rates (first/last 5 positions), with a 95% lower bound.
+                self._add_metric_row(g3, r, "Peak C→T 5' (%)",
+                                     peak_rate_text(_tdmg["peak_ct"], _tdmg["lb_ct"])); r += 1
+                self._add_metric_row(g3, r, "Peak G→A 3' (%)",
+                                     peak_rate_text(_tdmg["peak_ga"], _tdmg["lb_ga"])); r += 1
+                if _tdmg["from_descendant"] and _tdmg["source_name"]:
+                    self._add_metric_row(g3, r, "Peak measured on", _tdmg["source_name"]); r += 1
             if auth_tier is not None and auth_badge:
-                self._add_metric_row(g3, r, "Authenticity",
-                                     f"{auth_badge}  tier {auth_tier}"); r += 1
+                self._add_metric_row(g3, r, "Evidence tier",
+                                     f"{auth_badge}  tier {auth_tier}  ({_tier_fraction_text(m, getattr(self, '_spoke_ctx', None))} lines)"); r += 1
+                _tt = _tier_tooltip_text(m, getattr(self, "_spoke_ctx", None))
+                _fl = self._field_labels.get("Evidence tier")
+                if _fl is not None and self._tips_enabled:
+                    if isinstance(_fl, _ElidedLabel):
+                        _fl.setExtraTip(_tt)
+                    else:
+                        _fl.setToolTip(_tt)
+                _it = g3.itemAtPosition(r - 1, 1)
+                if _it is not None and _it.widget() is not None:
+                    _it.widget().setToolTip(_tt)
+                g3.addWidget(ExplainerButton("tier.evidence"), r - 1, 2)      # W41a
             if est_dmg > 0:
                 self._add_metric_row(g3, r, "Est. damage rate", f"{est_dmg:.4f}"); r += 1
             vbox.addLayout(g3)
@@ -1283,7 +1498,8 @@ class TaxonDetailPanel(QWidget):
                 "Abundance",
                 "Normalised abundance metrics: reads-per-million (RPM) for cross-library "
                 "comparison, relative abundance within this sample, and external support evidence "
-                "(ecological reference, palynology, fossil record)."
+                "(ecological reference, palynology, fossil record).",
+                "details.support",
             ))
             g4 = self._make_grid()
             r = 0
@@ -1317,6 +1533,7 @@ class TaxonDetailPanel(QWidget):
             deconv_grid.setContentsMargins(0, 0, 0, 0)
             deconv_grid.setHorizontalSpacing(10)
             deconv_grid.setVerticalSpacing(2)
+            deconv_grid.setColumnMinimumWidth(0, 130)   # W39
             deconv_grid.setColumnStretch(1, 1)
             for di, drow in enumerate(deconv):
                 sp_name = str(drow.get("name") or "?")
@@ -1324,22 +1541,19 @@ class TaxonDetailPanel(QWidget):
                 ci_lo = float(drow.get("ci_low") or 0)
                 ci_hi = float(drow.get("ci_high") or 0)
                 bf = float(drow.get("bayes_factor") or 0)
-                name_lbl = QLabel(sp_name)
+                name_lbl = _ElidedLabel(sp_name, max_width=self.LABEL_MAX_W)
                 name_lbl.setStyleSheet("color: #7890a0; font-size: 9pt;")
-                val_lbl = QLabel(
+                name_lbl.setMaximumWidth(self.LABEL_MAX_W)
+                val_lbl = self._make_value_label(
                     f"{prop:.3f}  [{ci_lo:.3f}–{ci_hi:.3f}]  BF={bf:.1f}"
                 )
-                val_lbl.setStyleSheet(
-                    "color: #e6edf3; font-family: Consolas, monospace; font-size: 9pt;"
-                )
-                val_lbl.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
                 deconv_grid.addWidget(name_lbl, di, 0)
                 deconv_grid.addWidget(val_lbl, di, 1)
                 # Register "Deconvolution" tip on the first entry's label only
                 if di == 0:
                     self._field_labels["Deconvolution"] = name_lbl
                     if self._tips_enabled:
-                        name_lbl.setToolTip(self._FIELD_TIPS.get("Deconvolution", ""))
+                        name_lbl.setExtraTip(self._FIELD_TIPS.get("Deconvolution", ""))
                         name_lbl.setCursor(Qt.WhatsThisCursor)
             vbox.addLayout(deconv_grid)
 
@@ -1377,22 +1591,23 @@ class TaxonDetailPanel(QWidget):
                     sorted(child_dist.items(), key=lambda kv: -kv[1])
                 ):
                     child_name = children_by_taxid.get(taxid, taxid)
-                    name_lbl = QLabel(child_name)
+                    name_lbl = _ElidedLabel(child_name, max_width=110)
                     name_lbl.setStyleSheet("color: #7890a0; font-size: 9pt;")
-                    name_lbl.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Preferred)
+                    name_lbl.setMaximumWidth(110)
                     if ci == 0:
                         # Register tip on first entry
                         self._field_labels["Child distribution"] = name_lbl
                         if self._tips_enabled:
-                            name_lbl.setToolTip(self._FIELD_TIPS.get("Child distribution", ""))
+                            name_lbl.setExtraTip(self._FIELD_TIPS.get("Child distribution", ""))
                             name_lbl.setCursor(Qt.WhatsThisCursor)
                     # Proportional bar
                     bar_outer = QFrame()
                     bar_outer.setFixedHeight(10)
+                    bar_outer.setFixedWidth(72)
                     bar_outer.setStyleSheet("background: #1e2a38; border-radius: 3px;")
                     bar_inner = QFrame(bar_outer)
                     bar_inner.setFixedHeight(10)
-                    bar_w = max(4, int(frac * 120))
+                    bar_w = max(4, int(frac * 70))   # W39: was 120 (forced horizontal scrolling)
                     bar_inner.setFixedWidth(bar_w)
                     hue = int(200 - frac * 140)  # blue→orange as fraction increases
                     bar_inner.setStyleSheet(
@@ -1400,9 +1615,9 @@ class TaxonDetailPanel(QWidget):
                     )
                     pct_lbl = QLabel(f"{frac * 100:.1f}%")
                     pct_lbl.setStyleSheet(
-                        "color: #e6edf3; font-family: Consolas, monospace; font-size: 9pt;"
+                        "color: palette(window-text); font-family: Consolas, monospace; font-size: 9pt;"
                     )
-                    pct_lbl.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+                    pct_lbl.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
                     cd_grid.addWidget(name_lbl,  ci, 0)
                     cd_grid.addWidget(bar_outer,  ci, 1)
                     cd_grid.addWidget(pct_lbl,    ci, 2)
@@ -1413,7 +1628,7 @@ class TaxonDetailPanel(QWidget):
         if flags:
             for flag in flags:
                 fl_lbl = QLabel(flag)
-                fl_lbl.setStyleSheet("color: #e6edf3; font-size: 9pt; margin-left: 8px;")
+                fl_lbl.setStyleSheet("color: palette(window-text); font-size: 9pt; margin-left: 8px;")
                 vbox.addWidget(fl_lbl)
         else:
             no_flags = QLabel("No flags.")
@@ -1437,7 +1652,7 @@ class TaxonDetailPanel(QWidget):
             samp_grid.setVerticalSpacing(3)
             samp_grid.setColumnStretch(3, 1)
 
-            BAR_MAX_W = 120
+            BAR_MAX_W = 50   # W39: narrower so a per-sample row fits a ~240 px dock without horizontal scrolling
 
             for si, (sid, sr, dmg_s) in enumerate(sample_rows_with_reads):
                 col_qc = self._sample_colors.get(sid, C_BLUE)
@@ -1452,17 +1667,15 @@ class TaxonDetailPanel(QWidget):
                 samp_grid.addWidget(dot, si, 0, Qt.AlignCenter)
 
                 # Sample name — elided to avoid expanding the panel
-                name_lbl = QLabel(sid)
+                name_lbl = _ElidedLabel(sid, max_width=80)   # W39: real elision (was hard-clipped)
                 name_lbl.setStyleSheet(f"color: {col_hex}; font-size: 9pt;")
-                name_lbl.setWordWrap(False)
-                name_lbl.setMaximumWidth(90)
-                name_lbl.setToolTip(sid)
+                name_lbl.setMaximumWidth(80)
                 samp_grid.addWidget(name_lbl, si, 1)
 
                 # Read count; damage moved to tooltip to keep column narrow
                 count_lbl = QLabel(f"{sr:,}")
                 count_lbl.setStyleSheet(
-                    "color: #e6edf3; font-family: Consolas, monospace; font-size: 9pt;"
+                    "color: palette(window-text); font-family: Consolas, monospace; font-size: 9pt;"
                 )
                 count_lbl.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
                 count_lbl.setMaximumWidth(75)
@@ -1489,7 +1702,7 @@ class TaxonDetailPanel(QWidget):
         self._scroll.setWidget(inner)
 
         # Update spider graph with this node's metrics
-        self._spider.set_node(m, label=name)
+        self._spider.set_node(m, label=name, ctx=getattr(self, "_spoke_ctx", None))
 
     def show_multi_nodes(self, nodes: List[dict]) -> None:
         """Show aggregate stats for multiple selected taxa."""
@@ -1510,8 +1723,12 @@ class TaxonDetailPanel(QWidget):
         # Aggregate totals
         total_reads = sum(int((n_.get("metrics") or {}).get("hard_reads") or 0) for n_ in nodes)
         total_weighted = sum(float((n_.get("metrics") or {}).get("weighted_reads") or 0) for n_ in nodes)
-        dmg_vals = [float((n_.get("metrics") or {}).get("mean_damage_score") or 0) for n_ in nodes]
-        mean_dmg = sum(dmg_vals) / len(dmg_vals) if dmg_vals else 0.0
+        # W23: read-weighted (a plain mean of node means over-weights tiny taxa)
+        _dw = [(float((n_.get("metrics") or {}).get("mean_damage_score") or 0),
+                float((n_.get("metrics") or {}).get("hard_reads") or 0)) for n_ in nodes]
+        _dtw = sum(w for _v, w in _dw)
+        mean_dmg = (sum(v * w for v, w in _dw) / _dtw if _dtw > 0
+                    else (sum(v for v, _w in _dw) / len(_dw) if _dw else 0.0))
 
         inner = QWidget()
         inner.setStyleSheet("background: #131a28;")
@@ -1523,14 +1740,14 @@ class TaxonDetailPanel(QWidget):
         g = self._make_grid()
         self._add_metric_row(g, 0, "Total reads", f"{total_reads:,}")
         self._add_metric_row(g, 1, "Total weighted", f"{total_weighted:.1f}")
-        self._add_metric_row(g, 2, "Mean damage", f"{mean_dmg:.3f}")
+        self._add_metric_row(g, 2, "Mean damage (%)", mean_damage_score_text(mean_dmg))
         vbox.addLayout(g)
 
         vbox.addWidget(self._make_section_header("Selected Taxa"))
 
         # Per-node table: name | rank | reads | damage | tier
         tbl = QTableWidget(n, 5)
-        tbl.setHorizontalHeaderLabels(["Name", "Rank", "Reads", "Damage", "Tier"])
+        tbl.setHorizontalHeaderLabels(["Name", "Rank", "Reads", "Mean damage (%)", "Tier"])
         tbl.setEditTriggers(QAbstractItemView.NoEditTriggers)
         tbl.setSelectionMode(QAbstractItemView.NoSelection)
         tbl.verticalHeader().setVisible(False)
@@ -1550,14 +1767,14 @@ class TaxonDetailPanel(QWidget):
             nd_badge = m.get("authenticity_badge") or ""
             tier_str = f"{nd_tier}{nd_badge}" if nd_tier is not None else "—"
             color_hex = {1: "#50b840", 2: "#3498e0", 3: "#c8a010",
-                         4: "#e08028", 5: "#7890a0", 0: "#e03838"}.get(
+                         4: "#e08028", 5: "#7890a0", 0: "#e03838", 6: "#e03838"}.get(
                 nd_tier if nd_tier is not None else -1, "#e6edf3"
             )
             cells = [
                 nd.get("name") or str(nd.get("taxid") or "?"),
                 nd.get("rank") or "no rank",
                 f"{nd_reads:,}",
-                f"{nd_dmg:.3f}" if nd_dmg > 0 else "—",
+                mean_damage_score_text(nd_dmg) if nd_dmg > 0 else "—",
                 tier_str,
             ]
             for col, txt in enumerate(cells):
@@ -1574,7 +1791,7 @@ class TaxonDetailPanel(QWidget):
 
         # Update spider with averaged metrics across selected nodes
         all_metrics = [nd.get("metrics") or {} for nd in nodes]
-        self._spider.set_nodes(all_metrics)
+        self._spider.set_nodes(all_metrics, ctx=getattr(self, "_spoke_ctx", None))
 
     def _ensure_notes_enabled(self) -> None:
         """Re-enable notes area (called when single node shown after multi-select)."""
@@ -1726,11 +1943,19 @@ class _SampleTreeWidget(QTreeWidget):
         self.setColumnWidth(_COL_SAMPLE, 150)
         self.setColumnWidth(_COL_COLOR, 18)
         hdr.setSectionResizeMode(_COL_COLOR, QHeaderView.Fixed)
-        self.setColumnWidth(_COL_TYPE,  34)
-        self.setColumnWidth(_COL_SITE,  60)
-        self.setColumnWidth(_COL_STRAT, 60)
-        self.setColumnWidth(_COL_DEPTH, 54)
-        self.setColumnWidth(_COL_AGE,   60)
+        # W57: widths that fit the header text (was 34 px for "Type" -> "Typ"; Stratum/Unit and Age clipped);
+        # the columns stay user-resizable, the dock scrolls horizontally, and every header has a tooltip.
+        _fm = hdr.fontMetrics()
+        for _c, _txt, _w in ((_COL_TYPE, "Type", 48), (_COL_SITE, "Site", 56), (_COL_STRAT, "Stratum/Unit", 96),
+                             (_COL_DEPTH, "Depth (m)", 74), (_COL_AGE, "Age (cal BP)", 92)):
+            self.setColumnWidth(_c, max(_w, _fm.horizontalAdvance(_txt) + 16))
+        hdr.setMinimumSectionSize(14)
+        _tips = {_COL_SAMPLE: "Sample name (drag rows to reorder)", _COL_COLOR: "Sample colour",
+                 _COL_TYPE: "Sample type (click a badge to cycle)", _COL_SITE: "Site / location",
+                 _COL_STRAT: "Stratum / unit", _COL_DEPTH: "Depth (m)", _COL_AGE: "Age (cal BP)"}
+        _hi = self.headerItem()
+        for _c, _t in _tips.items():
+            _hi.setToolTip(_c, _t)
 
     def dropEvent(self, event) -> None:
         super().dropEvent(event)
@@ -1895,6 +2120,7 @@ class SampleFilterPanel(QWidget):
         lbl = QLabel("Samples")
         lbl.setFont(QFont("Segoe UI", 10, QFont.Bold))
         hdr.addWidget(lbl)
+        hdr.addWidget(ExplainerButton("samples.types"))      # W41a
         hdr.addStretch()
         btn_sheet = QPushButton("Add Samples…")
         btn_sheet.setFixedHeight(22)
@@ -1935,6 +2161,11 @@ class SampleFilterPanel(QWidget):
         self._color_by_combo.currentIndexChanged.connect(self._on_color_by_changed)
         ctrl.addWidget(self._color_by_combo)
         ctrl.addStretch()
+        # W39: let the combos shrink (they set the left dock's minimum width to ~300 px)
+        for _cb in (self._sort_combo, self._color_by_combo):
+            _cb.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+            _cb.setMinimumContentsLength(4)
+            _cb.setMinimumWidth(62)
         layout.addLayout(ctrl)
 
         # ── Group filter row ──────────────────────────────────────────────────
@@ -2701,7 +2932,7 @@ class DarkTaxidPanel(QWidget):
         self._worker: Optional[_DarkTaxaLoadWorker] = None
 
         lbl = QLabel("Dark Taxa — no reference sequences in DB")
-        lbl.setStyleSheet("font-weight: bold; color: #aaaaaa;")
+        lbl.setStyleSheet("font-weight: bold; color: #7d8590;")
 
         self._table = QTableWidget(0, 3)
         self._table.setHorizontalHeaderLabels(["Taxid", "Reason", "Chunk"])
@@ -2788,7 +3019,7 @@ class MetadataPanel(QWidget):
         hdr.addStretch()
         btn_save = QPushButton("Save all")
         btn_save.setFixedHeight(22)
-        btn_save.setFixedWidth(60)
+        btn_save.setMinimumWidth(max(60, btn_save.fontMetrics().horizontalAdvance("Save all") + 24))   # W57: was fixed 60 px ("Save al")
         btn_save.setToolTip("Save all metadata edits to persistent settings")
         btn_save.clicked.connect(self._save_all)
         hdr.addWidget(btn_save)
@@ -2797,9 +3028,18 @@ class MetadataPanel(QWidget):
         # Table
         self._table = QTableWidget(0, len(_META_FIELDS) + 1)
         self._table.setHorizontalHeaderLabels(["Sample"] + [f for _, f, _ in _META_FIELDS])
-        self._table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeToContents)
-        for i in range(1, len(_META_FIELDS) + 1):
-            self._table.horizontalHeader().setSectionResizeMode(i, QHeaderView.Stretch)
+        # W57: user-resizable columns with defaults that fit their header text (Stretch columns were squeezed to
+        # ":pth (" / "ge (Bl" in a narrow dock); the table scrolls horizontally instead.
+        _mh = self._table.horizontalHeader()
+        _mh.setSectionResizeMode(QHeaderView.Interactive)
+        _mh.setMinimumSectionSize(48)
+        _mh.setStretchLastSection(True)
+        self._table.setColumnWidth(0, 120)
+        _fm = _mh.fontMetrics()
+        for i, (_k, _f, _tip) in enumerate(_META_FIELDS, start=1):
+            self._table.setColumnWidth(i, max(80, _fm.horizontalAdvance(_f) + 28))
+            self._table.horizontalHeaderItem(i).setToolTip(_tip)
+        self._table.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
         self._table.verticalHeader().setVisible(False)
         self._table.setAlternatingRowColors(True)
         self._table.setSelectionMode(QAbstractItemView.SingleSelection)
@@ -2882,6 +3122,14 @@ class ColorLegendPanel(QWidget):
         lbl = QLabel("Legend")
         lbl.setFont(QFont("Segoe UI", 10, QFont.Bold))
         layout.addWidget(lbl)
+        _exp_row = QHBoxLayout()      # W41a: explainer buttons for the colour key, badges and tier legend
+        _exp_row.setContentsMargins(0, 0, 0, 0)
+        _exp_row.setSpacing(4)
+        _exp_row.addWidget(QLabel("Explain:"))
+        for _eid in ("tree.color_by", "tree.badges", "tier.legend"):
+            _exp_row.addWidget(ExplainerButton(_eid))
+        _exp_row.addStretch()
+        layout.addLayout(_exp_row)
         self._text = QTextEdit()
         self._text.setReadOnly(True)
         self._text.setMinimumWidth(160)
@@ -2918,15 +3166,13 @@ class ColorLegendPanel(QWidget):
         self._color_mode = mode
         self._render(self._sample_colors, self._sample_types)
 
-    # Authenticity tier shapes and colours (unified with relic_lca.py badges)
+    # Evidence tier glyphs and colours (unified with relic_lca.py badges and the hover tooltip). The tier is a
+    # yes/no tally of evidence lines (scheme c5: the lines assessable for the taxon), NOT an authenticity
+    # verdict (that is the spider chart's A score). Glyphs come from authenticity_spokes.TIER_GLYPHS.
     _AUTH_TIERS = [
-        (1, "★", "#50b840", "Tier 1 — Highest authenticity"),
-        (2, "●", "#3498e0", "Tier 2 — High authenticity"),
-        (3, "◆", "#c8a010", "Tier 3 — Moderate authenticity"),
-        (4, "▲", "#e08028", "Tier 4 — Marginal authenticity"),
-        (5, "○", "#7890a0", "Tier 5 — Minimal evidence"),
-        (0, "✕", "#e03838", "Tier 0 — Not authenticated / flagged"),
-    ]
+        (t, _TIER_GLYPHS[t], col, f"Evidence tier {t} — {_TIER_SHORT[t]}")
+        for t, col in ((1, "#50b840"), (2, "#3498e0"), (3, "#c8a010"), (4, "#e08028"), (5, "#7890a0"), (6, "#e03838"))
+    ]   # W24: scheme c6 numbers flagged as tier 6 (files made with c5/legacy use 0 for it; see _TIER_LEGACY_NOTE)
 
     # Simulation-truth categories (colours from _SIM_CATEGORY_COLORS, best-to-worst)
     _SIM_LEGEND = [
@@ -2949,16 +3195,16 @@ class ColorLegendPanel(QWidget):
     # sync with tree_graphics.py's _metric_color() branch for each mode.
     _THRESHOLD_LEGENDS = {
         "damage": [
-            ("#50b840", "Strong aDNA damage signal"),
-            ("#c8a010", "Moderate damage signal"),
-            ("#e08028", "Weak damage signal"),
-            ("#e03838", "Minimal or no damage detected"),
+            ("#50b840", "Strong aDNA damage signal (pooled C->T 5' >= 10%)"),
+            ("#c8a010", "Moderate damage signal (>= 5%)"),
+            ("#e08028", "Weak damage signal (>= 2%)"),
+            ("#e03838", "Minimal or no damage detected (< 2%; older files: mean damage score 4% / 1.5% / 0.4%)"),
         ],
         "posterior": [
             ("#50b840", "Mean posterior ≥ 0.90"),
             ("#c8a010", "Mean posterior ≥ 0.70"),
-            ("#e08028", "Mean posterior ≥ 0.40"),
-            ("#e03838", "Mean posterior < 0.40"),
+            ("#e08028", "Mean posterior ≥ 0.50"),
+            ("#e03838", "Mean posterior < 0.50"),
         ],
         "blank": [
             ("#50b840", "0% blank/negative-control fraction"),
@@ -2990,9 +3236,10 @@ class ColorLegendPanel(QWidget):
 
     def _render(self, sample_colors: Dict[str, QColor],
                 sample_types: Dict[str, str]) -> None:
-        BG  = "#131a28"
-        DIM = "#7890a0"
-        FG  = "#e6edf3"
+        from .theme_sync import map_colour   # W33: legend follows the active theme (identity under Dark Navy)
+        BG  = map_colour("#131a28")
+        DIM = map_colour("#7890a0")
+        FG  = map_colour("#e6edf3")
 
         sample_rows = []
         for sid, color in sample_colors.items():
@@ -3101,8 +3348,10 @@ class ColorLegendPanel(QWidget):
                 f'<td style="color:{DIM}; font-size:8pt; white-space:nowrap;">No reads</td></tr>'
             )
         else:  # "tier" (default) and any unrecognised mode fall back to the tier key
-            mode_title = "Authenticity badges"
-            mode_note = "(shown on tree nodes; based on aDNA damage + read support)"
+            mode_title = "Evidence-tier badges"
+            mode_note = ("(shown on tree nodes; a yes/no tally of the evidence lines assessable for the taxon, one per spoke "
+                         "(damage, Coverage, posterior, reads, blank control, Robustness, Identity) plus ecological plausibility. "
+                         "Tier 1 is strongest; tier 6 is flagged. Provisional scheme; not the A score. " + _TIER_LEGACY_NOTE + ")")
             mode_rows = []
             for _tier, shape, color, label in self._AUTH_TIERS:
                 mode_rows.append(
@@ -3223,10 +3472,18 @@ class SoftwareVersionsPanel(QWidget):
         self._btn_refresh = QPushButton("Refresh")
         self._btn_refresh.setFixedHeight(26)
         self._btn_refresh.clicked.connect(self._refresh_live)
-        btns.addWidget(self._btn_export)
-        btns.addWidget(self._btn_methods)
-        btns.addStretch()
-        btns.addWidget(self._btn_refresh)
+        # W39: this row set the whole right dock's minimum width (~400 px); let the buttons shrink instead
+        for _b, _tip in ((self._btn_export, "Export the table as TSV"),
+                         (self._btn_methods, "Copy a Methods-section paragraph describing the software versions"),
+                         (self._btn_refresh, "Re-read the live software versions")):
+            _b.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+            _b.setMinimumWidth(50)
+            _b.setToolTip(_tip)
+        self._btn_methods.setText("Copy Methods")
+        btns.setSpacing(4)
+        btns.addWidget(self._btn_export, 1)
+        btns.addWidget(self._btn_methods, 1)
+        btns.addWidget(self._btn_refresh, 1)
         layout.addLayout(btns)
 
         self._versions: dict = {}
@@ -3431,10 +3688,12 @@ class PipelineParamsPanel(QWidget):
         from qtpy.QtWidgets import QTableWidget, QHeaderView
         self._table = QTableWidget(0, 2)
         self._table.setHorizontalHeaderLabels(["Parameter", "Value"])
+        # W57: both columns user-resizable (Value used Stretch = not resizable); label column default 150 px
         self._table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Interactive)
-        self._table.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
+        self._table.horizontalHeader().setSectionResizeMode(1, QHeaderView.Interactive)
         self._table.horizontalHeader().setStretchLastSection(True)
-        self._table.setColumnWidth(0, 230)
+        self._table.horizontalHeader().setMinimumSectionSize(60)
+        self._table.setColumnWidth(0, 150)
         self._table.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
         self._table.setEditTriggers(QTableWidget.NoEditTriggers)
         self._table.setAlternatingRowColors(False)
@@ -3457,6 +3716,21 @@ class PipelineParamsPanel(QWidget):
 
         self._params: Dict[str, str] = {}
 
+    @staticmethod
+    def _antiquity_rows(params: Dict[str, str]) -> list:
+        """[('_SECTION_', title), (sample, 'ancient (probe mean ... > 0.05)'), ...] from the antiquity.* rows,
+        or [] when the file records none."""
+        try:
+            from ..antiquity_record import describe_all, from_param_rows
+            recs = from_param_rows(params)
+            if not recs:
+                return []
+            out: list = [("_SECTION_", "Damage mode decision (per sample, recorded by the classifier)")]
+            out.extend((sid, text) for sid, text in describe_all(recs))
+            return out
+        except Exception:
+            return []
+
     def load_params(self, params: Dict[str, str]) -> None:
         """Populate from pipeline_params dict (param_key → param_value)."""
         self._params = params
@@ -3477,20 +3751,25 @@ class PipelineParamsPanel(QWidget):
             for display_name, key in entries:
                 val = params.get(key, "")
                 rows.append((display_name, val))
+        # W77: the per-sample antiquity decision the classifier recorded (additive; absent for files made before it)
+        rows.extend(self._antiquity_rows(params))
 
+        # W55: section bands follow the active theme (they were fixed dark-blue chips on every theme)
+        _sec_bg = QColor(C_BORDER)
+        _sec_fg = QColor(C_TEXT)
         self._table.setRowCount(len(rows))
         for r, (name, val) in enumerate(rows):
             if name == "_SECTION_":
                 item = QTableWidgetItem(f"  {val}")
-                item.setBackground(self._SECTION_BG)
-                item.setForeground(self._SECTION_FG)
+                item.setBackground(_sec_bg)
+                item.setForeground(_sec_fg)
                 font = item.font()
                 font.setBold(True)
                 font.setPointSize(font.pointSize() - 1)
                 item.setFont(font)
                 self._table.setItem(r, 0, item)
                 spacer = QTableWidgetItem("")
-                spacer.setBackground(self._SECTION_BG)
+                spacer.setBackground(_sec_bg)
                 self._table.setItem(r, 1, spacer)
                 self._table.setRowHeight(r, 20)
             else:
@@ -3499,11 +3778,16 @@ class PipelineParamsPanel(QWidget):
                 if not val:
                     val_item.setForeground(self._EMPTY_COLOR)
                     val_item.setText("(default)")
+                name_item.setToolTip(name)      # W57: full text when the column is narrow
+                val_item.setToolTip(val if val else "(default: not set for this run)")
                 self._table.setItem(r, 0, name_item)
                 self._table.setItem(r, 1, val_item)
                 self._table.setRowHeight(r, 18)
 
+        # W57: sensible default widths that stay user-resizable: the label column fits its text up to 170 px (was a
+        # fixed 230 px that squeezed Value in a narrow dock); Value takes the rest and scrolls.
         self._table.resizeColumnToContents(0)
+        self._table.setColumnWidth(0, max(90, min(self._table.columnWidth(0), 170)))
 
     def _export_tsv(self) -> None:
         from qtpy.QtWidgets import QFileDialog
@@ -3519,6 +3803,8 @@ class PipelineParamsPanel(QWidget):
             for display_name, key in entries:
                 val = self._params.get(key, "")
                 lines.append(f"{display_name}\t{val}")
+        for name, val in self._antiquity_rows(self._params):
+            lines.append(f"# {val}\t" if name == "_SECTION_" else f"{name}\t{val}")
         Path(path).write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
@@ -3578,7 +3864,7 @@ class BatchStatusPanel(QWidget):
         layout.addLayout(top)
 
         self._summary_label = QLabel("")
-        self._summary_label.setStyleSheet("color: #e6edf3; font-size: 10pt;")
+        self._summary_label.setStyleSheet("color: palette(window-text); font-size: 10pt;")
         layout.addWidget(self._summary_label)
 
         self._table = QTableWidget()
@@ -3721,8 +4007,11 @@ class TaxaDataTable(QWidget):
         ("Max Stack",    "max_stack_depth",           "int"),
         ("Stack Conc.",  "stack_concentration",       "float3"),
         ("Unique Refs",  "unique_references",         "int"),
-        ("Mean Dmg",     "mean_damage_score",         "float3"),
-        ("Max Dmg",      "max_damage_score",          "float3"),
+        # W23: units/meaning in the headers (fractions 0-1 here, kept numeric for sorting/CSV)
+        ("Mean Dmg (score 0-1)",    "mean_damage_score",  "float3"),
+        ("Max Dmg (1 read, noisy)", "max_damage_score",   "float3"),
+        ("Peak C>T 5' (0-1)",       "max_terminus_ct_5p", "float3"),
+        ("Peak G>A 3' (0-1)",       "max_terminus_ga_3p", "float3"),
         ("Auth Tier",    "authenticity_tier",         "tier"),
         ("RPM",          "reads_per_million",         "float2"),
         ("Rel. Abund.",  "relative_abundance",        "float6"),
@@ -4007,7 +4296,7 @@ class TaxaDataTable(QWidget):
         """Apply Excel-style background gradient to every column in _colored_cols."""
         n_rows = self._table.rowCount()
         n_cols = len(self._COLS)
-        bg_base = QColor("#0d1220")
+        bg_base = QColor(C_BG)   # W33: the numeric-cell gradient starts from the ACTIVE page colour (was navy)
 
         # First, reset background on ALL numeric cells so removing a col works
         for col in range(n_cols):
@@ -4425,7 +4714,7 @@ class SettingsDialog(QDialog):
         form.addRow("Default normalisation:", self._def_norm)
 
         self._def_color_by = QComboBox()
-        self._def_color_by.addItem("Auth tier (default)", "tier")
+        self._def_color_by.addItem("Evidence tier (default)", "tier")
         self._def_color_by.addItem("Support", "support")
         self._def_color_by.addItem("Damage", "damage")
         self._def_color_by.addItem("Blank fraction", "blank")
@@ -4567,7 +4856,7 @@ class SettingsDialog(QDialog):
             self._def_label_mode.setCurrentIndex(idx)
         self._def_min_reads.setValue(s.value("defaults/minReads", 0, type=int))
         self._def_min_dmg.setValue(s.value("defaults/minDamage", 0.0, type=float))
-        theme_name = s.value("display/theme", "Dark Navy")
+        theme_name = s.value("display/theme", DEFAULT_THEME)
         idx = self._theme_combo.findData(theme_name)
         if idx >= 0:
             self._theme_combo.setCurrentIndex(idx)
@@ -4933,7 +5222,7 @@ class _TreeOptionsPanel(QFrame):
             "Cladogram: equal branch lengths (topology only).\n"
             "Dendrogram: branch lengths proportional to depth."
         )
-        form.addRow("Layout:", self._layout_combo)
+        form.addRow(explainer_label("Layout:", "display.layout_shape"), self._layout_combo)   # W41a
 
         self._shape_combo = QComboBox()
         self._shape_combo.addItem("Pie", "pie")
@@ -4943,12 +5232,12 @@ class _TreeOptionsPanel(QFrame):
         self._shape_combo.setToolTip(
             "Pie: node area scales with reads; each sample is a pie sector.\n"
             "Coxcomb: polar bar chart; each sample bar's length scales with reads.\n"
-            "Spider web: authenticity radar showing damage, breadth, posterior, and tier."
+            "Spider web: a small radar of the seven RELIC spokes (Damage, Coverage, Posterior, Reads, Blank ctrl, Robustness, Identity), ringed by C and A and coloured by evidence tier."
         )
-        form.addRow("Node shape:", self._shape_combo)
+        form.addRow(explainer_label("Node shape:", "display.layout_shape"), self._shape_combo)
 
         self._color_combo = QComboBox()
-        self._color_combo.addItem("Auth tier", "tier")
+        self._color_combo.addItem("Evidence tier", "tier")
         self._color_combo.addItem("Support", "support")
         self._color_combo.addItem("Damage", "damage")
         self._color_combo.addItem("Blank frac", "blank")
@@ -4961,7 +5250,7 @@ class _TreeOptionsPanel(QFrame):
             "What metric drives node colour:\n"
             "Support: green=high reads, red=few.\n"
             "Damage: blue→red by mean C→T damage score.\n"
-            "Auth tier: colour by authenticity tier 1–5.\n"
+            "Evidence tier: colour by evidence tier 1–6 (1 strongest, 6 flagged; a yes/no tally of evidence lines; not the A score).\n"
             "Blank frac: red when contamination fraction is high.\n"
             "Posterior: confidence of assignment (green=high).\n"
             "Sample (dominant): colour each node by the sample that\n"
@@ -4975,7 +5264,7 @@ class _TreeOptionsPanel(QFrame):
             "  with --simulation or 'fillet score-simulation' -- otherwise every\n"
             "  node shows the neutral border colour (no simulation data)."
         )
-        form.addRow("Color by:", self._color_combo)
+        form.addRow(explainer_label("Color by:", "tree.color_by"), self._color_combo)
 
         self._labels_combo = QComboBox()
         self._labels_combo.addItem("Name + reads", "name_reads")
@@ -4986,7 +5275,7 @@ class _TreeOptionsPanel(QFrame):
         self._labels_combo.setToolTip(
             "Text shown next to each tree node label."
         )
-        form.addRow("Labels:", self._labels_combo)
+        form.addRow(explainer_label("Labels:", "display.labels"), self._labels_combo)
 
         self._norm_combo = QComboBox()
         self._norm_combo.addItem("Reads", "reads")
@@ -4999,7 +5288,7 @@ class _TreeOptionsPanel(QFrame):
             "RPM: reads-per-million (depth-normalised).\n"
             "Rel. abund.: fraction of total assigned reads."
         )
-        form.addRow("Norm:", self._norm_combo)
+        form.addRow(explainer_label("Norm:", "display.count_norm"), self._norm_combo)
 
         self._scale_combo = QComboBox()
         self._scale_combo.addItem("√ Sqrt", "sqrt")
@@ -5012,7 +5301,7 @@ class _TreeOptionsPanel(QFrame):
             "Linear: direct proportional — emphasises dominant taxa.\n"
             "Log: log(reads) — equalises very large differences."
         )
-        form.addRow("Node scale:", self._scale_combo)
+        form.addRow(explainer_label("Node scale:", "display.count_norm"), self._scale_combo)
 
         self._branches_check = QCheckBox("Rounded branches")
         self._branches_check.setToolTip(
@@ -5032,7 +5321,7 @@ class _TreeOptionsPanel(QFrame):
             "  node size scales with direct reads (ancestor nodes become smallest).\n"
             "Both: label shows '<direct> / <cumulative>'; size uses cumulative."
         )
-        form.addRow("Count:", self._count_combo)
+        form.addRow(explainer_label("Count:", "display.count_norm"), self._count_combo)
 
         self._label_filter_combo = QComboBox()
         self._label_filter_combo.addItem("Direct reads + standard ranks", "direct_major")
@@ -5079,8 +5368,10 @@ class _TreeOptionsPanel(QFrame):
         self._min_damage_spin.setValue(0.0)
         self._min_damage_spin.setFixedHeight(26)
         self._min_damage_spin.setToolTip(
-            "Hide tree nodes with a mean damage score below this threshold.\n"
-            "Use 0.05–0.10 to show only taxa with detectable aDNA damage."
+            "Hide nodes whose mean per-read damage score (a fraction: 0.05 = 5%) is below this.\n"
+            "There is no universal cut-off for ancient DNA: under whole-read alignment most taxa of a damaged "
+            "library sit at 0.05-0.13 and a divergent modern taxon can reach 0.03, so judge damage against "
+            "the library (Damage spoke), not against this number."
         )
         flt.addRow("Min damage:", self._min_damage_spin)
 
@@ -5396,6 +5687,36 @@ class _OverlayStrip(QWidget):
             self.hide()
 
 
+class _InspectorTabs(QStackedWidget):
+    """W60: the inspector's content pages; the matching QTabBar lives in the header row (one-row header)."""
+
+    def __init__(self, bar):
+        super().__init__()
+        self._bar = bar
+        bar.currentChanged.connect(self._bar_changed)
+
+    def addTab(self, widget, label: str) -> int:
+        self._bar.blockSignals(True)
+        self._bar.addTab(label)
+        self._bar.blockSignals(False)
+        return self.addWidget(widget)
+
+    def tabText(self, i: int) -> str:
+        return self._bar.tabText(i)
+
+    def _bar_changed(self, i: int) -> None:
+        if 0 <= i < self.count() and i != super().currentIndex():
+            super().setCurrentIndex(i)
+
+    def setCurrentIndex(self, i: int) -> None:
+        if 0 <= i < self.count():
+            if self._bar.currentIndex() != i:
+                self._bar.blockSignals(True)
+                self._bar.setCurrentIndex(i)
+                self._bar.blockSignals(False)
+            super().setCurrentIndex(i)
+
+
 # ─── Geneious-style bottom inspector bar ──────────────────────────────────────
 
 class _BottomInspectorBar(QWidget):
@@ -5412,13 +5733,20 @@ class _BottomInspectorBar(QWidget):
     expand_requested      = Signal()   # wants more height (main window calls resizeDocks)
     shrink_requested      = Signal()   # wants less height (−120px step)
     collapse_requested    = Signal()   # wants full collapse to header-only height
+    grow_requested        = Signal()   # the up-arrow: +120 px (restores the previous height when collapsed)
     overlay_nodes_changed = Signal(list)   # active overlay taxids changed
+    open_large_alignment_requested = Signal()   # W41a: "Large view alignment" -> the large alignment window
+    tab_shown             = Signal(int)   # W60: a tab was clicked / became visible: load its small default set
+    selection_changed     = Signal()      # W60: the header's selected node changed
+    reload_tab_requested  = Signal(int)   # W60: '...' menu -> reload this tab
+    load_entire_requested = Signal(int)   # W60: '...' menu -> load the entire node on this tab
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self._expanded = False
         self._pending  = True    # tabs not yet loaded
         self._loaded_name = ""   # name of the taxon/selection actually shown in the panels
+        self._last_expanded_h = 0   # W33: height just before the last collapse (restored by expand)
         self._build_ui()
 
     def set_panels(self, aln, cov, dmg, auth=None) -> None:
@@ -5430,74 +5758,32 @@ class _BottomInspectorBar(QWidget):
             self._auth_panel = auth
 
     def _build_ui(self) -> None:
+        """W60: ONE header row: tabs (left) | Large view alignment | selected node + reads | ... menu | ? | one
+        collapse/expand arrow (right).  The Load buttons are gone: tabs load their small default set when shown."""
         vlay = QVBoxLayout(self)
         vlay.setContentsMargins(0, 0, 0, 0)
         vlay.setSpacing(0)
 
-        # ── header strip ─────────────────────────────────────────────────
         hdr = QFrame()
         hdr.setFixedHeight(42)
-        hdr.setStyleSheet(
-            "QFrame { background: #131a28; border-top: 1px solid #2c3a4a; }"
-        )
+        hdr.setStyleSheet("QFrame { background: #131a28; border-top: 1px solid #2c3a4a; }")
         hlay = QHBoxLayout(hdr)
         hlay.setContentsMargins(8, 0, 8, 0)
         hlay.setSpacing(6)
 
-        _title_lbl = QLabel("Read Alignment Inspector")
-        _title_lbl.setStyleSheet(
-            "color: #4a6a8a; font-size: 8pt; font-weight: bold; "
-            "letter-spacing: 0.5px; background: transparent;"
+        self._tabbar = QTabBar()
+        self._tabbar.setObjectName("inspector_tabbar")
+        self._tabbar.setDrawBase(False)
+        self._tabbar.setExpanding(False)
+        self._tabbar.setFocusPolicy(Qt.NoFocus)
+        self._tabbar.setStyleSheet(
+            "QTabBar { background: transparent; }"
+            "QTabBar::tab { background: transparent; color: #7890a0; padding: 4px 14px; border: none; "
+            "  border-right: 1px solid #2c3a4a; }"
+            "QTabBar::tab:selected { color: palette(window-text); border-bottom: 2px solid #3498e0; }"
+            "QTabBar::tab:hover { color: palette(window-text); }"
         )
-        _title_lbl.setToolTip(
-            "Read Alignment Inspector — tabs: Alignment · Coverage · Damage · Authentication"
-        )
-        hlay.addWidget(_title_lbl)
-
-        _sep = QLabel("│")
-        _sep.setStyleSheet("color: #2c3a4a; font-size: 9pt; background: transparent;")
-        hlay.addWidget(_sep)
-
-        self._toggle_btn = QPushButton("▶")
-        self._toggle_btn.setFixedSize(18, 18)
-        self._toggle_btn.setToolTip("Expand / collapse inspector")
-        self._toggle_btn.setStyleSheet(
-            "QPushButton { background: transparent; color: #7890a0; border: none; font-size: 9pt; }"
-            "QPushButton:hover { color: #e6edf3; }"
-        )
-        self._toggle_btn.clicked.connect(self._toggle)
-        hlay.addWidget(self._toggle_btn)
-
-        self._name_lbl = QLabel("No taxon selected")
-        self._name_lbl.setStyleSheet(
-            "color: #e6edf3; font-size: 9pt; font-weight: bold; background: transparent;"
-        )
-        self._name_lbl.setToolTip(
-            "Name of the currently selected taxon. Select a node in the tree or list to load."
-        )
-        hlay.addWidget(self._name_lbl)
-
-        self._reads_lbl = QLabel("")
-        self._reads_lbl.setStyleSheet(
-            "color: #7890a0; font-size: 9pt; background: transparent;"
-        )
-        self._reads_lbl.setToolTip(
-            "Total read count (hard reads) assigned to this taxon."
-        )
-        hlay.addWidget(self._reads_lbl)
-
-        self._stale_lbl = QLabel("⚠ showing a different selection — click Refresh")
-        self._stale_lbl.setStyleSheet(
-            "color: #c8a010; font-size: 8pt; font-weight: bold; background: transparent;"
-        )
-        self._stale_lbl.setToolTip(
-            "The panels below are showing a taxon you're no longer selected on. "
-            "Click Refresh to reload them for the current selection."
-        )
-        self._stale_lbl.hide()
-        hlay.addWidget(self._stale_lbl)
-
-        hlay.addStretch()
+        hlay.addWidget(self._tabbar)
 
         _btn_ss = (
             "QPushButton { background: #1c3050; color: #90caf9; "
@@ -5507,84 +5793,90 @@ class _BottomInspectorBar(QWidget):
             "QPushButton:disabled { color: #3a5060; border-color: #2a4060; background: #131a28; }"
         )
         self._btn_ss = _btn_ss
-        self._btn_stale_ss = (
-            "QPushButton { background: #4a3a10; color: #f0c840; "
-            "  border: 1px solid #c8a010; border-radius: 3px; "
-            "  font-size: 8pt; font-weight: bold; padding: 2px 8px; }"
-            "QPushButton:hover { background: #5a4818; }"
+        self._large_aln_btn = QPushButton("Large view alignment")
+        self._large_aln_btn.setFixedHeight(24)
+        self._large_aln_btn.setEnabled(False)
+        self._large_aln_btn.setToolTip("Open large alignment window: a resizable, zoomable per-species read alignment "
+                                       "(Geneious-style) for the selected taxon")
+        self._large_aln_btn.setStyleSheet(_btn_ss)
+        self._large_aln_btn.clicked.connect(self.open_large_alignment_requested.emit)
+        hlay.addWidget(self._large_aln_btn)
+        hlay.addWidget(ExplainerButton("alignment.window"))
+
+        hlay.addStretch()
+
+        self._name_lbl = QLabel("No taxon selected")
+        self._name_lbl.setStyleSheet(
+            "color: palette(window-text); font-size: 9pt; font-weight: bold; background: transparent;")
+        self._name_lbl.setToolTip("Name of the currently selected taxon (or selection). Select a node in the tree "
+                                  "or list; the visible tab loads for it automatically.")
+        hlay.addWidget(self._name_lbl)
+        self._reads_lbl = QLabel("")
+        self._reads_lbl.setStyleSheet("color: #7890a0; font-size: 9pt; background: transparent;")
+        self._reads_lbl.setToolTip("Total read count (hard reads) assigned to this taxon.")
+        hlay.addWidget(self._reads_lbl)
+
+        hlay.addStretch()
+
+        # '...' overflow menu: every function the removed Load buttons offered stays reachable here (and on right-click)
+        self._more_btn = QToolButton()
+        self._more_btn.setText("…")
+        self._more_btn.setToolTip("More: reload this tab, reload all tabs, load the entire node, taller / shorter")
+        self._more_btn.setPopupMode(QToolButton.InstantPopup)
+        self._more_btn.setStyleSheet(
+            "QToolButton { background: transparent; color: palette(window-text); border: 1px solid #7890a0; "
+            "border-radius: 3px; font-size: 11pt; padding: 0 6px; }"
+            "QToolButton:hover { background: rgba(120,144,160,60); }"
+            "QToolButton::menu-indicator { image: none; }"
         )
-        load_lbl = QLabel("Load:")
-        load_lbl.setStyleSheet("color: #7890a0; font-size: 8pt;")
-        load_lbl.setToolTip("Load inspector panels for the selected taxon")
-        hlay.addWidget(load_lbl)
+        self._more_btn.setFixedHeight(24)
+        self._more_menu = QMenu(self._more_btn)
+        self._act_reload_tab = self._more_menu.addAction("Reload this tab")
+        self._act_reload_all = self._more_menu.addAction("Reload all tabs")
+        self._more_menu.addSeparator()
+        self._act_load_entire = self._more_menu.addAction("Load entire node (this tab)")
+        self._more_menu.addSeparator()
+        self._act_taller = self._more_menu.addAction("Make taller (+120 px)")
+        self._act_shorter = self._more_menu.addAction("Make shorter (-120 px)")
+        self._act_reload_tab.triggered.connect(lambda _=False: self.reload_tab_requested.emit(self._tabs.currentIndex()))
+        self._act_reload_all.triggered.connect(lambda _=False: self.load_requested.emit())
+        self._act_load_entire.triggered.connect(lambda _=False: self.load_entire_requested.emit(self._tabs.currentIndex()))
+        self._act_taller.triggered.connect(lambda _=False: self.grow_requested.emit())
+        self._act_shorter.triggered.connect(lambda _=False: self.shrink_requested.emit())
+        self._more_btn.setMenu(self._more_menu)
+        hlay.addWidget(self._more_btn)
+        hdr.setContextMenuPolicy(Qt.CustomContextMenu)
+        hdr.customContextMenuRequested.connect(lambda pos, h=hdr: self._more_menu.exec(h.mapToGlobal(pos)))
 
-        self._aln_btn = QPushButton("Aln")
-        self._aln_btn.setFixedHeight(24)
-        self._aln_btn.setEnabled(False)
-        self._aln_btn.setToolTip("Load Alignment panel for selected taxon")
-        self._aln_btn.setStyleSheet(_btn_ss)
-        self._aln_btn.clicked.connect(self._on_load_aln)
-        hlay.addWidget(self._aln_btn)
+        hlay.addWidget(ExplainerButton("inspector.bottom_panel"))
 
-        self._cov_btn = QPushButton("Cov")
-        self._cov_btn.setFixedHeight(24)
-        self._cov_btn.setEnabled(False)
-        self._cov_btn.setToolTip("Load Coverage panel for selected taxon")
-        self._cov_btn.setStyleSheet(_btn_ss)
-        self._cov_btn.clicked.connect(self._on_load_cov)
-        hlay.addWidget(self._cov_btn)
-
-        self._dmg_btn = QPushButton("Dmg")
-        self._dmg_btn.setFixedHeight(24)
-        self._dmg_btn.setEnabled(False)
-        self._dmg_btn.setToolTip("Load Damage panel for selected taxon")
-        self._dmg_btn.setStyleSheet(_btn_ss)
-        self._dmg_btn.clicked.connect(self._on_load_dmg)
-        hlay.addWidget(self._dmg_btn)
-
-        self._load_btn = QPushButton("All ▼")
-        self._load_btn.setFixedHeight(24)
-        self._load_btn.setEnabled(False)
-        self._load_btn.setToolTip("Load all three inspector panels")
-        self._load_btn.setStyleSheet(_btn_ss)
-        self._load_btn.clicked.connect(self._on_load)
-        hlay.addWidget(self._load_btn)
-
-        def _sz_btn(icon: str, tip: str) -> QPushButton:
-            b = QPushButton(icon)
-            b.setFixedSize(18, 18)
-            b.setStyleSheet(
-                "QPushButton { background: transparent; color: #7890a0; border: none; font-size: 9pt; }"
-                "QPushButton:hover { color: #e6edf3; }"
-            )
-            b.setToolTip(tip)
-            return b
-
-        grow_btn  = _sz_btn("▲", "Expand inspector (+100 px)")
-        shrink_btn = _sz_btn("▼", "Shrink inspector (−100 px)")
-        grow_btn.clicked.connect(self.expand_requested.emit)
-        shrink_btn.clicked.connect(self.shrink_requested.emit)
-        hlay.addWidget(grow_btn)
-        hlay.addWidget(shrink_btn)
+        self._toggle_btn = QPushButton("▲")
+        self._toggle_btn.setFixedSize(28, 24)
+        self._toggle_btn.setToolTip("Expand / collapse the inspector")
+        self._toggle_btn.setStyleSheet(
+            "QPushButton { background: transparent; color: palette(window-text); border: 1px solid #7890a0; "
+            "border-radius: 3px; font-size: 11pt; }"
+            "QPushButton:hover { background: rgba(120,144,160,60); }"
+        )
+        self._toggle_btn.clicked.connect(self._toggle)
+        hlay.addWidget(self._toggle_btn)
 
         vlay.addWidget(hdr)
+        self._hdr = hdr
 
-        # ── overlay node strip (shown when >1 node selected) ────────────────
+        # overlay node strip (shown when >1 node selected)
         self._overlay_strip = _OverlayStrip(self)
         self._overlay_strip.visibility_changed.connect(self.overlay_nodes_changed)
         self._overlay_strip.color_changed.connect(self._on_overlay_color_changed)
         vlay.addWidget(self._overlay_strip)
 
-        # ── tab widget (hidden until Load clicked) ─────────────────────────
-        self._tabs = QTabWidget()
-        self._tabs.setStyleSheet(
-            "QTabWidget::pane { border: none; border-top: 1px solid #2c3a4a; }"
-            "QTabBar::tab { background: #131a28; color: #7890a0; "
-            "  padding: 4px 14px; border: none; border-right: 1px solid #2c3a4a; }"
-            "QTabBar::tab:selected { color: #e6edf3; border-bottom: 2px solid #3498e0; }"
-        )
+        # content (hidden until expanded); the tab bar lives in the header above
+        self._tabs = _InspectorTabs(self._tabbar)
+        self._tabs.setStyleSheet("QStackedWidget { border-top: 1px solid #2c3a4a; }")
         self._tabs.hide()
         vlay.addWidget(self._tabs)
+        self._tabbar.tabBarClicked.connect(self._on_tab_clicked)
+        self._tabs.currentChanged.connect(self._on_tab_changed)
 
     # ── public API ──────────────────────────────────────────────────────────────
 
@@ -5592,62 +5884,57 @@ class _BottomInspectorBar(QWidget):
         """Called on every node click to update the header strip."""
         self._name_lbl.setText(name or "No taxon selected")
         self._reads_lbl.setText(f"· {reads:,} reads" if reads > 0 else "")
-        enabled = bool(name)
-        self._aln_btn.setEnabled(enabled)
-        self._cov_btn.setEnabled(enabled)
-        self._dmg_btn.setEnabled(enabled)
-        self._load_btn.setEnabled(enabled)
+        self._large_aln_btn.setEnabled(bool(name))
         self._pending = True
-        self._refresh_stale_state(name)
-
-    def _refresh_stale_state(self, name: str) -> None:
-        """Show a prominent Refresh affordance when the panels are showing a
-        different taxon than the one currently selected (tabs already loaded
-        once, selection has since moved on without a fresh Load click)."""
-        is_stale = bool(self._loaded_name) and bool(name) and name != self._loaded_name and self._expanded
-        self._stale_lbl.setVisible(is_stale)
-        if is_stale:
-            self._load_btn.setText("↻ Refresh to current selection")
-            self._load_btn.setStyleSheet(self._btn_stale_ss)
-        else:
-            self._load_btn.setText("All ↺" if self._loaded_name else "All ▼")
-            self._load_btn.setStyleSheet(self._btn_ss)
+        self.selection_changed.emit()
 
     def mark_loaded(self) -> None:
-        """Call after panels have been populated to update button and show tabs."""
+        """Call after panels have been populated: remember the shown selection, show the tabs."""
         self._loaded_name = self._name_lbl.text()
-        self._stale_lbl.hide()
-        self._load_btn.setText("All ↺")
-        self._load_btn.setStyleSheet(self._btn_ss)
         self._pending = False
         self._tabs.show()
         if not self._expanded:
-            self._expanded = True
-            self._toggle_btn.setText("▼")
+            self.set_expanded_state(True)
             self.expand_requested.emit()
 
     def reset_for_new_db(self) -> None:
         self._name_lbl.setText("No taxon selected")
         self._reads_lbl.setText("")
-        self._aln_btn.setEnabled(False)
-        self._cov_btn.setEnabled(False)
-        self._dmg_btn.setEnabled(False)
-        self._load_btn.setEnabled(False)
-        self._load_btn.setText("All ▼")
-        self._load_btn.setStyleSheet(self._btn_ss)
-        self._stale_lbl.hide()
+        self._large_aln_btn.setEnabled(False)
         self._loaded_name = ""
         self._pending = True
-        self._tabs.hide()
-        self._expanded = False
-        self._toggle_btn.setText("▶")
+        self.set_expanded_state(False)
 
     def switch_tab(self, index: int) -> None:
         if 0 <= index < self._tabs.count():
             self._tabs.setCurrentIndex(index)
 
+    def current_tab(self) -> int:
+        return self._tabs.currentIndex()
+
     def is_expanded(self) -> bool:
         return self._expanded
+
+    def collapsed_height(self) -> int:
+        """Height of the header-only (minimised) bar: the header strip plus the overlay strip when it is showing."""
+        h = self._hdr.height() if self._hdr.height() > 0 else 42
+        if self._overlay_strip.isVisibleTo(self):
+            h += max(0, self._overlay_strip.sizeHint().height())
+        return h
+
+    def last_expanded_height(self) -> int:
+        return self._last_expanded_h
+
+    def set_expanded_state(self, expanded: bool) -> None:
+        """Single place that flips the expanded state: tabs (the content) are shown exactly when expanded, so the
+        header can never sit on a tall empty area (W33: the up-arrow used to enlarge the dock with the tabs hidden)."""
+        expanded = bool(expanded)
+        if self._expanded and not expanded and self.height() > self.collapsed_height() + 20:
+            self._last_expanded_h = self.height()
+        self._expanded = expanded
+        self._tabs.setVisible(expanded)
+        self._toggle_btn.setText("▼" if expanded else "▲")
+        self._toggle_btn.setToolTip("Collapse the inspector" if expanded else "Expand the inspector")
 
     def set_overlay_nodes(self, groups) -> None:
         """Update the overlay strip with the given node groups [(taxid, name, hex_color)]."""
@@ -5665,48 +5952,51 @@ class _BottomInspectorBar(QWidget):
     def _on_overlay_color_changed(self, taxid: str, hex_color: str) -> None:
         self.overlay_nodes_changed.emit(self.active_overlay_taxids())
 
+    def _on_tab_clicked(self, index: int) -> None:
+        """A click on ANY tab (even the already-current one, even while collapsed) opens the inspector on that tab and
+        asks for its small default load."""
+        if index < 0:
+            return
+        self._tabs.setCurrentIndex(index)
+        if not self._expanded:
+            self.set_expanded_state(True)
+            self.expand_requested.emit()
+        self.tab_shown.emit(index)
+
+    def _on_tab_changed(self, index: int) -> None:
+        if self._expanded and index >= 0:
+            self.tab_shown.emit(index)
+
     def _on_load(self) -> None:
-        self._tabs.show()
-        self._expanded = True
-        self._toggle_btn.setText("▼")
+        self.set_expanded_state(True)
         self.load_requested.emit()
 
     def _on_load_aln(self) -> None:
-        self._tabs.show()
+        self.set_expanded_state(True)
         self._tabs.setCurrentIndex(0)
-        self._expanded = True
-        self._toggle_btn.setText("▼")
         self.expand_requested.emit()
         self.load_aln_requested.emit()
 
     def _on_load_cov(self) -> None:
-        self._tabs.show()
+        self.set_expanded_state(True)
         self._tabs.setCurrentIndex(1)
-        self._expanded = True
-        self._toggle_btn.setText("▼")
         self.expand_requested.emit()
         self.load_cov_requested.emit()
 
     def _on_load_dmg(self) -> None:
-        self._tabs.show()
+        self.set_expanded_state(True)
         self._tabs.setCurrentIndex(2)
-        self._expanded = True
-        self._toggle_btn.setText("▼")
         self.expand_requested.emit()
         self.load_dmg_requested.emit()
 
     def _toggle(self) -> None:
         if self._expanded:
-            self._tabs.hide()
-            self._expanded = False
-            self._toggle_btn.setText("▶")
-            self.collapse_requested.emit()   # full collapse to 42px, not just −120
+            self.set_expanded_state(False)
+            self.collapse_requested.emit()   # full collapse to the header-only height
         else:
-            if not self._pending:
-                self._tabs.show()
-            self._expanded = True
-            self._toggle_btn.setText("▼")
+            self.set_expanded_state(True)    # content always visible when expanded (panels show their own empty state)
             self.expand_requested.emit()
+            self.tab_shown.emit(self._tabs.currentIndex())
 
 
 # ─── File dialog with editable path bar ──────────────────────────────────────
@@ -5834,7 +6124,7 @@ class _DockTitleBar(QWidget):
         hide_btn.setStyleSheet(
             "QPushButton { background: transparent; color: #7890a0; "
             "border: none; font-size: 9pt; }"
-            "QPushButton:hover { color: #e6edf3; }"
+            "QPushButton:hover { color: palette(window-text); }"
         )
         hide_btn.clicked.connect(dock.hide)
         lay.addWidget(hide_btn)
@@ -5846,6 +6136,8 @@ class _DockTitleBar(QWidget):
 
 
 class FilletMainWindow(QMainWindow):
+    theme_changed = Signal()   # emitted after apply_theme(); panels re-style (W28)
+
     def __init__(self):
         super().__init__()
         self.setWindowTitle("Fillet — aDNA Metagenomic Browser")
@@ -5884,7 +6176,23 @@ class FilletMainWindow(QMainWindow):
         self._build_docks()
         self._build_statusbar()
         self._build_shortcuts()
+        self._wire_explainers()
         self._restore_toolbar_settings()
+
+    def _wire_explainers(self) -> None:
+        """W41a: explainer popups -> a spoke link opens the spider chart's own spoke popup; the popup follows the theme
+        through theme_sync (resync_all -> refresh_explainers)."""
+        hub = ExplainerHub.instance()
+        try:
+            hub.spokeRequested.disconnect(self._open_spoke_popup)
+        except Exception:
+            pass
+        hub.spokeRequested.connect(self._open_spoke_popup)
+
+    def _open_spoke_popup(self, key: str) -> None:
+        sp = getattr(getattr(self, "_detail_panel", None), "_spider", None)
+        if sp is not None:
+            sp._open_spoke_from_overview(key)
 
     def _build_menu(self) -> None:
         from qtpy.QtWidgets import QAction
@@ -6121,6 +6429,11 @@ class FilletMainWindow(QMainWindow):
         )
         vm.addAction(self._act_log_dock)
 
+        self._act_reset_docks = QAction("Reset side-dock &widths", self)
+        self._act_reset_docks.setToolTip("Restore the compact default widths of the left and right side docks.")
+        self._act_reset_docks.triggered.connect(lambda *_: self.reset_dock_layout())
+        vm.addAction(self._act_reset_docks)
+
         vm.addSeparator()
         self._act_branch_style = QAction("&Rounded branches", self)
         self._act_branch_style.setCheckable(True)
@@ -6287,8 +6600,15 @@ class FilletMainWindow(QMainWindow):
         act_sel_post.triggered.connect(self._sel_by_posterior)
         self._sel_menu.addAction(act_sel_post)
 
-        act_sel_auth = QAction("Select Au&thentic (Tier 1–2)", self)
-        act_sel_auth.setToolTip("Select taxa classified as Tier 1 (Excellent) or Tier 2 (Strong)")
+        act_sel_auth = QAction("Select well-suppor&ted (evidence tiers 1–2)", self)
+        act_sel_auth.setToolTip("Select taxa with the strongest evidence-line support (evidence tier 1 or 2: all, or all but "
+                                "one moderate Coverage shortfall, of the assessable lines met). "
+                                "In simulated benchmarks tier 1 held about a third of the taxa (35.3%; 50.5% of direct reads) "
+                                "and tiers 1-2 together 42.4% of them (none reach tier 1 in "
+                                "undamaged or UDG-treated libraries). Tier 1 is strongly supported, not a guarantee: 1 of 361 "
+                                "tier-1 taxa in the twelve simulated libraries was a false positive (a sister-species call). "
+                                "It is a yes/no tally, not an "
+                                "authenticity verdict: check C and A in the spider chart.")
         act_sel_auth.triggered.connect(self._sel_authentic)
         self._sel_menu.addAction(act_sel_auth)
 
@@ -6350,6 +6670,11 @@ class FilletMainWindow(QMainWindow):
         act_settings.setShortcut(QKeySequence("Ctrl+,"))
         act_settings.triggered.connect(self._show_settings)
         hm.addAction(act_settings)
+        act_expl_index = QAction("Explainer &index…", self)           # W41a
+        act_expl_index.setToolTip("Plain-language pages for what the interface shows (searchable list)")
+        act_expl_index.triggered.connect(self._show_explainer_index)
+        self._act_explainer_index = act_expl_index
+        hm.addAction(act_expl_index)
         hm.addSeparator()
         act_bug = QAction("Report a &Bug…", self)
         act_bug.triggered.connect(self._show_bug_report)
@@ -6460,6 +6785,71 @@ class FilletMainWindow(QMainWindow):
         self._settings.setValue("display/theme", name)
         if hasattr(self, "_tree_widget"):
             self._tree_widget.refresh_theme()
+        self._emit_theme_changed()
+
+    def _emit_theme_changed(self) -> None:
+        """Tell every panel that the app theme changed so it can re-style (W28 light-theme legibility)."""
+        self.theme_changed.emit()
+        try:   # W55: the Parameters tab's section bands are item brushes (not style sheets): rebuild them
+            _pp = getattr(self, "_params_panel", None)
+            if _pp is not None and _pp._params:
+                _pp.load_params(_pp._params)
+        except Exception:
+            pass
+        try:   # spider widget palette follows the app theme (Dark Navy values reproduce the old constants)
+            from .spider_widget import apply_spider_palette
+            apply_spider_palette(C_PANEL.name(), C_BORDER.name(), C_TEXT.name(), C_DIM.name())
+            _sp = getattr(self, "_spider", None)
+            if _sp is None and getattr(self, "_detail_panel", None) is not None:
+                _sp = getattr(self._detail_panel, "_spider", None)    # W33: the chart lives in the details panel
+            if _sp is not None:
+                _sp.refresh_theme()
+        except Exception:
+            pass
+        try:   # W33: every widget style sheet / matplotlib canvas / popup follows the theme (gui/theme_sync.py)
+            from . import theme_sync
+            theme_sync.install_style_sync()
+            theme_sync.resync_all()
+        except Exception:
+            pass
+        for _w in list(self.__dict__.get("_alignment_windows", [])):     # W41a: open large alignment windows
+            try:
+                _w.refresh_theme()
+            except Exception:
+                pass
+        lp = getattr(self, "_legend_panel", None)
+        if lp is not None:
+            try:
+                lp._render(lp._sample_colors, lp._sample_types)
+            except Exception:
+                pass
+        dt = getattr(self, "_data_table", None)
+        if dt is not None:
+            try:
+                dt._apply_column_colors()    # numeric-cell gradient is baked into the items
+            except Exception:
+                pass
+        for attr, meth in (("_analysis_panel", "update_chart_colours"),):
+            w = getattr(self, attr, None)
+            if w is not None and hasattr(w, meth):
+                try:
+                    getattr(w, meth)()
+                except Exception:
+                    pass
+        for attr in ("_cov_panel", "_krona_panel", "_dmg_panel"):
+            w = getattr(self, attr, None)
+            if w is None:
+                continue
+            view = getattr(w, "_view", None) or getattr(w, "_plot", None)
+            for target in (view, w):
+                if target is not None and hasattr(target, "refresh_theme"):
+                    try:
+                        target.refresh_theme()
+                    except Exception:
+                        pass
+                    break
+            else:
+                w.update()
 
     def _show_colours_dialog(self) -> None:
         from .colours_dialog import ColoursDialog
@@ -6472,6 +6862,7 @@ class FilletMainWindow(QMainWindow):
             self._tree_widget.refresh_theme()
         if hasattr(self, "_analysis_panel"):
             self._analysis_panel.update_chart_colours()
+        self._emit_theme_changed()     # W33: custom colours reach the spider, panels and popups too
 
     def _build_toolbar2(self) -> None:
         tb2 = QToolBar("Tree toolbar")
@@ -6492,6 +6883,7 @@ class FilletMainWindow(QMainWindow):
             "'all' = show every node; 'family' = collapse below family level."
         )
         tb2.addWidget(self._rank_combo)
+        attach_explainer(self._rank_combo, "toolbar.rank_clade", base_tooltip=self._rank_combo.toolTip())   # W41a
 
         # Clade filter
         tb2.addWidget(QLabel(" Clade: "))
@@ -6516,6 +6908,7 @@ class FilletMainWindow(QMainWindow):
             "Works together with the Rank filter."
         )
         tb2.addWidget(self._clade_combo)
+        attach_explainer(self._clade_combo, "toolbar.rank_clade", base_tooltip=self._clade_combo.toolTip())   # W41a
 
         # Support filter
         tb2.addWidget(QLabel(" Min. support: "))
@@ -6530,13 +6923,11 @@ class FilletMainWindow(QMainWindow):
         self._support_combo.currentIndexChanged.connect(self._on_support_filter)
         self._support_combo.setFixedHeight(26)
         self._support_combo.setMinimumWidth(100)
-        self._support_combo.setToolTip(
-            "Filter taxa by minimum evidence level.\n"
-            "Moderate: reads≥10 AND (damage≥0.02 OR posterior≥0.70)\n"
-            "Confident: reads≥20 AND (damage≥0.05 OR posterior≥0.80) AND tier≤4\n"
-            "High: reads≥50 AND (damage≥0.10 OR posterior≥0.85) AND tier≤3"
-        )
+        self._support_combo.setToolTip(self._support_filter_tooltip())
         tb2.addWidget(self._support_combo)
+        attach_explainer(self._support_combo, "toolbar.min_support", base_tooltip=self._support_filter_tooltip())   # W41a
+        self._support_explainer_btn = ExplainerButton("toolbar.min_support")
+        tb2.addWidget(self._support_explainer_btn)
 
         tb2.addSeparator()
 
@@ -6571,6 +6962,7 @@ class FilletMainWindow(QMainWindow):
         self._btn_presets.setToolTip("Apply a filter preset")
         self._btn_presets.clicked.connect(self._show_presets_menu)
         tb2.addWidget(self._btn_presets)
+        attach_explainer(self._btn_presets, "selection.presets", base_tooltip=self._btn_presets.toolTip())   # W41a
 
         # Export dropdown
         self._btn_export = QPushButton("↗ Export▾")
@@ -6578,6 +6970,7 @@ class FilletMainWindow(QMainWindow):
         self._btn_export.setToolTip("Export tree data or image")
         self._btn_export.clicked.connect(self._show_export_menu)
         tb2.addWidget(self._btn_export)
+        attach_explainer(self._btn_export, "export.theme", base_tooltip=self._btn_export.toolTip())   # W41a
 
         tb2.addSeparator()
 
@@ -6587,6 +6980,7 @@ class FilletMainWindow(QMainWindow):
         self._btn_sel_menu.setToolTip("Quick selection: top taxa by reads, clear, save/load")
         self._btn_sel_menu.clicked.connect(self._show_selection_menu)
         tb2.addWidget(self._btn_sel_menu)
+        attach_explainer(self._btn_sel_menu, "selection.presets", base_tooltip=self._btn_sel_menu.toolTip())   # W41a
 
         tb2.addSeparator()
 
@@ -6661,10 +7055,37 @@ class FilletMainWindow(QMainWindow):
         else:
             self._compare_panel_widget.show_near(self._btn_tree_tools)
 
+    @staticmethod
+    def _support_filter_tooltip() -> str:
+        """Min. support tooltip, built from the live tree thresholds (tree_graphics._SUPPORT_LEVELS)."""
+        from .tree_graphics import _SUPPORT_LEVELS as L
+
+        def _rule(k: str) -> str:
+            v = L[k]
+            tier = "any evidence tier except flagged" if v["tier"] >= 5 else f"evidence tier 1 to {v['tier']}"
+            return (f"at least {v['reads']} reads AND (mean damage ≥ {v['damage']:g} OR mean posterior ≥ {v['posterior']:g}) "
+                    f"AND {tier}")
+        return (
+            "Min. support: HIDES lower-confidence taxa from the tree. The default, Confident, therefore hides some taxa "
+            "when a file first opens; choose All to see everything.\n"
+            "A taxon that fails the level is pruned; its ancestors stay while any descendant passes; the Unclassified "
+            "branch is always shown.\n"
+            f"All: nothing hidden.\n"
+            f"≥3 reads / ≥10 reads: only the number of reads assigned to the taxon.\n"
+            f"Moderate: {_rule('moderate')}.\n"
+            f"Confident (default): {_rule('confident')}.\n"
+            f"High: {_rule('high')}.\n"
+            "Flagged: only taxa carrying a quality flag.\n"
+            "Damage OR posterior is enough; a flagged taxon (evidence tier 6, or 0 in older files) never passes Moderate, Confident or High. "
+            "The table (list) view applies the same levels to each taxon's own numbers (tree and table agree)."
+        )
+
     def _show_presets_menu(self) -> None:
         from qtpy.QtWidgets import QMenu
         menu = QMenu(self)
-        menu.addAction("Authenticated taxa",  self._preset_authenticated)
+        _a1 = menu.addAction("Well-supported (≥10 reads, damage ≥0.05, Confident)", self._preset_authenticated)
+        _a1.setToolTip("Sets the filters to: at least 10 reads, mean damage at least 0.05 and Min. support = Confident. "
+                       "It filters on those numbers, not on the evidence tier. Not an authenticity verdict.")
         menu.addAction("Damaged only (≥0.10)", self._preset_damaged)
         menu.addAction("Flagged only",         self._preset_flagged)
         menu.addSeparator()
@@ -6678,6 +7099,17 @@ class FilletMainWindow(QMainWindow):
         menu = QMenu(self)
         menu.addAction("Export taxa as CSV…", self.export_csv)
         menu.addAction("Export tree as PNG / SVG…", self._export_tree_png)
+        menu.addSeparator()
+        from ..export_theme import get_export_theme, set_export_theme
+        _dark = menu.addAction("Export figures on a dark background (default: white)")
+        _dark.setCheckable(True)
+        _dark.setChecked(get_export_theme() == "dark")
+        _dark.setToolTip("Background of every exported figure (tree, charts, coverage, Krona, damage, "
+                         "HTML report). Remembered; shared by all export buttons.")
+        _dark.toggled.connect(lambda on: set_export_theme("dark" if on else "light"))
+        menu.addSeparator()
+        menu.addAction("About export themes",
+                       lambda: ExplainerHub.instance().show("export.theme", near=self._btn_export))   # W41a
         menu.exec(self._btn_export.mapToGlobal(
             QPoint(0, self._btn_export.height())
         ))
@@ -6698,6 +7130,7 @@ class FilletMainWindow(QMainWindow):
         self._top_table.node_selected.connect(self._on_node_selected)
         self._top_table.show_in_tree_requested.connect(self._show_taxid_in_tree)
         self._top_table.extract_requested.connect(lambda t: self.extract_reads_for_taxids([t]))
+        self._top_table.open_alignment_requested.connect(self.open_large_alignment_window)     # W41a
         self._stack.addWidget(self._top_table)   # 0
 
         self._tree_widget = TaxonGraphicsTree()
@@ -6710,6 +7143,7 @@ class FilletMainWindow(QMainWindow):
         self._tree_widget.show_in_list_requested.connect(self._show_taxid_in_list)
         self._tree_widget.rerun_requested.connect(self.run_analysis_dialog)
         self._tree_widget.reclassify_requested.connect(self.reclassify_subtree_dialog)
+        self._tree_widget.open_alignment_requested.connect(self.open_large_alignment_window)     # W41a
         self._tree_widget.bookmark_requested.connect(
             lambda tid, nm: self._bookmarks_panel.add_bookmark(tid, nm)
         )
@@ -6867,6 +7301,10 @@ class FilletMainWindow(QMainWindow):
         self._dmg_panel = DamagePanel()
         self._dmg_panel.set_sample_colors(self._sample_colors)
         self._auth_panel = AuthenticationPanel()
+        # W62: profile plots / multi-taxon view read the open file's payload tree; a click on a point selects the taxon
+        self._auth_panel.set_profile_source(lambda: getattr(self, "_tree_data", None))
+        self._auth_panel.taxonSelected.connect(self._show_taxid_in_tree)
+        self.theme_changed.connect(self._auth_panel.refresh_theme)
 
         self._bottom_bar = _BottomInspectorBar()
         self._bottom_bar.set_panels(self._aln_panel, self._cov_panel, self._dmg_panel,
@@ -6888,10 +7326,22 @@ class FilletMainWindow(QMainWindow):
         self._bottom_bar.load_aln_requested.connect(self._on_inspector_load_aln)
         self._bottom_bar.load_cov_requested.connect(self._on_inspector_load_cov)
         self._bottom_bar.load_dmg_requested.connect(self._on_inspector_load_dmg)
+        self._bottom_bar.open_large_alignment_requested.connect(self.open_large_alignment_window)   # W41a
         self._bottom_bar.expand_requested.connect(self._on_inspector_expand)
         self._bottom_bar.shrink_requested.connect(self._on_inspector_shrink)
         self._bottom_bar.collapse_requested.connect(self._on_inspector_collapse)
+        self._bottom_bar.grow_requested.connect(self._on_inspector_grow)
         self._bottom_bar.overlay_nodes_changed.connect(self._on_overlay_visibility_changed)
+        # W60: tabs auto-load their small default set; selecting another node refreshes only the visible tab
+        self._tab_keys: dict = {}
+        self._bottom_refresh_timer = QTimer(self)
+        self._bottom_refresh_timer.setSingleShot(True)
+        self._bottom_refresh_timer.setInterval(250)
+        self._bottom_refresh_timer.timeout.connect(self._bottom_refresh_now)
+        self._bottom_bar.tab_shown.connect(self._on_bottom_tab_shown)
+        self._bottom_bar.selection_changed.connect(self._on_bottom_selection_changed)
+        self._bottom_bar.reload_tab_requested.connect(self._reload_bottom_tab)
+        self._bottom_bar.load_entire_requested.connect(self._load_entire_bottom_tab)
 
         # Multi-node overlay state: [(taxid, name, hex_color)]
         self._overlay_groups: List[Tuple] = []
@@ -7049,6 +7499,18 @@ class FilletMainWindow(QMainWindow):
         self._eta_lbl.setFixedWidth(70)
         _lw_lay.addWidget(self._eta_lbl)
 
+        # W60: small cancel button for bottom-panel loads (Esc does the same); visible only while one runs
+        self._load_cancel_btn = QToolButton()
+        self._load_cancel_btn.setText("✕")
+        self._load_cancel_btn.setFixedSize(18, 16)
+        self._load_cancel_btn.setToolTip("Cancel this load (Esc)")
+        self._load_cancel_btn.setStyleSheet(
+            "QToolButton { border: 1px solid #7890a0; border-radius: 3px; font-size: 8pt; color: #dde8f0; }"
+            "QToolButton:hover { background: rgba(200,80,80,120); }")
+        self._load_cancel_btn.clicked.connect(self._cancel_bottom_loads)
+        self._load_cancel_btn.setVisible(False)
+        _lw_lay.addWidget(self._load_cancel_btn)
+
         # Keep the loading widget always visible; set to idle state initially.
         self._loading_widget.setVisible(True)
         _sb_lay.addWidget(self._loading_widget, 0)
@@ -7060,7 +7522,8 @@ class FilletMainWindow(QMainWindow):
         if not _sb_logo.exists():
             _sb_logo = Path(__file__).parent / "resources" / "logo.png"
         if _sb_logo.exists():
-            _sb_pm = QPixmap(str(_sb_logo)).scaledToHeight(22, Qt.SmoothTransformation)
+            from .app_icon import skull_pixmap as _skull_pixmap
+            _sb_pm = _skull_pixmap(22, self.devicePixelRatioF())  # W42 crisp skull
             _sb_lbl = QLabel()
             _sb_lbl.setPixmap(_sb_pm)
             _sb_lbl.setContentsMargins(0, 0, 4, 0)
@@ -7125,6 +7588,7 @@ class FilletMainWindow(QMainWindow):
         self._progress.setRange(0, 0)
         self._progress.setValue(0)
         self._loading_widget.setVisible(True)
+        self._load_cancel_btn.setVisible(bool(panels))
         self._load_timer.start()
         if not self._load_cursor_set:
             QApplication.setOverrideCursor(Qt.BusyCursor)
@@ -7172,6 +7636,7 @@ class FilletMainWindow(QMainWindow):
         self._progress.setValue(100)
         self._eta_lbl.setText("")
         self._loading_lbl.setText("Done")
+        self._load_cancel_btn.setVisible(False)
         self._load_start_time = None
         self._panels_expected = set()
         self._panels_done = set()
@@ -7201,7 +7666,9 @@ class FilletMainWindow(QMainWindow):
     def _on_terminus_ready(self, taxid: str, per_sample_ct: object) -> None:
         """Receive live terminus C→T rates from DmgWorker and update spider + auth panel.
 
-        per_sample_ct: dict {sample_id: ct_pos1_rate} from DamagePanel.terminus_ready.
+        per_sample_ct: dict {sample_id: pooled C→T rate over the first 5 aligned positions}
+        from DamagePanel.terminus_ready (W23: no longer the position-1 value; samples with
+        fewer than 20 reference-C observations are absent).
         Uses max across samples as the representative value so the strongest-damage
         sample drives the spider Damage spoke (conservative, most informative).
         """
@@ -7376,16 +7843,15 @@ class FilletMainWindow(QMainWindow):
         # samples" indistinguishable from "select all" throughout the
         # aln/cov/dmg inspector panels.
         selected = self._sample_filter.selected_samples()
-        self._loading_start("Loading…", panels={"aln", "cov", "dmg"})
+        self._loading_start(f"Loading all tabs for {name}…", panels={"aln", "cov", "dmg"})
+        _k = self._bottom_key()
+        self._tab_keys.update({0: _k, 1: _k, 2: _k})
         self._aln_panel.load_reads(taxids, name, self._db, selected)
         node_metrics = (self._last_selected_node or {}).get("metrics")
         self._cov_panel.load_coverage(taxids, name, self._db, selected, node_metrics)
         self._dmg_panel.load_damage(taxids, name, self._db, selected)
         self._bottom_bar.mark_loaded()
-        self._inspect_dock.setVisible(True)
-        cur = self._inspect_dock.height()
-        if cur < 180:
-            self.resizeDocks([self._inspect_dock], [260], Qt.Vertical)
+        self._inspector_open_for_load()
 
     def _load_overlay_panels(self) -> None:
         """Load all bottom panels in overlay mode for the current multi-node selection."""
@@ -7419,10 +7885,7 @@ class FilletMainWindow(QMainWindow):
             overlay_colors = {tid: hexc for tid, _, hexc in groups}
             self._auth_panel.load_nodes(node_list, overlay_colors)
         self._bottom_bar.mark_loaded()
-        self._inspect_dock.setVisible(True)
-        cur = self._inspect_dock.height()
-        if cur < 180:
-            self.resizeDocks([self._inspect_dock], [260], Qt.Vertical)
+        self._inspector_open_for_load()
 
     def _on_overlay_visibility_changed(self, active_taxids: list) -> None:
         """User toggled a node chip — reload overlay panels with updated active set."""
@@ -7466,10 +7929,7 @@ class FilletMainWindow(QMainWindow):
         selected = self._sample_filter.selected_samples()
         self._loading_start("Loading reads…", panels={"aln"})
         self._aln_panel.load_reads(taxids, name, self._db, selected)
-        self._inspect_dock.setVisible(True)
-        cur = self._inspect_dock.height()
-        if cur < 180:
-            self.resizeDocks([self._inspect_dock], [260], Qt.Vertical)
+        self._inspector_open_for_load()
 
     def _on_inspector_load_cov(self) -> None:
         taxids, name = self._get_inspector_taxids()
@@ -7488,10 +7948,199 @@ class FilletMainWindow(QMainWindow):
         self._loading_start("Loading coverage…", panels={"cov"})
         node_metrics = (self._last_selected_node or {}).get("metrics")
         self._cov_panel.load_coverage(taxids, name, self._db, selected, node_metrics)
-        self._inspect_dock.setVisible(True)
-        cur = self._inspect_dock.height()
-        if cur < 180:
-            self.resizeDocks([self._inspect_dock], [260], Qt.Vertical)
+        self._inspector_open_for_load()
+
+    # ── W60: lazy auto-load of the bottom tabs (no Load buttons) ───────────────────────────────────
+    _BOTTOM_TABS = {0: ("alignment", "aln"), 1: ("coverage", "cov"), 2: ("damage", "dmg")}
+
+    def _bottom_load_active(self) -> bool:
+        return self._load_start_time is not None and bool(self._panels_expected)
+
+    def _bottom_key(self) -> tuple:
+        multi = self._tree_widget._multi_selected_taxids
+        taxids, _name = self._get_inspector_taxids()
+        groups = tuple(g[0] for g in self._overlay_groups) if len(multi) > 1 and self._overlay_groups else ()
+        sel = self._sample_filter.selected_samples()
+        return (tuple(taxids), groups, tuple(sel) if sel is not None else None, id(self._db))
+
+    def _overlay_groups_active(self) -> list:
+        active = self._bottom_bar.active_overlay_taxids()
+        if active:
+            return [g for g in self._overlay_groups if g[0] in set(active)]
+        return list(self._overlay_groups)
+
+    def _load_bottom_tab(self, idx: int, force: bool = False) -> bool:
+        """Load the SMALL default set of tab ``idx`` for the current selection (Authentication needs no load: it follows
+        the selection itself).  A tab already showing exactly this selection is left alone unless ``force``."""
+        if idx not in self._BOTTOM_TABS or self._db is None:
+            return False
+        taxids, name = self._get_inspector_taxids()
+        if not taxids:
+            return False
+        key = self._bottom_key()
+        if not force and self._tab_keys.get(idx) == key:
+            return False
+        self._tab_keys[idx] = key
+        what, pname = self._BOTTOM_TABS[idx]
+        selected = self._sample_filter.selected_samples()
+        overlay = len(self._tree_widget._multi_selected_taxids) > 1 and bool(self._overlay_groups)
+        groups = self._overlay_groups_active() if overlay else []
+        if overlay and not groups:
+            overlay = False
+        label = f"{len(groups)} taxa" if overlay else name
+        _gui_log.info("Inspector: %s tab auto-load for %s (%d taxid(s))", what, label, len(taxids))
+        self._loading_start(f"Loading {what} for {label}…", panels={pname})
+        if idx == 0:
+            self._aln_panel.load_reads(taxids, name, self._db, selected)
+        elif idx == 1:
+            if overlay:
+                self._cov_panel.load_overlay([(n, c, [t]) for t, n, c in groups], self._db, selected)
+            else:
+                node_metrics = (self._last_selected_node or {}).get("metrics")
+                self._cov_panel.load_coverage(taxids, name, self._db, selected, node_metrics)
+        else:
+            if overlay:
+                self._dmg_panel.load_overlay([(n, c, [t]) for t, n, c in groups], self._db, selected)
+            else:
+                self._dmg_panel.load_damage(taxids, name, self._db, selected)
+        self._bottom_bar.mark_loaded()
+        return True
+
+    def _on_bottom_tab_shown(self, idx: int) -> None:
+        self._load_bottom_tab(idx)
+
+    def _on_bottom_selection_changed(self) -> None:
+        """Selecting another node refreshes ONLY the visible tab (debounced); the others load when first shown."""
+        self._bottom_refresh_timer.start()
+
+    def _bottom_refresh_now(self) -> None:
+        bar = self._bottom_bar
+        if not (bar.is_expanded() and self._inspect_dock.isVisible()):
+            return
+        self._load_bottom_tab(bar.current_tab())
+
+    def _reload_bottom_tab(self, idx: int) -> None:
+        self._load_bottom_tab(idx, force=True)
+
+    def _load_entire_bottom_tab(self, idx: int) -> None:
+        """'...' menu -> Load entire node for the current tab (asks first for very large nodes)."""
+        if idx == 0:
+            self._aln_panel._limit_bar.request(None)
+        elif idx == 1:
+            self._cov_panel._limit_bar.request(None)
+        elif idx == 2 and hasattr(self._dmg_panel, "_reload_full"):
+            self._dmg_panel._reload_full()
+
+    def _cancel_bottom_loads(self) -> None:
+        for p in (self._aln_panel, self._cov_panel, self._dmg_panel):
+            try:
+                if hasattr(p, "cancel_load"):
+                    p.cancel_load()
+            except Exception:
+                _gui_log.exception("cancel_load failed")
+        self._loading_done()
+        self._loading_lbl.setText("Cancelled")
+
+    # ── W41a: large alignment window (gui/alignment_window.py) ─────────────────────────────────────
+    def open_large_alignment_window(self, taxid: str = "", name: str = ""):
+        """Open the large Alignment window for ``taxid`` (default: the selected taxon). Several windows can be open
+        at once; each keeps its own read-only connection and is referenced here so it is not garbage collected."""
+        taxid = str(taxid or self._last_selected_taxid or "")
+        name = name or self._last_selected_name or taxid
+        if not taxid or self._db is None:
+            return None
+        sample = None
+        try:
+            sel = self._sample_filter.selected_samples()
+            if sel is not None and len(sel) == 1:
+                sample = sel[0]
+        except Exception:
+            sample = None
+        from .alignment_window import open_alignment_window
+        win = open_alignment_window(self, self._db, taxid, sample=sample, taxon_name=name)
+        wins = self.__dict__.setdefault("_alignment_windows", [])
+        wins.append(win)
+        win.destroyed.connect(lambda *_a, w=win: wins.remove(w) if w in wins else None)
+        win.openInCoveragePlot.connect(self._on_alignment_open_in_coverage)
+        win.coverageViewChanged.connect(self._coverage_highlight_window)
+        win.ledgerRequested.connect(self._on_alignment_ledger_requested)
+        return win
+
+    def _coverage_highlight_window(self, acc: str, start1: int, end1: int) -> None:
+        """Mark the alignment window's current view on the Coverage panel's track for ``acc`` (no-op when absent)."""
+        cp = getattr(self, "_cov_panel", None)
+        if cp is not None and hasattr(cp, "highlight_window"):
+            try:
+                cp.highlight_window(acc, int(start1), int(end1))
+            except Exception:
+                pass
+
+    def _on_alignment_open_in_coverage(self, acc: str, start1: int, end1: int) -> None:
+        """'Show in coverage plot' in the alignment window: open the inspector's Coverage tab and highlight the view."""
+        taxids, name = self._get_inspector_taxids()
+        if taxids and self._db is not None:
+            if not getattr(self._cov_panel._view, "_last_subjects", None):
+                self._on_inspector_load_cov()     # nothing loaded yet: load this taxon's coverage first
+        self._bottom_bar.switch_tab(1)
+        if not self._bottom_bar.is_expanded():
+            self._bottom_bar.set_expanded_state(True)
+            self._on_inspector_expand()
+        self._coverage_highlight_window(acc, start1, end1)
+
+    def _on_alignment_ledger_requested(self, read_id: str, sample: str) -> None:
+        """'Jump to ledger row' in a read popup: open the read-fate ledger (read_ledger dialog) on that read."""
+        if self._db is None:
+            return
+        from .read_ledger_dialog import ReadLedgerDialog
+        dlg = ReadLedgerDialog(str(getattr(self._db, "path", self._db_path)), sample or "", self)
+        if read_id:
+            dlg._search_box.setText(read_id)
+            dlg._search()
+        dlg.setAttribute(Qt.WA_DeleteOnClose, True)
+        dlg.show()
+
+    def _show_explainer_index(self) -> None:
+        """Help > Explainer index: every explainer page title in a searchable list; double-click / Enter opens it."""
+        from qtpy.QtWidgets import QListWidget, QListWidgetItem
+        from .. import explainers as _ex
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Explainer index")
+        dlg.resize(460, 520)
+        lay = QVBoxLayout(dlg)
+        lay.addWidget(QLabel("Plain-language pages for what the interface shows. Double-click one to open it."))
+        search = QLineEdit()
+        search.setPlaceholderText("Search…")
+        lay.addWidget(search)
+        lst = QListWidget()
+        lst.setObjectName("explainer_index_list")
+        lay.addWidget(lst, 1)
+        ids = list(_ex.all_ids())
+        titles = {i: _ex.get(i).title for i in ids}
+        for i in sorted(ids, key=lambda k: (_ex.get(k).area, titles[k].lower())):
+            it = QListWidgetItem(f"{titles[i]}    ({_ex.get(i).area})")
+            it.setData(Qt.UserRole, i)
+            lst.addItem(it)
+
+        def _filter(text: str) -> None:
+            t = text.strip().lower()
+            for r in range(lst.count()):
+                it = lst.item(r)
+                eid = it.data(Qt.UserRole)
+                it.setHidden(bool(t) and t not in it.text().lower() and t not in _ex.get(eid).short_text().lower())
+
+        def _open(item=None) -> None:
+            it = item or lst.currentItem()
+            if it is not None:
+                ExplainerHub.instance().show(it.data(Qt.UserRole), near=dlg)
+
+        search.textChanged.connect(_filter)
+        lst.itemActivated.connect(_open)
+        lst.itemDoubleClicked.connect(_open)
+        close = QPushButton("Close")
+        close.clicked.connect(dlg.close)
+        lay.addWidget(close)
+        self._explainer_index_dialog = dlg
+        dlg.show()
 
     def _on_inspector_load_dmg(self) -> None:
         taxids, name = self._get_inspector_taxids()
@@ -7507,30 +8156,82 @@ class FilletMainWindow(QMainWindow):
         selected = self._sample_filter.selected_samples()
         self._loading_start("Loading damage…", panels={"dmg"})
         self._dmg_panel.load_damage(taxids, name, self._db, selected)
+        self._inspector_open_for_load()
+
+    # W33: bottom inspector sizing. The dock is "collapsed" = header strip only (content hidden AND the dock's
+    # maximum height pinned to the header height so the layout cannot leave a tall blank area), "expanded" =
+    # content visible and the maximum height released. Up arrow = +120 px (restores the previous height out of
+    # a collapse), down arrow = -120 px (never below the panels' minimum: the next press collapses).
+    _INSPECTOR_STEP = 120
+    _INSPECTOR_DEFAULT_H = 300
+    _QWIDGETSIZE_MAX = 16777215
+
+    def _inspector_set_height(self, h: int) -> None:
+        dock = self._inspect_dock
+        dock.setMaximumHeight(self._QWIDGETSIZE_MAX)
+        self.resizeDocks([dock], [int(h)], Qt.Vertical)
+
+    def _inspector_restore_height(self) -> int:
+        h = self._bottom_bar.last_expanded_height()
+        if h <= 0:
+            h = int(self._settings.value("inspector/height", 0) or 0)
+        return max(h, self._INSPECTOR_DEFAULT_H)
+
+    def _inspector_open_for_load(self) -> None:
+        """A Load button was pressed: dock visible, content visible, at least a usable height."""
+        self._bottom_bar.set_expanded_state(True)
         self._inspect_dock.setVisible(True)
         cur = self._inspect_dock.height()
-        if cur < 180:
-            self.resizeDocks([self._inspect_dock], [260], Qt.Vertical)
+        if cur < 180 or self._inspect_dock.maximumHeight() < self._QWIDGETSIZE_MAX:
+            self._inspector_set_height(max(cur, self._inspector_restore_height()) if cur >= 180 else self._inspector_restore_height())
 
     def _on_inspector_expand(self) -> None:
+        """Make sure the inspector is open with its content visible (does not keep growing on every call)."""
+        self._bottom_bar.set_expanded_state(True)
         cur = self._inspect_dock.height()
-        self.resizeDocks([self._inspect_dock], [max(260, cur + 120)], Qt.Vertical)
+        if cur < 180 or self._inspect_dock.maximumHeight() < self._QWIDGETSIZE_MAX:
+            self._inspector_set_height(self._inspector_restore_height() if cur < 180 else cur)
+
+    def _on_inspector_grow(self) -> None:
+        """Up arrow: +120 px; out of a collapse it restores the previous height with the content visible."""
+        bar = self._bottom_bar
+        was_expanded = bar.is_expanded() and self._inspect_dock.height() > bar.collapsed_height() + 20
+        bar.set_expanded_state(True)
+        if not was_expanded:
+            self._inspector_set_height(self._inspector_restore_height())
+        else:
+            self._inspector_set_height(self._inspect_dock.height() + self._INSPECTOR_STEP)
 
     def _on_inspector_shrink(self) -> None:
+        """Down arrow: -120 px, clamped to the panels' minimum; at the minimum it collapses to the header strip."""
+        bar = self._bottom_bar
+        if not bar.is_expanded():
+            self._on_inspector_collapse()
+            return
         cur = self._inspect_dock.height()
-        new_h = max(42, cur - 120)
-        self.resizeDocks([self._inspect_dock], [new_h], Qt.Vertical)
-        if new_h <= 42:
-            self._bottom_bar._tabs.hide()
-            self._bottom_bar._expanded = False
-            self._bottom_bar._toggle_btn.setText("▶")
-            QTimer.singleShot(30, lambda: self.resizeDocks([self._inspect_dock], [42], Qt.Vertical))
+        floor = max(self._inspect_dock.minimumSizeHint().height(), bar.collapsed_height() + 60)
+        if cur <= floor + 2:
+            bar.set_expanded_state(False)
+            self._on_inspector_collapse()
+        else:
+            self._inspector_set_height(max(cur - self._INSPECTOR_STEP, floor))
 
     def _on_inspector_collapse(self) -> None:
-        """Fully collapse the inspector dock to header-strip height (~42px)."""
-        self.resizeDocks([self._inspect_dock], [42], Qt.Vertical)
-        # Second call after layout settles ensures minimum is respected
-        QTimer.singleShot(30, lambda: self.resizeDocks([self._inspect_dock], [42], Qt.Vertical))
+        """Fully minimise the inspector to its header strip (content hidden, dock pinned to the header height)."""
+        bar = self._bottom_bar
+        h_before = self._inspect_dock.height()
+        if bar.is_expanded():
+            bar.set_expanded_state(False)
+        remembered = bar.last_expanded_height()
+        if remembered <= 0 and h_before > bar.collapsed_height() + 20:
+            bar._last_expanded_h = h_before
+            remembered = h_before
+        if remembered > 0:
+            self._settings.setValue("inspector/height", int(remembered))
+        h = bar.collapsed_height()
+        dock = self._inspect_dock
+        dock.setMaximumHeight(h)
+        self.resizeDocks([dock], [h], Qt.Vertical)
 
     def _show_selection_menu(self) -> None:
         """Selection menu: quick multi-select by top-N reads, clear, save/load."""
@@ -7847,6 +8548,28 @@ class FilletMainWindow(QMainWindow):
                 self._params_panel.load_params({r[0]: r[1] for r in _pp_rows})
             except Exception:
                 self._params_panel.load_params({})
+            # RELIC spider run context (alignment mode, UDG, blank control,
+            # library damage) -- built once per opened .fillet, shared by the
+            # spider chart and the tree's mini glyphs.
+            try:
+                from ..authenticity_spokes import context_from_fillet_connection
+                from . import tree_graphics as _tg
+                _sctx = context_from_fillet_connection(self._db.con)
+                self._detail_panel.set_spoke_context(_sctx)
+                _tg.set_spoke_context(_sctx)
+                self._auth_panel.set_spoke_context(_sctx)
+                self._cov_panel.set_spoke_context(_sctx)
+            except Exception:
+                # Never keep the PREVIOUS file's run context (alignment mode, UDG,
+                # blank, library tick): reset both holders to the legacy fallbacks.
+                try:
+                    from . import tree_graphics as _tg
+                    self._detail_panel.set_spoke_context(None)
+                    _tg.set_spoke_context(None)
+                    self._auth_panel.set_spoke_context(None)
+                    self._cov_panel.set_spoke_context(None)
+                except Exception:
+                    pass
             marks = self._load_review_marks()
             self._tree_widget.set_review_marks(marks)
             self._top_table.set_review_marks(marks)
@@ -7916,6 +8639,7 @@ class FilletMainWindow(QMainWindow):
             self._aln_panel.clear()
             self._cov_panel.clear()
             self._dmg_panel.clear()
+            self._tab_keys.clear()
             self._dmg_panel.set_sample_colors(self._sample_colors)
             self._db_path = path
             self._top_taxa_needs_load = True    # loaded lazily on first "Top Taxa" tab visit
@@ -7938,15 +8662,9 @@ class FilletMainWindow(QMainWindow):
             self._tree_widget.set_comparison_mode(False)
             self._bottom_bar.reset_for_new_db()
             self._inspect_dock.setVisible(True)
-            QTimer.singleShot(200, lambda: self.resizeDocks(
-                [self._inspect_dock], [42], Qt.Vertical
-            ))
-            # Give the detail dock a comfortable default width on first launch
-            # (only if it's still at its minimum, meaning the user hasn't resized it).
-            def _maybe_widen_detail():
-                if self._detail_dock.width() < 260:
-                    self.resizeDocks([self._detail_dock], [340], Qt.Horizontal)
-            QTimer.singleShot(250, _maybe_widen_detail)
+            QTimer.singleShot(200, lambda: None if self._bottom_bar.is_expanded() else self._on_inspector_collapse())
+            # W39: the old "widen the detail dock to 340 px on first load" step is gone (the right dock started
+            # too wide); defaults are now applied by apply_default_dock_widths() (see DOCK_LAYOUT_VERSION).
             tax_warn = self._db.taxonomy_age_warning()
             if tax_warn:
                 QMessageBox.warning(self, "Taxonomy may be outdated", tax_warn)
@@ -8156,16 +8874,13 @@ class FilletMainWindow(QMainWindow):
             self._last_selected_taxid = taxid
             self._last_selected_name = name
             self._last_selected_node = node
-        dmg = float(m.get("mean_damage_score") or 0)
-        if dmg == 0:
-            by_s = m.get("by_sample") or {}
-            dmg_vals = [float((sm or {}).get("mean_damage_score") or 0) for sm in by_s.values()]
-            dmg = sum(dmg_vals) / len(dmg_vals) if dmg_vals else 0
+        from ..authenticity_spokes import node_mean_damage_score   # W41b (B7): pooled, non-blank, hard-read-weighted
+        dmg = node_mean_damage_score(m)
         tier = m.get("authenticity_tier")
         badge = m.get("authenticity_badge") or ""
         parts = [f"{name}  ·  {rank}  ·  {reads:,} reads"]
         if dmg > 0:
-            parts.append(f"dmg={dmg:.3f}")
+            parts.append(f"mean damage score {dmg * 100:.1f}%")
         if tier is not None:
             parts.append(f"tier {tier} {badge}")
         self._status_label.setText("  ".join(parts))
@@ -8752,17 +9467,9 @@ class FilletMainWindow(QMainWindow):
             return
         rect = scene.sceneRect()
         try:
-            if path.lower().endswith(".svg"):
-                _render_scene_to_svg(scene, rect, path)
-            else:
-                pm = QPixmap(max(1, int(rect.width())), max(1, int(rect.height())))
-                pm.fill(C_BG)
-                painter = QPainter(pm)
-                painter.setRenderHint(QPainter.Antialiasing)
-                scene.render(painter)
-                painter.end()
-                if not pm.save(path):
-                    raise OSError(f"QPixmap.save failed for {path}")
+            # White page by default (export theme setting); the live palette is restored afterwards.
+            export_scene_themed(lambda: self._tree_widget.scene(), path,
+                                refresh=self._tree_widget.refresh_theme)
             _gui_log.info("Export: tree image  →  %s", path)
             QMessageBox.information(self, "Exported", f"Tree image saved to:\n{path}")
         except Exception as exc:
@@ -9050,8 +9757,30 @@ class FilletMainWindow(QMainWindow):
         self._cmp_a_combo.blockSignals(False)
         self._cmp_b_combo.blockSignals(False)
 
+    # Preset keys: the W3 rename (2026-11-25) calls the first preset "Well-supported (evidence tiers
+    # 1-2)"; the old key "authenticated" (and its old menu text) keeps working through this alias map.
+    _PRESET_KEYS = {
+        "well_supported": "_preset_authenticated",
+        "authenticated": "_preset_authenticated",          # legacy key
+        "authenticated taxa": "_preset_authenticated",     # legacy menu text
+        "well-supported (evidence tiers 1–2)": "_preset_authenticated",   # menu text of 2026-11-25..26
+        "damaged": "_preset_damaged",
+        "flagged": "_preset_flagged",
+        "reset": "_preset_reset",
+    }
+
+    def apply_preset(self, key: str) -> bool:
+        """Apply a filter preset by key (old and new names accepted); False when the key is unknown."""
+        meth = self._PRESET_KEYS.get(str(key or "").strip().lower().replace("-", "_"))
+        if meth is None:
+            meth = self._PRESET_KEYS.get(str(key or "").strip().lower())
+        if meth is None:
+            return False
+        getattr(self, meth)()
+        return True
+
     def _preset_authenticated(self) -> None:
-        """Show only taxa with tier 1–2 evidence (reads≥10, damage≥0.05, support=confident)."""
+        """Well-supported preset: reads>=10, damage>=0.05, Min. support = Confident (numbers, not the evidence tier)."""
         # _support_combo's real item order (see its addItem() calls): 0=All,
         # 1=minimal (>=3 reads), 2=low (>=10 reads), 3=Moderate, 4=Confident,
         # 5=High, 6=Flagged -- index 1 is "minimal", the WEAKEST real filter,
@@ -9061,7 +9790,7 @@ class FilletMainWindow(QMainWindow):
         self._support_combo.setCurrentIndex(4)   # Confident
         self._min_reads_spin.setValue(10)
         self._min_damage_spin.setValue(0.05)
-        self._status_label.setText("Preset: Authenticated (reads≥10, damage≥0.05, confident support)")
+        self._status_label.setText("Preset: Well-supported (reads≥10, damage≥0.05, confident support)")
 
     def _preset_damaged(self) -> None:
         """Show only taxa with mean damage ≥0.10."""
@@ -9132,11 +9861,20 @@ class FilletMainWindow(QMainWindow):
         )
         if folder:
             _gui_log.info("Exporting all charts to: %s", folder)
-            self._analysis_panel.export_all_charts(folder)
-            QMessageBox.information(
-                self, "Export complete",
-                f"All charts exported to:\n{folder}",
-            )
+            failures = self._analysis_panel.export_all_charts(folder) or []
+            if failures:
+                lines = "\n".join(f"  {n}: {e}" for n, e in failures[:15])
+                more = f"\n  ... and {len(failures) - 15} more" if len(failures) > 15 else ""
+                QMessageBox.warning(
+                    self, "Export finished with errors",
+                    f"{len(failures)} chart(s) could not be exported to:\n{folder}\n\n{lines}{more}\n\n"
+                    "Details are in the log.",
+                )
+            else:
+                QMessageBox.information(
+                    self, "Export complete",
+                    f"All charts exported to:\n{folder}",
+                )
 
     # ── Multi-selection and subtree focus ──────────────────────────────────────
 
@@ -9166,7 +9904,12 @@ class FilletMainWindow(QMainWindow):
             self._overlay_groups = []
             if hasattr(self, "_bottom_bar"):
                 self._bottom_bar.set_overlay_nodes([])
-        # else: leave status as-is (db loaded message)
+        elif hasattr(self, "_bottom_bar"):
+            # W60: selection cleared -> the overlay chips and groups must not linger (status text is left as-is)
+            self._overlay_groups = []
+            self._bottom_bar.set_overlay_nodes([])
+        if hasattr(self, "_bottom_refresh_timer"):
+            self._bottom_refresh_timer.start()      # W60: refresh the visible bottom tab for the new selection
         str_ids = [str(t) for t in taxids]
         self._analysis_panel.set_selection(str_ids)
         self._highlight_taxids_in_list(str_ids)
@@ -9302,6 +10045,10 @@ class FilletMainWindow(QMainWindow):
         self._tree_widget.set_multi_selection(list(self._node_map.keys()))
 
     def _sel_clear(self) -> None:
+        # W60: Esc first cancels a running bottom-panel load; only otherwise does it clear the selection
+        if self._bottom_load_active():
+            self._cancel_bottom_loads()
+            return
         self._tree_widget._clear_multi_selection()
 
     def _sel_invert(self) -> None:
@@ -9494,11 +10241,12 @@ class FilletMainWindow(QMainWindow):
         """Restore toolbar state from previous session."""
         s = self._settings
         # Apply theme and tree orientation
-        apply_theme(s.value("display/theme", "Dark Navy"))
+        apply_theme(s.value("display/theme", DEFAULT_THEME))
         ltr = s.value("display/ltrLayout", True, type=bool)
         if hasattr(self, "_tree_widget"):
             self._tree_widget.set_ltr_layout(ltr)
             self._tree_widget.refresh_theme()
+        self._emit_theme_changed()
         rank = s.value("defaults/rankFilter", s.value("toolbar/rankFilter", "family"))
         if self._rank_combo.findText(rank) >= 0:
             self._rank_combo.blockSignals(True)
@@ -9536,7 +10284,7 @@ class FilletMainWindow(QMainWindow):
         self._tips_btn.setChecked(tips)
         self._detail_panel.set_tips_enabled(tips)
         # Sync theme toolbar combo with saved theme
-        saved_theme = s.value("display/theme", "Dark Navy")
+        saved_theme = s.value("display/theme", DEFAULT_THEME)
         idx_t = self._theme_tb_combo.findData(saved_theme)
         if idx_t >= 0:
             self._theme_tb_combo.blockSignals(True)
@@ -9591,7 +10339,7 @@ class FilletMainWindow(QMainWindow):
     def _show_settings(self) -> None:
         dlg = SettingsDialog(self, self._settings)
         if dlg.exec() == QDialog.Accepted:
-            theme_name = self._settings.value("display/theme", "Dark Navy")
+            theme_name = self._settings.value("display/theme", DEFAULT_THEME)
             apply_theme(theme_name)
             tree_style = self._settings.value("display/treeStyle", "Auto (match theme)")
             apply_tree_style(tree_style, theme_name)
@@ -9599,6 +10347,7 @@ class FilletMainWindow(QMainWindow):
             self._tree_widget.set_ltr_layout(ltr)
             self._tree_widget.refresh_theme()
             self._restore_toolbar_settings()
+            self._emit_theme_changed()
 
     # ── Batch output panel ─────────────────────────────────────────────────────
 
@@ -9845,9 +10594,21 @@ class FilletMainWindow(QMainWindow):
         with open(path, "w", newline="", encoding="utf-8") as fh:
             w = csv.writer(fh)
             w.writerow(["taxid", "name", "rank", "hard_reads", "weighted_reads",
-                         "mean_posterior", "blank_fraction", "mean_damage_score", "flags"])
+                         "mean_posterior", "blank_fraction", "mean_damage_score", "flags",
+                         "RELIC C", "RELIC A", "A basis", "RELIC C·A", "Eco context"])
+            from ..authenticity_spokes import spoke_panel as _spoke_panel
+            _sctx = getattr(self, "_spoke_ctx", None)
             for n in rows:
                 m = n.get("metrics") or {}
+                try:        # same computation as the chart (display only); appended at the END
+                    _pn = _spoke_panel(m, _sctx)
+                    _ca = [("" if _pn.ca.C != _pn.ca.C else f"{_pn.ca.C:.3f}"),
+                           ("" if _pn.ca.A != _pn.ca.A else f"{_pn.ca.A:.3f}"),
+                           _pn.ca.basis,
+                           ("" if _pn.ca.ca != _pn.ca.ca else f"{_pn.ca.ca:.3f}"),
+                           _pn.eco_text]
+                except Exception:
+                    _ca = ["", "", "", "", ""]
                 w.writerow([
                     n.get("taxid"), n.get("name"), n.get("rank"),
                     int(m.get("hard_reads") or 0),
@@ -9856,7 +10617,7 @@ class FilletMainWindow(QMainWindow):
                     f"{float(m.get('blank_fraction') or 0):.4f}",
                     f"{float(m.get('mean_damage_score') or 0):.4f}",
                     ";".join(n.get("flags") or []),
-                ])
+                ] + _ca)
         QMessageBox.information(self, "Exported", f"CSV written to:\n{path}")
 
     def export_biom(self) -> None:
@@ -9954,15 +10715,26 @@ class FilletMainWindow(QMainWindow):
         date_str = time.strftime("%Y-%m-%d %H:%M")
         db_name = Path(self._merged_sources[0]).name if self._merged_sources else "Unknown"
 
+        # Export theme: white page / dark ink by default; 'dark' keeps the navy look.
+        from ..export_theme import get_export_theme, html_css, ensure_contrast
+        import matplotlib.colors as _mc
+        _theme = get_export_theme()
+        _css = html_css(_theme)
+        _bg_rgb = _mc.to_rgb(_css["bg"])
+
+        def _legible(hex_colour: str) -> str:
+            """Tier/flag colour at >= 4.5:1 against the report background (hue kept).  The dark option keeps
+            the canonical palette untouched (it was designed for that background)."""
+            if _theme == "dark":
+                return hex_colour
+            return _mc.to_hex(ensure_contrast(_mc.to_rgb(hex_colour), _bg_rgb, 4.5))
+
         def _row_html(n: dict) -> str:
             m = n.get("metrics") or {}
             reads = int(m.get("hard_reads") or 0)
             wt = float(m.get("weighted_reads") or 0)
-            dmg = float(m.get("mean_damage_score") or 0)
-            if dmg == 0:
-                by_s = m.get("by_sample") or {}
-                vals = [float((sm or {}).get("mean_damage_score") or 0) for sm in by_s.values()]
-                dmg = sum(vals) / len(vals) if vals else 0
+            from ..authenticity_spokes import node_mean_damage_score   # W41b (B7): pooled, non-blank, hard-read-weighted
+            dmg = node_mean_damage_score(m)
             badge = m.get("authenticity_badge") or ""
             tier = m.get("authenticity_tier")
             flags = "; ".join(n.get("flags") or [])
@@ -9975,10 +10747,10 @@ class FilletMainWindow(QMainWindow):
             # else in the app uses for Tier 0. Use the real canonical palette
             # directly so this can't drift out of sync again.
             if tier in _AUTH_TIER_COLORS:
-                tier_td = f'<td style="color:{_AUTH_TIER_COLORS[tier].name()};">{badge}</td>'
+                tier_td = f'<td style="color:{_legible(_AUTH_TIER_COLORS[tier].name())};">{badge}</td>'
             else:
                 tier_td = "<td></td>"
-            flag_td = f'<td style="color:#e08028;">{flags}</td>' if flags else "<td></td>"
+            flag_td = f'<td style="color:{_legible("#e08028")};">{flags}</td>' if flags else "<td></td>"
             return (f"<tr><td>{n.get('name')}</td><td>{n.get('rank')}</td>"
                     f"<td>{reads:,}</td><td>{pct}</td><td>{wt:.1f}</td>"
                     f"<td>{dmg:.3f}</td>{tier_td}{flag_td}</tr>")
@@ -9988,13 +10760,13 @@ class FilletMainWindow(QMainWindow):
 <html lang="en">
 <head><meta charset="UTF-8"><title>Fillet Report — {db_name}</title>
 <style>
-body{{background:#0d1220;color:#e6edf3;font-family:Consolas,monospace;font-size:11px;margin:20px}}
-h1{{color:#3498e0;font-size:18px}}h2{{color:#7890a0;font-size:13px;border-bottom:1px solid #2c3a4a}}
+body{{background:{_css['bg']};color:{_css['fg']};font-family:Consolas,monospace;font-size:11px;margin:20px}}
+h1{{color:{_legible('#3498e0')};font-size:18px}}h2{{color:{_css['dim']};font-size:13px;border-bottom:1px solid {_css['border']}}}
 table{{border-collapse:collapse;width:100%}}
-th{{background:#131a28;color:#7890a0;text-align:left;padding:4px 8px;position:sticky;top:0}}
-td{{padding:3px 8px;border-bottom:1px solid #21262d}}
-tr:hover{{background:#131a28}}
-.meta{{color:#7890a0;font-size:10px;margin-bottom:16px}}
+th{{background:{_css['panel']};color:{_css['dim']};text-align:left;padding:4px 8px;position:sticky;top:0}}
+td{{padding:3px 8px;border-bottom:1px solid {_css['border']}}}
+tr:hover{{background:{_css['panel']}}}
+.meta{{color:{_css['dim']};font-size:10px;margin-bottom:16px}}
 </style></head>
 <body>
 <h1>Fillet Classification Report</h1>
@@ -10199,6 +10971,38 @@ tr:hover{{background:#131a28}}
         lay.addWidget(btns)
         dlg.exec()
 
+    # W39: default side-dock widths. DOCK_LAYOUT_VERSION is stored in QSettings; when it differs from the stored
+    # value (first run, or after this change shipped) the compact default widths are applied ONCE on top of any
+    # restored state, then the version is recorded so later user resizes (saved by closeEvent) are respected.
+    DOCK_LAYOUT_VERSION = 2
+    DOCK_LAYOUT_KEY = "mainWindow/dockLayoutVersion"
+    RIGHT_DOCK_FRAC, RIGHT_DOCK_MIN, RIGHT_DOCK_MAX = 0.17, 230, 290
+    LEFT_DOCK_FRAC, LEFT_DOCK_MIN, LEFT_DOCK_MAX = 0.15, 190, 230
+
+    def default_dock_widths(self, window_width: Optional[int] = None) -> tuple:
+        """(left, right) default side-dock widths in px for a window of the given width."""
+        w = int(window_width if window_width else self.width())
+        left = max(self.LEFT_DOCK_MIN, min(self.LEFT_DOCK_MAX, int(round(w * self.LEFT_DOCK_FRAC))))
+        right = max(self.RIGHT_DOCK_MIN, min(self.RIGHT_DOCK_MAX, int(round(w * self.RIGHT_DOCK_FRAC))))
+        return left, right
+
+    def apply_default_dock_widths(self) -> None:
+        """Set the left (Samples/Legend/...) and right (Taxon details) docks to their compact default widths."""
+        left, right = self.default_dock_widths()
+        docks, sizes = [], []
+        if self._sample_dock.isVisible() or not self._sample_dock.isFloating():
+            docks.append(self._sample_dock); sizes.append(left)
+        docks.append(self._detail_dock); sizes.append(right)
+        try:
+            self.resizeDocks(docks, sizes, Qt.Horizontal)
+        except Exception:
+            pass
+
+    def reset_dock_layout(self) -> None:
+        """View > Reset side-dock widths: re-apply the compact defaults now."""
+        self.apply_default_dock_widths()
+        QTimer.singleShot(0, self.apply_default_dock_widths)
+
     def _restore_geometry(self) -> None:
         geom = self._settings.value("mainWindow/geometry")
         state = self._settings.value("mainWindow/state")
@@ -10207,6 +11011,14 @@ tr:hover{{background:#131a28}}
         if state:
             # version=3 matches two-toolbar no-break layout; older states are ignored
             self.restoreState(state, 3)
+        try:
+            _lv = int(self._settings.value(self.DOCK_LAYOUT_KEY, 0) or 0)
+        except (TypeError, ValueError):
+            _lv = 0
+        if _lv != self.DOCK_LAYOUT_VERSION or not state:
+            self._settings.setValue(self.DOCK_LAYOUT_KEY, self.DOCK_LAYOUT_VERSION)
+            self.apply_default_dock_widths()
+            QTimer.singleShot(0, self.apply_default_dock_widths)
         # Taxon Details always starts open regardless of how the last session left
         # it — restoreState can silently hide it, and it's important enough that
         # a stale "closed" preference shouldn't persist across launches.
@@ -10220,6 +11032,12 @@ tr:hover{{background:#131a28}}
         if self._inspect_dock.isFloating():
             self._inspect_dock.setFloating(False)
             self.addDockWidget(Qt.BottomDockWidgetArea, self._inspect_dock)
+        # W33: a saved dock height must not outlive the content state (the bar always starts collapsed, so a
+        # restored tall dock would show a blank area under the header): start minimised, restore on expand.
+        try:
+            self._on_inspector_collapse()
+        except Exception:
+            pass
 
     def closeEvent(self, event) -> None:
         self._settings.setValue("mainWindow/geometry", self.saveGeometry())

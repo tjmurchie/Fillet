@@ -224,11 +224,15 @@ class TestAuthenticityTier:
 
     def test_tier1_with_damage_and_eco_pal_fos(self):
         assignments = self._make_high_quality_assignments(20, damage=0.07)
+        # W11: pins the LEGACY definition (tier_scheme="legacy"): 20 reads, damage 0.07 and eco+pal+fos
+        # support = 6 lines -> T1. Under the new default "c5" the same taxon is T2 (only 20 direct
+        # reads < 50 and an undamaged library caps the tier at T2); see tests/test_evidence_tier_c5.py.
         summaries = summarize_assignments(
             TAX, assignments,
             regional_taxa={"9904": {"weight": "1.5"}},
             palynology_taxa={"9904"},
             fossil_taxa={"9904"},
+            config={"authenticity": {"tier_scheme": "legacy"}},
         )
         row = next(s for s in summaries if s.taxid == "9904")
         assert row.eco_support is True
@@ -241,8 +245,9 @@ class TestAuthenticityTier:
     def test_tier4_lca_only(self):
         # posterior=0.9 → LCA quality passes; no damage/breadth/eco/pal/fos → 1 evidence → tier 4
         a = _assignment("9904", damage=0.0, posterior=0.9)
-        summaries = summarize_assignments(TAX, [a],
-                                          config={"summary": {"min_direct_reads_for_output": 1}})
+        summaries = summarize_assignments(TAX, [a],   # W24: pins the LEGACY definition (default is now c6)
+                                          config={"summary": {"min_direct_reads_for_output": 1},
+                                                  "authenticity": {"tier_scheme": "legacy"}})
         row = next(s for s in summaries if s.taxid == "9904")
         assert row.authenticity_tier == 4
         assert row.authenticity_badge == "▲"
@@ -252,8 +257,9 @@ class TestAuthenticityTier:
     def test_tier5_no_support(self):
         # posterior=0.5 below threshold; no damage/breadth/eco/pal/fos → 0 evidence → tier 5
         a = _assignment("9904", damage=0.0, posterior=0.5)
-        summaries = summarize_assignments(TAX, [a],
-                                          config={"summary": {"min_direct_reads_for_output": 1}})
+        summaries = summarize_assignments(TAX, [a],   # W24: pins the LEGACY definition (default is now c6)
+                                          config={"summary": {"min_direct_reads_for_output": 1},
+                                                  "authenticity": {"tier_scheme": "legacy"}})
         row = next(s for s in summaries if s.taxid == "9904")
         assert row.authenticity_tier == 5
         assert row.authenticity_badge == "○"
@@ -262,8 +268,9 @@ class TestAuthenticityTier:
 
     def test_contaminant_gets_flagged_badge(self):
         a = _assignment("9904", damage=0.07)
-        summaries = summarize_assignments(TAX, [a], contaminants={"9904"},
-                                          config={"summary": {"min_direct_reads_for_output": 1}})
+        summaries = summarize_assignments(TAX, [a], contaminants={"9904"},   # W24: legacy flagged = tier 0 (c6: tier 6, see test_evidence_tier_c6.py)
+                                          config={"summary": {"min_direct_reads_for_output": 1},
+                                                  "authenticity": {"tier_scheme": "legacy"}})
         row = next(s for s in summaries if s.taxid == "9904")
         assert row.authenticity_tier == 0
         assert row.authenticity_badge == "✕"

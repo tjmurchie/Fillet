@@ -301,7 +301,10 @@ def tax_obj():
 
 def test_taxon_summary_fields_appended_last_and_filled():
     names = [f.name for f in dataclasses.fields(TaxonSummary)]
-    assert names[-2:] == ["plausibility_category", "plausibility_review"]
+    # W24: later work (coarse coverage, evidence-tier fields) appended more columns AFTER these two, so they are no longer last;
+    # what must hold is that the two stay adjacent, right after eco_implausibility_flag.
+    i = names.index("plausibility_category")
+    assert names[i - 1] == "eco_implausibility_flag" and names[i + 1] == "plausibility_review"
     by = {s.taxid: s for s in _summ(REGIONAL)}
     assert by["142"].plausibility_review == "domesticate_neutral"
     assert by["142"].plausibility_category == "neutral_capped_fossil_native"
@@ -331,7 +334,9 @@ def test_taxon_summary_header_golden():
     cols = [f.name for f in dataclasses.fields(TaxonSummary)]
     # existing leading columns untouched, new ones appended after the last pre-existing column
     assert cols[:5] == ["taxid", "name", "rank", "sample_id", "direct_hard_reads"]
-    assert cols[-3:] == ["eco_implausibility_flag", "plausibility_category", "plausibility_review"]
+    i = cols.index("eco_implausibility_flag")   # W24: appended-after-the-pre-existing-columns block; newer fields follow it
+    assert cols[i:i + 3] == ["eco_implausibility_flag", "plausibility_category", "plausibility_review"]
+    assert cols.index("plausibility_review") < cols.index("tier_scheme")
 
 
 def test_review_sheet_rows_and_golden_header(tmp_path):

@@ -67,18 +67,18 @@ class TestMetricsToValues:
 
     def test_empty_metrics(self):
         import math
-        # blank_fraction defaults to 0 (no blank-control signal), so Blank
-        # ctrl is 1.0. Coverage is NaN (Cluster 2d): zero evidence_reads means
-        # zero real coverage data, not a real "moderate coverage" measurement
-        # -- see metrics_to_values' own docstring for the NaN/evidence_reads==0
-        # sentinel. Robustness lands at 1.0 -- both its sub-signals default to
-        # values that read as "perfect" when genuinely absent (mean_entropy=0,
-        # mean_hit_uniqueness's real default of 1.0) rather than "unknown"; a
-        # documented limitation, not resolved here.
+        # Spider redesign (2026-11): with no data, Damage is N/A (no alignment
+        # strings), Coverage is N/A (zero evidence_reads), Blank ctrl is N/A (no
+        # blank control known), Identity is N/A (no identity); Posterior and
+        # Reads are 0, Robustness lands at 1.0 -- both its sub-signals default
+        # to values that read as "perfect" when genuinely absent (documented
+        # limitation, flagged in the tooltip).
         values = metrics_to_values({})
-        assert math.isnan(values[COVERAGE_INDEX])
-        others = values[:COVERAGE_INDEX] + values[COVERAGE_INDEX + 1:]
-        assert others == pytest.approx([0.0, 0.0, 0.0, 1.0, 1.0, 0.0])
+        for i in (DAMAGE_INDEX, COVERAGE_INDEX, BLANK_INDEX, IDENTITY_INDEX):
+            assert math.isnan(values[i]), SPOKE_NAMES[i]
+        assert values[POST_INDEX] == 0.0
+        assert math.isnan(values[READS_INDEX])   # fix round 1: no reads -> N/A, not a red 0
+        assert values[ROBUSTNESS_INDEX] == pytest.approx(1.0)
 
     def test_reads_spoke_does_not_fall_back_to_cumulative_hard_reads(self):
         # "hard_reads" is cumulative_hard_reads (relic_lca.py rolls this up to
@@ -87,13 +87,20 @@ class TestMetricsToValues:
         values = metrics_to_values({
             "direct_weighted_reads": 0.0, "direct_hard_reads": 0, "hard_reads": 50000,
         })
-        assert values[READS_INDEX] == 0.0
+        import math
+        assert math.isnan(values[READS_INDEX])   # no direct/weighted reads recorded: N/A (never maxed out)
 
-    def test_blank_fraction_inverted_for_blank_ctrl_spoke(self):
-        values = metrics_to_values({"blank_fraction": 1.0})
-        assert values[BLANK_INDEX] == 0.0  # fully blank -> zero blank-ctrl spoke
-        values = metrics_to_values({"blank_fraction": 0.0})
-        assert values[BLANK_INDEX] == 1.0
+    def test_blank_ctrl_is_na_without_a_blank_in_the_run(self):
+        import math
+        # No blank control known (ctx default) -> N/A, never a flattering 1.0.
+        assert math.isnan(metrics_to_values({"blank_fraction": 0.0})[BLANK_INDEX])
+
+    def test_blank_ctrl_legacy_blank_fraction_when_blank_present(self):
+        from fillet.authenticity_spokes import SpokeContext
+        ctx = SpokeContext(has_negative_control=True)
+        # fully blank -> ratio huge -> 0; no blank signal -> ratio 0 -> 1.0
+        assert metrics_to_values({"blank_fraction": 1.0}, ctx)[BLANK_INDEX] == 0.0
+        assert metrics_to_values({"blank_fraction": 0.0}, ctx)[BLANK_INDEX] == 1.0
 
     def test_coverage_spoke_rewards_broad_even_coverage(self):
         # evidence_reads>0 on both -- real (not coordinate-free) coverage data,
@@ -145,113 +152,143 @@ class TestCoverageSpokeNaNForCoordinateFreeRows:
             assert math.isnan(values[COVERAGE_INDEX]), f"failed for udg_treatment={udg!r}"
 
 
-class TestDamageSpokePeakBased:
-    def test_terminus_ct_override_takes_precedence(self):
-        values = metrics_to_values({"terminus_ct_5p": 0.0}, terminus_ct=0.10)
-        assert values[DAMAGE_INDEX] == pytest.approx(0.5)  # (0.10 + 0) / 2 / 0.10
+class TestDamageSpokeExcessBased:
+    """Spider redesign: Damage = piecewise map of the 95% Wilson lower bound of
+    the pooled terminal rate minus the interior background; N/A when
+    unmeasurable. The attributed peak is NOT used for the value."""
 
-    def test_prefers_max_terminus_fields_over_5pos_average(self):
-        # max fields present -> used directly, ignoring the (lower) 5-pos means.
-        values = metrics_to_values({
-            "max_terminus_ct_5p": 0.10, "max_terminus_ga_3p": 0.10,
-            "terminus_ct_5p": 0.02, "terminus_ga_3p": 0.02,
-        })
-        assert values[DAMAGE_INDEX] == pytest.approx(1.0)
+    _STORED = dict(terminus_ct_n=10000, terminus_ga_n=10000, interior_ct_rate=0.01, interior_ga_rate=0.01)
 
-    def test_falls_back_to_5pos_average_when_no_peak_fields(self):
-        values = metrics_to_values({"terminus_ct_5p": 0.05, "terminus_ga_3p": 0.05})
-        assert values[DAMAGE_INDEX] == pytest.approx(0.5)
-
-    def test_falls_back_to_mean_damage_score_for_oldest_files(self):
-        values = metrics_to_values({"mean_damage_score": 0.025})
-        assert values[DAMAGE_INDEX] == pytest.approx(0.5)
-
-    def test_below_5_percent_is_low_zone(self):
-        values = metrics_to_values({"max_terminus_ct_5p": 0.02, "max_terminus_ga_3p": 0.02})
-        assert zone_for(values[DAMAGE_INDEX]) == "red"
-
-    def test_at_or_above_10_percent_is_green(self):
-        values = metrics_to_values({"max_terminus_ct_5p": 0.12, "max_terminus_ga_3p": 0.12})
-        assert zone_for(values[DAMAGE_INDEX]) == "green"
-
-
-class TestUdgTreatmentDamageSpoke:
-    """udg_treatment param (feature_udg_treatment_plan_2026-09-17.md, Design 2/full)."""
-
-    _HIGH_DAMAGE_METRICS = {
-        "max_terminus_ct_5p": 0.12, "max_terminus_ga_3p": 0.12,
-        "mean_damage_score": 0.06,
-        # Real (non-coordinate-free) evidence_reads so the Coverage spoke's NaN
-        # sentinel (Cluster 2d) doesn't fire and confound these Damage-spoke-only
-        # equality checks (NaN != NaN under plain list ==).
-        "evidence_reads": 500,
-    }
-
-    def test_full_returns_nan_instead_of_real_value(self):
+    def test_three_read_row_is_na_not_full_wedge(self):
         import math
-        values = metrics_to_values(self._HIGH_DAMAGE_METRICS, udg_treatment="full")
-        assert math.isnan(values[DAMAGE_INDEX]), (
-            "udg_treatment='full' must replace the Damage spoke with NaN, even when "
-            "the stored fields show real-looking damage -- metadata-driven only, not "
-            "conditioned on what the data happens to show"
-        )
-        # every other spoke must be completely unaffected
-        others_full = values[COVERAGE_INDEX:]
-        others_default = metrics_to_values(self._HIGH_DAMAGE_METRICS)[COVERAGE_INDEX:]
-        assert others_full == others_default
+        v = metrics_to_values({"terminus_ct_5p": 0.33, "terminus_ga_3p": 0.33, "cumulative_hard_reads": 3})
+        assert math.isnan(v[DAMAGE_INDEX])
 
-    def test_full_with_zero_damage_fields_still_nan(self):
-        # Not data-dependent: even a taxon with NO damage signal at all still gets NaN
-        # for "full", not a real 0.0 (which would look like a legitimate red flag).
+    def test_large_undamaged_row_is_red(self):
+        v = metrics_to_values({"terminus_ct_5p": 0.008, "terminus_ga_3p": 0.008,
+                               "cumulative_hard_reads": 10000})
+        assert v[DAMAGE_INDEX] < 0.1
+
+    def test_legacy_peak_is_ignored(self):
+        v = metrics_to_values({"max_terminus_ct_5p": 0.333, "max_terminus_ga_3p": 0.333,
+                               "terminus_ct_5p": 0.0075, "terminus_ga_3p": 0.0075,
+                               "cumulative_hard_reads": 5000})
+        assert v[DAMAGE_INDEX] < 0.1
+
+    def test_whole_read_16_percent_full_wedge(self):
+        v = metrics_to_values({"terminus_ct_5p": 0.16, "terminus_ga_3p": 0.16,
+                               "cumulative_hard_reads": 20000})
+        assert v[DAMAGE_INDEX] == pytest.approx(1.0, abs=0.01)
+
+    def test_local_mode_uses_lower_knots(self):
+        from fillet.authenticity_spokes import SpokeContext
+        ctx = SpokeContext(alignment_mode="local", alignment_assumed=False)
+        v = metrics_to_values({"terminus_ct_5p": 0.02, "terminus_ga_3p": 0.02,
+                               "cumulative_hard_reads": 20000}, ctx)
+        assert v[DAMAGE_INDEX] == pytest.approx(0.8, abs=0.1)
+
+    def test_full_udg_is_na_regardless_of_data(self):
         import math
-        values = metrics_to_values({}, udg_treatment="full")
-        assert math.isnan(values[DAMAGE_INDEX])
+        v = metrics_to_values({"terminus_ct_5p": 0.12, "terminus_ga_3p": 0.12,
+                               "cumulative_hard_reads": 5000}, udg_treatment="full")
+        assert math.isnan(v[DAMAGE_INDEX])
+        assert math.isnan(metrics_to_values({}, udg_treatment="full")[DAMAGE_INDEX])
 
-    def test_partial_does_not_get_nan_and_keeps_peak_based_value(self):
-        # "partial" intentionally keeps a real value (design: a narrow but real signal
-        # survives) -- identical to the default peak-terminus-field behavior, since
-        # metrics_to_values() already prefers peak fields unconditionally.
-        values_partial = metrics_to_values(self._HIGH_DAMAGE_METRICS, udg_treatment="partial")
-        values_default = metrics_to_values(self._HIGH_DAMAGE_METRICS)
-        assert values_partial[DAMAGE_INDEX] == pytest.approx(values_default[DAMAGE_INDEX])
-        assert values_partial[DAMAGE_INDEX] == pytest.approx(1.0)
+    def test_partial_udg_computed_normally(self):
+        m = {"terminus_ct_5p": 0.12, "terminus_ga_3p": 0.12, "cumulative_hard_reads": 5000}
+        assert metrics_to_values(m, udg_treatment="partial")[DAMAGE_INDEX] == pytest.approx(
+            metrics_to_values(m)[DAMAGE_INDEX])
 
-    def test_unknown_and_none_and_default_are_all_identical(self):
-        # Decision 2: "unknown" is scoring-neutral, strictly identical to "none".
-        base = metrics_to_values(self._HIGH_DAMAGE_METRICS)
-        none_explicit = metrics_to_values(self._HIGH_DAMAGE_METRICS, udg_treatment="none")
-        unknown = metrics_to_values(self._HIGH_DAMAGE_METRICS, udg_treatment="unknown")
-        assert base == none_explicit == unknown
+    def test_unknown_none_default_identical(self):
+        m = {"terminus_ct_5p": 0.12, "terminus_ga_3p": 0.12, "cumulative_hard_reads": 5000,
+             "evidence_reads": 500}
+        a = metrics_to_values(m)
+        b = metrics_to_values(m, udg_treatment="none")
+        c = metrics_to_values(m, udg_treatment="unknown")
+        assert a == b == c
 
-    def test_backward_compat_call_without_udg_treatment_arg(self):
-        # Callers written before this feature existed (positional/keyword, no
-        # udg_treatment at all) must be byte-for-byte unaffected.
-        # evidence_reads>0 keeps this test focused on udg_treatment's own
-        # backward-compat contract, not entangled with the Coverage spoke's
-        # separate NaN sentinel (Cluster 2d) for coordinate-free rows.
-        values = metrics_to_values({
-            "terminus_ct_5p": 0.05, "terminus_ga_3p": 0.05, "evidence_reads": 500,
-        })
-        assert values == pytest.approx([0.5, 0.5, 0.0, 0.0, 1.0, 1.0, 0.0])
+    def test_udg_full_leaves_other_spokes_unchanged(self):
+        m = {"terminus_ct_5p": 0.12, "terminus_ga_3p": 0.12, "cumulative_hard_reads": 5000,
+             "evidence_reads": 500}
+        full, base = metrics_to_values(m, udg_treatment="full"), metrics_to_values(m)
+        import math
+        for i in range(1, 7):
+            if math.isnan(base[i]):
+                assert math.isnan(full[i])
+            elif i != IDENTITY_INDEX:  # Identity's damage correction is off under full UDG
+                assert full[i] == pytest.approx(base[i])
+
+    def test_stored_interior_background_is_used(self):
+        base = dict(self._STORED, terminus_ct_5p=0.05, terminus_ga_3p=0.05, cumulative_hard_reads=10000)
+        lo_bg = metrics_to_values(base)[DAMAGE_INDEX]
+        hi_bg = metrics_to_values(dict(base, interior_ct_rate=0.03, interior_ga_rate=0.03))[DAMAGE_INDEX]
+        assert hi_bg < lo_bg
+
+    def test_below_20_observations_is_na(self):
+        import math
+        m = dict(terminus_ct_n=8, terminus_ga_n=8, terminus_ct_5p=0.5, terminus_ga_3p=0.5,
+                 interior_ct_rate=0.0, interior_ga_rate=0.0, cumulative_hard_reads=10)
+        assert math.isnan(metrics_to_values(m)[DAMAGE_INDEX])
+
+    def test_wilson_lower_bound_properties(self):
+        from fillet.authenticity_spokes import wilson_lower
+        prev = -1.0
+        for n in (10, 50, 200, 1000, 10000):
+            lb = wilson_lower(0.2, n)
+            assert lb <= 0.2 + 1e-12
+            assert lb >= prev
+            prev = lb
+        assert wilson_lower(0.2, 0) == 0.0
 
 
-class TestIdentitySpokeQcovDiscount:
-    def test_full_coverage_no_discount(self):
-        full = metrics_to_values({"mean_pident": 98.0, "mean_qcov": 1.0})
-        assert full[IDENTITY_INDEX] == pytest.approx(identity_to_spoke_value(98.0))
+class TestIdentitySpoke:
+    """Identity = damage-corrected percent identity, 95% -> 0, 99.5% -> 1,
+    discounted by query coverage only below 90%."""
 
-    def test_partial_coverage_discounts_effective_identity(self):
-        partial = metrics_to_values({"mean_pident": 100.0, "mean_qcov": 0.9})
-        # effective identity = 100 * 0.9 = 90%, not the raw 100%.
-        assert partial[IDENTITY_INDEX] == pytest.approx(identity_to_spoke_value(90.0))
+    def test_clean_full_coverage(self):
+        v = metrics_to_values({"mean_pident": 99.5, "mean_qcov": 1.0})
+        assert v[IDENTITY_INDEX] == pytest.approx(1.0)
+        v = metrics_to_values({"mean_pident": 97.7, "mean_qcov": 1.0})
+        assert v[IDENTITY_INDEX] == pytest.approx(0.6, abs=0.02)
 
-    def test_missing_qcov_assumes_full_length_no_discount(self):
-        values = metrics_to_values({"mean_pident": 98.0})
-        assert values[IDENTITY_INDEX] == pytest.approx(identity_to_spoke_value(98.0))
+    def test_damaged_legacy_row_is_corrected_upward(self):
+        base = {"mean_pident": 99.0, "mean_qcov": 1.0, "median_frag_len": 50,
+                "cumulative_hard_reads": 5000}
+        raw = metrics_to_values(base)[IDENTITY_INDEX]
+        dmg = metrics_to_values(dict(base, terminus_ct_5p=0.09, terminus_ga_3p=0.09))[IDENTITY_INDEX]
+        assert dmg > raw
 
-    def test_zero_when_no_pident_data(self):
-        values = metrics_to_values({"mean_pident": 0.0})
-        assert values[IDENTITY_INDEX] == 0.0
+    def test_local_mode_applies_no_correction(self):
+        from fillet.authenticity_spokes import SpokeContext
+        ctx = SpokeContext(alignment_mode="local", alignment_assumed=False)
+        base = {"mean_pident": 98.0, "mean_qcov": 1.0, "median_frag_len": 50, "cumulative_hard_reads": 5000}
+        a = metrics_to_values(base, ctx)[IDENTITY_INDEX]
+        b = metrics_to_values(dict(base, terminus_ct_5p=0.2, terminus_ga_3p=0.2), ctx)[IDENTITY_INDEX]
+        assert a == pytest.approx(b)
+
+    def test_qcov_discount_only_below_90_percent(self):
+        full = metrics_to_values({"mean_pident": 99.5, "mean_qcov": 1.0})[IDENTITY_INDEX]
+        q95 = metrics_to_values({"mean_pident": 99.5, "mean_qcov": 0.95})[IDENTITY_INDEX]
+        q45 = metrics_to_values({"mean_pident": 99.5, "mean_qcov": 0.45})[IDENTITY_INDEX]
+        assert q95 == pytest.approx(full)
+        assert q45 == pytest.approx(full * 0.5)
+
+    def test_missing_qcov_assumes_full_length(self):
+        v = metrics_to_values({"mean_pident": 99.5})
+        assert v[IDENTITY_INDEX] == pytest.approx(1.0)
+
+    def test_na_when_no_pident_data(self):
+        import math
+        assert math.isnan(metrics_to_values({"mean_pident": 0.0})[IDENTITY_INDEX])
+
+    def test_stored_counts_correction(self):
+        m = {"mean_pident": 98.0, "mean_qcov": 1.0, "cumulative_hard_reads": 1000,
+             "terminus_ct_n": 1000, "terminus_ga_n": 1000, "terminus_ct_5p": 0.20, "terminus_ga_3p": 0.20,
+             "interior_ct_rate": 0.01, "interior_ga_rate": 0.01, "mean_aligned_len": 50}
+        from fillet.authenticity_spokes import spoke_panel
+        corr = spoke_panel(m).details["Identity"]["corrected"]
+        # excess mismatches = 0.19*1000*2 = 380 over 1000 reads x 50 bp, x TAIL 1.6 -> +1.216 pp
+        assert corr == pytest.approx(98.0 + 100 * 1.6 * 380 / (1000 * 50), abs=1e-6)
 
 
 class TestRobustnessSpoke:
@@ -373,15 +410,21 @@ class TestIdentityToSpokeValue:
         assert identity_to_spoke_value(100.0) == pytest.approx(1.0)
 
 
-class TestRelicScoreFromMetrics:
-    def test_normalises_composite_authenticity(self):
-        assert relic_score_from_metrics({"composite_authenticity": 0.3}) == pytest.approx(0.5)
+class TestRelicDisplayScore:
+    """relic_score_from_metrics is now the display score (geometric mean of the
+    measurable spokes), NOT composite_authenticity/0.6."""
 
-    def test_clamps_to_one(self):
-        assert relic_score_from_metrics({"composite_authenticity": 0.9}) == pytest.approx(1.0)
+    def test_does_not_use_gate_composite(self):
+        a = relic_score_from_metrics({"composite_authenticity": 0.0})
+        b = relic_score_from_metrics({"composite_authenticity": 0.9})
+        import math
+        assert (math.isnan(a) and math.isnan(b)) or a == pytest.approx(b)
 
-    def test_empty_metrics_returns_zero(self):
-        assert relic_score_from_metrics({}) == 0.0
+    def test_empty_metrics_is_na(self):
+        # No data: Coverage and Reads are both N/A -> the RELIC Score is N/A (fix round
+        # 1; it used to read 0.11 red), never a bad-looking number.
+        import math
+        assert math.isnan(relic_score_from_metrics({}))
 
 
 class TestTierRank:

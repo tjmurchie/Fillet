@@ -46,8 +46,10 @@ def _node(tier, taxid="1", name="TestTaxon"):
 
 
 class TestNodeTier:
-    def test_tier_zero_returns_int_zero_not_none(self):
-        assert _node_tier(_node(0)) == 0
+    def test_tier_zero_returns_flagged_tier_six_not_none(self):
+        # W24: a recorded tier 0 (flagged, c5/legacy files) is plotted as T6 (flagged in scheme c6); never None
+        assert _node_tier(_node(0)) == 6
+        assert _node_tier(_node(6)) == 6
 
     def test_missing_tier_returns_none(self):
         assert _node_tier({"metrics": {}}) is None
@@ -91,7 +93,8 @@ class TestNodeBreadth:
 class TestTierColorForNode:
     def test_tier_zero_gets_real_tier_color_not_default_grey(self):
         panel = AnalysisPanel()
-        assert panel._tier_color_for_node(_node(0)) == _TIER_COLORS[0]
+        assert panel._tier_color_for_node(_node(0)) == _TIER_COLORS[6]
+        assert panel._tier_color_for_node(_node(6)) == _TIER_COLORS[6]
         assert panel._tier_color_for_node(_node(0)) != "#7890a0"
 
     def test_tier_one_still_gets_its_own_color(self):
@@ -108,7 +111,7 @@ class TestTaxaColorFor:
         panel = AnalysisPanel()
         panel._active_palette = "Tier (auth.)"
         color = panel._taxa_color_for(_node(0), 0)
-        assert color == _TIER_COLORS[0]
+        assert color == _TIER_COLORS[6]
 
 
 class TestReproducibleScriptTierColors:
@@ -128,9 +131,10 @@ class TestReproducibleScriptTierColors:
         script = _build_r_script("Stacked Bar", {}, ["S1"], dict(_TIER_COLORS))
         for tier, color in _TIER_COLORS.items():
             assert f'`{tier}`="{color}"' in script
-        # Confirm the old stale literal (tier 6, tier 5 wrongly red) is gone.
-        assert "`6`=" not in script
+        # Confirm the old stale literal (tier 5 wrongly red) is gone; W24: tier 6 is now the legitimate flagged tier.
+        assert '`6`="#e03838"' in script
         assert '`5`="#e03838"' not in script
+        assert "`0`=" not in script
 
 
 class TestRenderTierSummaryExcludesMissingTierData:
@@ -165,11 +169,12 @@ class TestTierColorsSortOrderUsesTierRank:
 
     def test_sorted_items_puts_tier_zero_last(self):
         ordered = [t for t, _ in sorted(_TIER_COLORS.items(), key=lambda kv: tier_rank(kv[0]))]
-        assert ordered == [1, 2, 3, 4, 5, 0]
+        assert ordered == [1, 2, 3, 4, 5, 6]
 
     def test_sorted_keys_puts_tier_zero_last(self):
         ordered = sorted(_TIER_COLORS.keys(), key=tier_rank)
-        assert ordered == [1, 2, 3, 4, 5, 0]
+        assert ordered == [1, 2, 3, 4, 5, 6]
+        assert sorted([0, 1, 6, 3], key=tier_rank) == [1, 3, 6, 0]   # an old tier 0 still ranks as the worst
 
     def test_bubble_legend_lists_tier_zero_last(self):
         """Exercises a real legend call site rather than re-deriving the sort."""
@@ -184,7 +189,7 @@ class TestTierColorsSortOrderUsesTierRank:
         legend = panel._fig.axes[0].get_legend()
         assert legend is not None
         tiers = [t.get_text().rsplit("T", 1)[-1] for t in legend.get_texts()]
-        assert tiers == ["1", "2", "3", "4", "5", "0"]
+        assert tiers == ["1", "2", "3", "4", "5", "6"]
 
 
 class TestVirtualNodesExcludedFromPerSampleCharts:
@@ -233,13 +238,21 @@ class TestVirtualNodesExcludedFromPerSampleCharts:
         real = self._real_node("9", {"S1": {"hard_reads": 10}})
         virtual = self._virtual_node()
         panel._render_heatmap([real, virtual], ["S1"], {})
-        # Find the axes actually holding the imshow -- a tier-strip axes and
-        # a colorbar axes are also created, and their relative order isn't
-        # the point of this test.
-        img_axes = [ax for ax in panel._fig.axes if ax.images]
-        assert len(img_axes) == 1
-        data = img_axes[0].images[0].get_array()
-        assert data.shape[0] == 1  # only the real taxon's row, virtual node excluded
+        # Find the axes actually holding the heatmap (a vector pcolormesh since
+        # W27, formerly an imshow bitmap) -- a tier-strip axes and a colorbar
+        # axes are also created, and their relative order isn't the point of
+        # this test.
+        from matplotlib.collections import QuadMesh
+        assert not any(ax.images for ax in panel._fig.axes)  # no embedded bitmap
+        mesh_axes = [ax for ax in panel._fig.axes
+                     if any(isinstance(c, QuadMesh) and c.get_array().ndim >= 1
+                            and c.get_array().size > 0 for c in ax.collections)]
+        # the colorbar axes may also hold a QuadMesh; the heatmap is the one
+        # with a row dimension equal to the number of real taxa
+        shapes = [c.get_array().shape for ax in mesh_axes for c in ax.collections
+                  if isinstance(c, QuadMesh) and c.get_array().ndim == 2]
+        assert (1, 1) in shapes  # only the real taxon's row, virtual node excluded
+        assert (2, 1) not in shapes
 
     def test_render_pcoa_omits_virtual_node_from_its_matrix(self, monkeypatch):
         from matplotlib.figure import Figure

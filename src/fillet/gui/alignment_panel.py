@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import json
-from typing import Dict, List, Optional
+from typing import List, Optional
 
 try:
     from qtpy.QtWidgets import (
@@ -16,10 +16,11 @@ try:
 except ImportError:
     raise
 
+from .explainer_widgets import ExplainerButton   # W41a
+from .load_guard import keep_alive_until_finished   # W66
 from .main_window import C_TEXT, C_DIM, C_GREEN, C_BLUE, C_YELLOW
-from .coverage_panel import _coverage_score
+from .load_limit_bar import LoadLimitBar, TABLE_RENDER_MAX, effective_limit
 
-_LENGTH_SLIDER_MAX_DEFAULT = 150
 
 
 # ─── Damage pattern computation ───────────────────────────────────────────────
@@ -105,111 +106,6 @@ def _render_damage_chart_html(pattern: dict) -> str:
     return "".join(rows)
 
 
-def _render_length_histogram_html(reads: List[dict]) -> str:
-    """Render a read-length histogram as an HTML vertical bar chart."""
-    lengths = [int(r.get("read_len") or 0) for r in reads if r.get("read_len")]
-    if not lengths:
-        return "<span style='color:#8b949e; font-size:8pt;'>No length data</span>"
-
-    # 7 bins: 0-29, 30-59, 60-89, 90-119, 120-149, 150-199, ≥200
-    edges = [0, 30, 60, 90, 120, 150, 200]
-    labels = ["0", "30", "60", "90", "120", "150", "≥200"]
-    bins = [0] * len(edges)
-    for ln in lengths:
-        idx = len(edges) - 1
-        for i, e in enumerate(edges):
-            if ln < (edges[i + 1] if i + 1 < len(edges) else 10**9):
-                idx = i
-                break
-        bins[idx] += 1
-
-    max_count = max(bins) if bins else 1
-    bar_max_h = 30   # px, height of tallest bar
-    bar_w = 14       # px per bar
-    col = "#4fc3f7"
-    DIM = "#8b949e"
-
-    # Build nested-table bars (outer row = vertical bars, inner table = space + bar)
-    cells = []
-    for i, count in enumerate(bins):
-        bar_h = max(1, int(bar_max_h * count / max_count)) if count > 0 else 0
-        space_h = bar_max_h - bar_h
-        cells.append(
-            f"<td style='width:{bar_w}px; padding:0 1px; vertical-align:bottom;'>"
-            f"<table width='{bar_w}' cellpadding='0' cellspacing='0'>"
-            f"<tr><td style='height:{space_h}px;'></td></tr>"
-            f"<tr><td style='height:{bar_h}px; background:{col};'></td></tr>"
-            f"</table></td>"
-        )
-
-    label_cells = "".join(
-        f"<td style='text-align:center; font-size:6pt; color:{DIM}; padding:0 1px;'>{lbl}</td>"
-        for lbl in labels
-    )
-    count_cells = "".join(
-        f"<td style='text-align:center; font-size:6pt; color:{DIM}; padding:0 1px;'>{c}</td>"
-        for c in bins
-    )
-
-    n = len(lengths)
-    mean_len = sum(lengths) // n if n else 0
-    return (
-        f"<span style='font-size:8pt; color:{DIM};'>Lengths (n={n}, mean={mean_len}bp):</span>"
-        f"<table cellpadding='0' cellspacing='0'>"
-        f"<tr>{''.join(cells)}</tr>"
-        f"<tr>{label_cells}</tr>"
-        f"</table>"
-    )
-
-
-def _render_cutoff_survival_html(survival: Dict[str, int]) -> str:
-    """Render TaxonSummary.length_cutoff_survival as an HTML bar chart.
-
-    survival: {"<cutoff_bp>": reads_surviving_at_that_min_length}, as produced by
-    relic_lca._fragment_length_stats(). Shows how fragile/robust the taxon's read
-    support is to a stricter post-hoc minimum-length cutoff.
-    """
-    if not survival:
-        return "<span style='color:#8b949e; font-size:8pt;'>No cutoff-survival data</span>"
-
-    items = sorted(survival.items(), key=lambda kv: int(kv[0]))
-    counts = [int(c) for _, c in items]
-    labels = [str(k) for k, _ in items]
-    max_count = max(counts) if counts else 1
-    bar_max_h = 30
-    bar_w = 20
-    col = "#bc8cff"
-    DIM = "#8b949e"
-
-    cells = []
-    for count in counts:
-        bar_h = max(1, int(bar_max_h * count / max_count)) if max_count and count > 0 else 0
-        space_h = bar_max_h - bar_h
-        cells.append(
-            f"<td style='width:{bar_w}px; padding:0 1px; vertical-align:bottom;'>"
-            f"<table width='{bar_w}' cellpadding='0' cellspacing='0'>"
-            f"<tr><td style='height:{space_h}px;'></td></tr>"
-            f"<tr><td style='height:{bar_h}px; background:{col};'></td></tr>"
-            f"</table></td>"
-        )
-    label_cells = "".join(
-        f"<td style='text-align:center; font-size:6pt; color:{DIM}; padding:0 1px;'>{lbl}</td>"
-        for lbl in labels
-    )
-    count_cells = "".join(
-        f"<td style='text-align:center; font-size:6pt; color:{DIM}; padding:0 1px;'>{c}</td>"
-        for c in counts
-    )
-    return (
-        f"<span style='font-size:8pt; color:{DIM};'>Reads surviving at min-length cutoff (bp):</span>"
-        f"<table cellpadding='0' cellspacing='0'>"
-        f"<tr>{''.join(cells)}</tr>"
-        f"<tr>{count_cells}</tr>"
-        f"<tr>{label_cells}</tr>"
-        f"</table>"
-    )
-
-
 class _NumericItem(QTableWidgetItem):
     """QTableWidgetItem that sorts numerically (missing/dash → 0)."""
     def __lt__(self, other):
@@ -231,11 +127,13 @@ class _LoadWorker(QObject):
     error    = Signal(str)
     progress = Signal(int, int)    # (current_step, total_steps)
 
-    def __init__(self, db_path: str, taxids: List[str], selected_samples: Optional[List[str]]):
+    def __init__(self, db_path: str, taxids: List[str], selected_samples: Optional[List[str]],
+                 limit: Optional[int] = None):
         super().__init__()
         self._db_path = db_path
         self._taxids = taxids
         self._selected = selected_samples
+        self._limit = _READ_CAP if limit is None else int(limit)
         self.db_con = None            # set once run() opens its own sqlite connection
         self._cancelled = False
 
@@ -270,7 +168,7 @@ class _LoadWorker(QObject):
                 # samples' higher-scoring reads before reaching a real,
                 # populated selected sample, silently showing "no data" for it.
                 sample_arg = list(self._selected) if self._selected is not None else "__ALL__"
-                reads = db.reads(self._taxids, sample=sample_arg, limit=_READ_CAP, descendants=True)
+                reads = db.reads(self._taxids, sample=sample_arg, limit=self._limit, descendants=True)
                 self.progress.emit(2, 3)
                 total_fetched = len(reads)
                 _log.debug("_LoadWorker done: %d reads", len(reads))
@@ -317,6 +215,12 @@ def _render_alignment_html(read: dict) -> str:
         f"<span style='color:#4fc3f7;'>Sample:</span> {_html_escape(sid)}"
         f"  →  {_html_escape(assigned)}{status_tag}",
     ]
+
+    # W60: free-text decision/filter reasons can be hundreds of characters; they wrap in the view (pre-wrap).
+    for _rk, _rl in (("filter_reason", "Filter reason"), ("reason", "Reason")):
+        _rv = read.get(_rk)
+        if _rv:
+            lines.append(f"<span style='color:#4fc3f7;'>{_rl}:</span> {_html_escape(str(_rv))}")
 
     hits = read.get("hits") or []
     if not hits:
@@ -492,10 +396,15 @@ class AlignmentViewerPanel(QWidget):
         self._min_damage_filter: float = 0.0
         self._db = None   # set by load_reads; used by find_by_id
         self._total_fetched: int = 0
-        # Fragment-length preview state: taxon-level metrics arrive independently of
-        # (and faster than) the per-read table load, so they're tracked separately.
+        # Taxon-level metrics from the tree selection (kept for callers; W56 removed the fragment-length block).
         self._taxon_metrics: dict = {}
-        self._min_len_cutoff: int = 0
+        # W56: per-node read cap (500 by default; the LoadLimitBar can raise it or load the whole node) and the
+        # arguments of the last load so the bar can reload the SAME node with a different cap.
+        self._read_cap: Optional[int] = _READ_CAP
+        self._last_load: Optional[tuple] = None
+        self._load_gen: int = 0
+        self._fill_timer = None
+        self._fill_state = None
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(4, 4, 4, 4)
@@ -508,10 +417,18 @@ class AlignmentViewerPanel(QWidget):
         self._count_label = QLabel("No reads loaded")
         self._count_label.setStyleSheet(f"color: {C_DIM.name()};")
         self._count_label.setToolTip(
-            "Number of reads shown / total loaded for this taxon.\n"
-            "The table is capped at 10,000 rows; use filters to narrow results."
+            "Number of reads shown / loaded for this taxon.\n"
+            "Only the highest-posterior reads are loaded (500 by default); raise the cap or use 'Load entire node'.\n"
+            "The table draws at most 10,000 rows; use the filters to narrow results."
         )
         ctrl.addWidget(self._count_label)
+
+        # W56: visible cap control ("500 reads", 5,000, 50,000, or the entire node).
+        self._limit_bar = LoadLimitBar((500, 5000, 50000), default=_READ_CAP, parent=self, noun="reads")
+        self._limit_bar.count_provider = self._count_node_reads
+        self._limit_bar.limitRequested.connect(self._reload_with_limit)
+        self._limit_bar.cancelRequested.connect(self.cancel_load)
+        ctrl.addWidget(self._limit_bar)
 
         ctrl.addStretch()
 
@@ -553,6 +470,13 @@ class AlignmentViewerPanel(QWidget):
         )
         self._copy_btn.clicked.connect(self._copy_fasta)
         ctrl.addWidget(self._copy_btn)
+        self._copy_details_btn = QPushButton("Copy details")      # W60
+        self._copy_details_btn.setFixedHeight(26)
+        self._copy_details_btn.setToolTip("Copy the text of the read-detail view below to the clipboard.")
+        self._copy_details_btn.clicked.connect(
+            lambda _=False: QApplication.clipboard().setText(self._aln_view.toPlainText()))
+        ctrl.addWidget(self._copy_details_btn)
+        ctrl.addWidget(ExplainerButton("alignment.window"))      # W41a
 
         layout.addLayout(ctrl)
 
@@ -598,6 +522,8 @@ class AlignmentViewerPanel(QWidget):
         # Bottom half: alignment display
         self._aln_view = QTextEdit()
         self._aln_view.setReadOnly(True)
+        self._aln_view.setLineWrapMode(QTextEdit.WidgetWidth)       # W60: long lines wrap, no horizontal scroll
+        self._aln_view.setTextInteractionFlags(Qt.TextSelectableByMouse | Qt.TextSelectableByKeyboard)
         self._aln_view.setFont(QFont("Consolas", 9))
         self._aln_view.setStyleSheet("background: #0d1117; color: #e6edf3;")
         self._aln_view.setPlaceholderText("Select a read to view its alignment.")
@@ -609,64 +535,9 @@ class AlignmentViewerPanel(QWidget):
         )
         splitter.addWidget(self._aln_view)
 
-        # Bottom-most: fragment-length preview (histogram, live min-length slider,
-        # cutoff-survival curve). Independent of the read-id/damage filters above —
-        # it always summarises this taxon's full loaded read set.
-        length_section = QWidget()
-        len_lay = QVBoxLayout(length_section)
-        len_lay.setContentsMargins(2, 2, 2, 2)
-        len_lay.setSpacing(2)
-
-        len_hdr = QHBoxLayout()
-        self._len_title = QLabel("Fragment length")
-        self._len_title.setStyleSheet(f"color: {C_DIM.name()}; font-style: italic; font-size: 8pt;")
-        len_hdr.addWidget(self._len_title)
-        self._short_frag_lbl = QLabel("")
-        self._short_frag_lbl.setStyleSheet("color: #c8a010; font-size: 8pt; font-weight: bold;")
-        self._short_frag_lbl.setToolTip(
-            "short_fragment_only: >=90% of this taxon's direct reads fall in the "
-            "24-30bp band — the least-resolvable length range. Informational only; "
-            "does not affect confidence_tier or composite_authenticity."
-        )
-        self._short_frag_lbl.hide()
-        len_hdr.addWidget(self._short_frag_lbl)
-        len_hdr.addStretch()
-        len_lay.addLayout(len_hdr)
-
-        slider_row = QHBoxLayout()
-        slider_lbl = QLabel("Min length cutoff:")
-        slider_lbl.setStyleSheet(f"color: {C_DIM.name()}; font-size: 8pt;")
-        slider_row.addWidget(slider_lbl)
-        self._len_slider = QSlider(Qt.Horizontal)
-        self._len_slider.setRange(0, _LENGTH_SLIDER_MAX_DEFAULT)
-        self._len_slider.setValue(0)
-        self._len_slider.setEnabled(False)
-        self._len_slider.setFixedWidth(220)
-        self._len_slider.setToolTip(
-            "Client-side preview only: re-filters the reads already loaded for this "
-            "taxon by read_len and recomputes survivor count and mean breadth.\n"
-            "Does not re-run alignment, LCA, or touch the underlying database."
-        )
-        self._len_slider.valueChanged.connect(self._on_length_slider_changed)
-        slider_row.addWidget(self._len_slider)
-        self._len_stats_lbl = QLabel("")
-        self._len_stats_lbl.setStyleSheet(f"color: {C_TEXT.name()}; font-size: 8pt;")
-        slider_row.addWidget(self._len_stats_lbl)
-        slider_row.addStretch()
-        len_lay.addLayout(slider_row)
-
-        charts_row = QHBoxLayout()
-        self._len_hist_lbl = QLabel("")
-        self._len_hist_lbl.setTextFormat(Qt.RichText)
-        charts_row.addWidget(self._len_hist_lbl)
-        self._len_survival_lbl = QLabel("")
-        self._len_survival_lbl.setTextFormat(Qt.RichText)
-        charts_row.addWidget(self._len_survival_lbl)
-        charts_row.addStretch()
-        len_lay.addLayout(charts_row)
-
-        splitter.addWidget(length_section)
-        splitter.setSizes([300, 200, 110])
+        # (W56: the bottom "Fragment length" block -- histogram, min-length slider, cutoff-survival -- was
+        # removed; the Damage tab keeps its own fragment-length plot.)
+        splitter.setSizes([300, 200])
 
     # ─── Public API ───────────────────────────────────────────────────────────
 
@@ -676,20 +547,45 @@ class AlignmentViewerPanel(QWidget):
         taxon_name: str,
         db,
         selected_samples: Optional[List[str]] = None,
+        limit: Optional[int] = -1,
     ) -> None:
-        """Load reads asynchronously; populate table on completion."""
-        self._db = db
-        self._taxon_name = taxon_name
-        self._count_label.setText("Loading…")
-        self._table.setRowCount(0)
-        self._aln_view.clear()
-        self._reads = []
-        self._filtered = []
+        """Load reads asynchronously; populate table on completion.
 
-        # Cancel any running thread: interrupt() aborts its in-flight SQL query
-        # right now (requestInterruption() alone is never polled by db.reads(),
-        # so the old query would otherwise keep running to completion in the
-        # background even after a newer selection's load has already started).
+        *limit* (W56): ``-1`` (default, what the main window passes on every tree selection) means the default cap
+        of 500 and resets the cap control; an int caps the load; ``None`` loads the entire node (bounded by the
+        memory ceiling in load_limit_bar)."""
+        if limit == -1:
+            limit = _READ_CAP
+            self._limit_bar.set_limit(limit)
+            self._limit_bar.set_node_reads(None)
+        self._last_load = (list(taxids), taxon_name, db, selected_samples)
+        self._read_cap = limit
+        self._start_load(limit)
+
+    def _count_node_reads(self) -> Optional[int]:
+        if not self._last_load:
+            return None
+        taxids, _name, db, _sel = self._last_load
+        return int(db.count_reads(taxids, descendants=True))
+
+    def _reload_with_limit(self, limit) -> None:
+        """LoadLimitBar -> reload the SAME node with a different cap (None = entire node)."""
+        if not self._last_load:
+            return
+        self._read_cap = limit
+        self._start_load(limit)
+
+    def cancel_load(self) -> None:
+        """Abort the in-flight load (SQL interrupt) and leave the panel usable; Refresh = reload."""
+        self._load_gen += 1                      # any late result is now stale
+        self._cancel_running()
+        self._limit_bar.set_busy(False)
+        self._count_label.setText("Load cancelled. Pick a cap (or reselect the taxon) to load again.")
+        self.load_finished.emit()
+
+    def _cancel_running(self) -> None:
+        # interrupt() aborts the in-flight SQL query right now (requestInterruption() alone is never polled by
+        # db.reads(), so the old query would otherwise keep running to completion in the background).
         try:
             if self._thread is not None and self._thread.isRunning():
                 if self._worker is not None:
@@ -704,23 +600,45 @@ class AlignmentViewerPanel(QWidget):
         self._thread = None
         self._worker = None
 
-        thread = QThread(self)
-        worker = _LoadWorker(db.path, taxids, selected_samples)
+    def _start_load(self, limit: Optional[int]) -> None:
+        taxids, taxon_name, db, selected_samples = self._last_load
+        self._db = db
+        self._taxon_name = taxon_name
+        self._stop_fill()
+        self._count_label.setText("Loading…" if limit is not None and limit <= 5000 else
+                                  "Loading… (large load; use Cancel to stop)")
+        self._table.setRowCount(0)
+        self._aln_view.clear()
+        self._reads = []
+        self._filtered = []
+        self._load_gen += 1
+        gen = self._load_gen
+        self._cancel_running()
+        self._limit_bar.set_busy(limit is None or limit > 5000)
+
+        thread = QThread()                       # W66: unparented + process-wide graveyard (see load_guard)
+        keep_alive_until_finished(thread)
+        worker = _LoadWorker(db.path, taxids, selected_samples, effective_limit(limit))
         worker.moveToThread(thread)
         thread.started.connect(worker.run)
-        worker.finished.connect(self._on_loaded)
-        worker.error.connect(self._on_load_error)
+        # generation-guarded: a result/error from a superseded load is ignored (W56)
+        worker.finished.connect(lambda reads, total, _g=gen: self._on_loaded(reads, total) if _g == self._load_gen else None)
+        worker.error.connect(lambda msg, _g=gen: self._on_load_error(msg) if _g == self._load_gen else None)
         worker.progress.connect(self.progress)
         worker.finished.connect(thread.quit)
         worker.error.connect(thread.quit)
-        thread.finished.connect(self._clear_thread)
-        thread.finished.connect(worker.deleteLater)
+        thread.finished.connect(lambda _t=thread: self._clear_thread(_t))
+        # W66: worker is NOT deleteLater()-ed from the thread (the destructor would run in the worker thread and deadlock on the GIL against a main-thread QObject.connect); Python frees it on the GUI thread
         thread.finished.connect(thread.deleteLater)
         self._thread = thread
         self._worker = worker
         thread.start()
 
-    def _clear_thread(self) -> None:
+    def _clear_thread(self, thread=None) -> None:
+        # only the thread that is still current may clear the refs: a late `finished` from a superseded thread
+        # must not drop the NEW thread's reference (W56)
+        if thread is not None and thread is not self._thread:
+            return
         self._thread = None
         self._worker = None
 
@@ -744,66 +662,43 @@ class AlignmentViewerPanel(QWidget):
         thread.finished.connect(_release)
 
     def set_taxon_metrics(self, metrics: dict) -> None:
-        """Update the taxon-level fragment-length summary (median/min/max, cutoff-survival
-        curve, short_fragment_only) from the node's precomputed metrics.
+        """Remember the node's precomputed metrics (called on every tree selection; no DB access).
 
-        Called on every tree selection change — cheap, no DB access — independent of
-        (and typically arrives before) the per-read table load triggered by load_reads().
-        """
+        W56: the bottom 'Fragment length' block (min-length slider, histogram, cutoff-survival) was removed from
+        this tab -- it only re-filtered the already-loaded reads and did not feed anything else.  The Damage tab
+        keeps its own fragment-length plot.  The method stays because the main window still calls it."""
         self._taxon_metrics = dict(metrics or {})
-        self._short_frag_lbl.setVisible(bool(self._taxon_metrics.get("short_fragment_only")))
-        self._short_frag_lbl.setText(
-            "⚑ short_fragment_only (≥90% of reads 24–30bp)"
-            if self._taxon_metrics.get("short_fragment_only") else ""
-        )
-        median = self._taxon_metrics.get("median_frag_len")
-        lo = self._taxon_metrics.get("min_frag_len")
-        hi = self._taxon_metrics.get("max_frag_len")
-        if median:
-            self._len_title.setText(
-                f"Fragment length  (median {float(median):.0f}bp, range {int(lo or 0)}-{int(hi or 0)}bp)"
-            )
-        else:
-            self._len_title.setText("Fragment length")
-        survival_raw = self._taxon_metrics.get("length_cutoff_survival") or "{}"
-        try:
-            survival = json.loads(survival_raw) if isinstance(survival_raw, str) else dict(survival_raw)
-        except (ValueError, TypeError):
-            survival = {}
-        self._len_survival_lbl.setText(_render_cutoff_survival_html(survival))
 
     def clear(self) -> None:
         """Clear all data and show placeholder state."""
+        self._load_gen += 1
+        self._stop_fill()
         try:
             if self._thread is not None and self._thread.isRunning():
+                if self._worker is not None:
+                    self._worker.cancel()
                 self._thread.quit()
                 self._thread.wait(1000)
         except RuntimeError:
             pass
         self._thread = None
         self._worker = None
+        self._last_load = None
         self._reads = []
         self._filtered = []
         self._taxon_name = ""
         self._min_damage_filter = 0.0
         self._total_fetched = 0
         self._taxon_metrics = {}
-        self._min_len_cutoff = 0
+        self._limit_bar.set_busy(False)
+        self._limit_bar.set_limit(_READ_CAP)
+        self._limit_bar.set_node_reads(None)
+        self._read_cap = _READ_CAP
         self._table.setRowCount(0)
         self._aln_view.clear()
         self._count_label.setText("No reads loaded")
         self._filter_edit.clear()
         self._dmg_spin.setValue(0.0)
-        self._len_slider.blockSignals(True)
-        self._len_slider.setValue(0)
-        self._len_slider.setRange(0, _LENGTH_SLIDER_MAX_DEFAULT)
-        self._len_slider.setEnabled(False)
-        self._len_slider.blockSignals(False)
-        self._len_stats_lbl.setText("")
-        self._len_hist_lbl.setText("")
-        self._len_survival_lbl.setText("")
-        self._len_title.setText("Fragment length")
-        self._short_frag_lbl.hide()
 
     # ─── Slots ────────────────────────────────────────────────────────────────
 
@@ -811,57 +706,12 @@ class AlignmentViewerPanel(QWidget):
         reads.sort(key=lambda r: float(r.get("posterior") or 0), reverse=True)
         self._reads = reads
         self._total_fetched = total_fetched
+        self._limit_bar.set_busy(False)
         self._apply_filter(self._filter_edit.text())
-        lens = [int(r.get("read_len") or 0) for r in reads if r.get("read_len")]
-        slider_max = max(_LENGTH_SLIDER_MAX_DEFAULT, max(lens)) if lens else _LENGTH_SLIDER_MAX_DEFAULT
-        self._len_slider.blockSignals(True)
-        self._len_slider.setRange(0, slider_max)
-        self._len_slider.setValue(0)
-        self._len_slider.blockSignals(False)
-        self._len_slider.setEnabled(bool(reads))
-        self._min_len_cutoff = 0
-        self._update_length_preview()
         self.load_finished.emit()
 
-    def _on_length_slider_changed(self, value: int) -> None:
-        self._min_len_cutoff = value
-        self._update_length_preview()
-
-    def _update_length_preview(self) -> None:
-        """Client-side-only recompute of survivor count/pct and mean breadth from the
-        reads already loaded for this taxon, filtered by the slider's min-length cutoff.
-
-        Never re-queries the database, re-runs alignment, or touches LCA/scoring —
-        pure re-filtering of read_len (and, for breadth, best_subject_id/sstart/send/slen)
-        values already sitting in self._reads.
-        """
-        total = len(self._reads)
-        threshold = self._min_len_cutoff
-        kept = [r for r in self._reads if int(r.get("read_len") or 0) >= threshold]
-        self._len_hist_lbl.setText(_render_length_histogram_html(kept))
-
-        if total == 0:
-            self._len_stats_lbl.setText("")
-            return
-
-        subjects: Dict[str, dict] = {}
-        for r in kept:
-            sid = r.get("best_subject_id") or ""
-            a, b = r.get("best_sstart"), r.get("best_send")
-            if not sid or not a or not b:
-                continue
-            subj = subjects.setdefault(sid, {"slen": r.get("best_slen") or 0, "intervals": []})
-            subj["intervals"].append({"a": min(a, b), "b": max(a, b)})
-        _, mean_breadth, _ = _coverage_score(list(subjects.values())) if subjects else (0.0, 0.0, 0.0)
-
-        n_kept = len(kept)
-        pct = 100.0 * n_kept / total
-        breadth_note = f"  ·  mean breadth {mean_breadth:.3f}" if subjects else ""
-        self._len_stats_lbl.setText(
-            f"{n_kept:,} / {total:,} reads survive ({pct:.0f}%){breadth_note}"
-        )
-
     def _on_load_error(self, msg: str) -> None:
+        self._limit_bar.set_busy(False)
         self._count_label.setText(f"Error: {msg}")
         self.load_finished.emit()
 
@@ -879,31 +729,89 @@ class AlignmentViewerPanel(QWidget):
         ]
         self._populate_table()
 
+    _FILL_CHUNK = 1500          # rows per time slice when a big table is filled (keeps the UI responsive)
+
+    def _stop_fill(self) -> None:
+        t = self._fill_timer
+        if t is not None:
+            try:
+                t.stop()
+            except RuntimeError:
+                pass
+        self._fill_timer = None
+        self._fill_state = None
+
+    def _cap_text(self) -> str:
+        cap = self._read_cap
+        if cap is None:
+            return f" — all {self._total_fetched:,} reads of the node loaded" if self._total_fetched else ""
+        if self._total_fetched >= cap:
+            return f" — cap {cap:,}; raise it or use Load entire node"
+        return ""
+
     def _populate_table(self) -> None:
+        self._stop_fill()
         reads = self._filtered
         name = self._taxon_name or "selected taxon"
         n = len(reads)
         total = len(self._reads)
-        cap_suffix = f" — cap {_READ_CAP}" if self._total_fetched >= _READ_CAP else ""
+        cap_suffix = self._cap_text()
+        shown = min(n, TABLE_RENDER_MAX)
+        render_note = f"; table shows the first {TABLE_RENDER_MAX:,}, filter to narrow" if n > TABLE_RENDER_MAX else ""
         if n == total:
             self._count_label.setText(
-                f"{n} read{'s' if n != 1 else ''} for {name} (descendants incl.{cap_suffix})"
+                f"{n:,} read{'s' if n != 1 else ''} for {name} (descendants incl.{cap_suffix}{render_note})"
             )
         else:
             self._count_label.setText(
-                f"{n} of {total} read{'s' if total != 1 else ''} for {name} (filtered{cap_suffix})"
+                f"{n:,} of {total:,} read{'s' if total != 1 else ''} for {name} (filtered{cap_suffix}{render_note})"
             )
 
         self._table.setSortingEnabled(False)
-        self._table.setRowCount(n)
+        self._table.setRowCount(shown)
+        self._aln_view.clear()
+        self._fill_state = {"next": 0, "shown": shown, "reads": reads}
+        if shown <= self._FILL_CHUNK:
+            self._fill_rows(0, shown, reads)
+            self._finish_fill()
+            return
+        # time-sliced fill so a 10,000-row table does not freeze the window
+        from qtpy.QtCore import QTimer
+        t = QTimer(self)
+        t.setInterval(0)
+        t.timeout.connect(self._fill_tick)
+        self._fill_timer = t
+        t.start()
 
-        for row, r in enumerate(reads):
+    def _fill_tick(self) -> None:
+        st = self._fill_state
+        if not st:
+            self._stop_fill()
+            return
+        a = st["next"]
+        b = min(st["shown"], a + self._FILL_CHUNK)
+        self._fill_rows(a, b, st["reads"])
+        st["next"] = b
+        if b >= st["shown"]:
+            self._stop_fill()
+            self._finish_fill()
+
+    def _finish_fill(self) -> None:
+        self._table.setSortingEnabled(True)
+        self._table.resizeColumnsToContents()
+        self._table.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
+        self._table.horizontalHeader().setSectionResizeMode(3, QHeaderView.Stretch)
+        self._table.horizontalHeader().setSectionResizeMode(8, QHeaderView.Stretch)
+
+    def _fill_rows(self, a: int, b: int, reads: List[dict]) -> None:
+        for row in range(a, b):
+            r = reads[row]
             post = float(r.get("posterior") or 0)
             dmg = float(r.get("damage_score") or 0)
             status = r.get("status") or ""
             read_len = r.get("read_len") or 0
 
-            color = _read_color(post, dmg, status)
+            color = _legible_ink(_read_color(post, dmg, status))     # W41a: bright green/blue on white was ~2.5:1
 
             n_alns = len(r.get("hits") or [])
 
@@ -926,13 +834,6 @@ class AlignmentViewerPanel(QWidget):
                 item.setData(Qt.UserRole, r)
                 self._table.setItem(row, col, item)
 
-        self._table.setSortingEnabled(True)
-        self._table.resizeColumnsToContents()
-        self._table.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
-        self._table.horizontalHeader().setSectionResizeMode(3, QHeaderView.Stretch)
-        self._table.horizontalHeader().setSectionResizeMode(8, QHeaderView.Stretch)
-        self._aln_view.clear()
-
     def _on_row_selected(self) -> None:
         rows = self._table.selectedItems()
         if not rows:
@@ -944,7 +845,7 @@ class AlignmentViewerPanel(QWidget):
         html = _render_alignment_html(read)
         self._aln_view.setHtml(
             f"<html><body style='background:#0d1117; color:#e6edf3; "
-            f"font-family:Consolas,monospace; font-size:9pt; white-space:pre;'>"
+            f"font-family:Consolas,monospace; font-size:9pt; white-space:pre-wrap;'>"
             f"{html}</body></html>"
         )
 
@@ -1011,7 +912,7 @@ class AlignmentViewerPanel(QWidget):
         html = _render_alignment_html(read)
         self._aln_view.setHtml(
             f"<html><body style='background:#0d1117; color:#e6edf3; "
-            f"font-family:Consolas,monospace; font-size:9pt; white-space:pre;'>"
+            f"font-family:Consolas,monospace; font-size:9pt; white-space:pre-wrap;'>"
             f"{html}</body></html>"
         )
         # Highlight in table if visible
@@ -1049,6 +950,18 @@ class AlignmentViewerPanel(QWidget):
 
 # ─── Helper ───────────────────────────────────────────────────────────────────
 
+def _legible_ink(color: QColor, minimum: float = 4.5) -> QColor:
+    """``color`` darkened/lightened just enough to reach ``minimum``:1 against the table's base colour (per-item
+    foreground colours bypass the style sheet, so theme_sync cannot fix them)."""
+    try:
+        from qtpy.QtWidgets import QApplication
+        from .theme_sync import _legible
+        base = QApplication.palette().base().color()
+        return QColor(_legible(color.name(), base.name(), minimum))
+    except Exception:
+        return color
+
+
 def _read_color(posterior: float, damage: float, status: str) -> QColor:
     # "phylo_isolated"/"low_read_support" removed: both are TAXON-level
     # concepts (relic_lca.py's summarize_assignments() sets them on
@@ -1060,10 +973,11 @@ def _read_color(posterior: float, damage: float, status: str) -> QColor:
     # fixed in tree_graphics.py/main_window.py).
     if "conflicted" in status or "incongruent" in status or "chimeric" in status:
         return QColor("#f0883e")  # C_ORANGE
-    if posterior >= 0.9 and damage >= 0.1:
+    from ..posterior_zones import HIGH_MIN, LOW_MIN   # W57: the one posterior scheme (was literal 0.9 / 0.5)
+    if posterior >= HIGH_MIN and damage >= 0.1:
         return C_GREEN
-    if posterior >= 0.9:
+    if posterior >= HIGH_MIN:
         return C_BLUE
-    if posterior >= 0.5:
+    if posterior >= LOW_MIN:
         return C_YELLOW
     return C_DIM

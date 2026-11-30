@@ -523,18 +523,29 @@ def test_damage_breadth_d2_grows_with_heterogeneous_siblings():
     # But the attributed peak still surfaces the real, undiluted signal.
     assert family.max_terminus_ct_5p == pytest.approx(0.8, abs=0.02)
 
-    # The GUI display layer (authenticity_spokes.py) is what actually applies
-    # the breadth-proportional damping between these two stored values --
-    # confirm it does, end to end, using this real row's own fields.
+    # Spider redesign (2026-11): the display Damage spoke no longer blends toward
+    # the attributed peak; it grades the node's own POOLED rate (95% lower
+    # bound minus the stored interior background) using the stored terminal
+    # observation counts -- confirm end to end on this real row's own fields.
     from fillet.authenticity_spokes import metrics_to_values
     DAMAGE_INDEX = 0  # SPOKE_NAMES order, matches test_authenticity_spokes.py's convention
+    assert family.terminus_ct_n == 40 * 5 and family.terminus_ga_n == 40 * 5
     values = metrics_to_values({
         "terminus_ct_5p": family.terminus_ct_5p, "terminus_ga_3p": family.terminus_ga_3p,
+        "terminus_ct_n": family.terminus_ct_n, "terminus_ga_n": family.terminus_ga_n,
+        "interior_ct_rate": family.interior_ct_rate, "interior_ga_rate": family.interior_ga_rate,
         "max_terminus_ct_5p": family.max_terminus_ct_5p, "max_terminus_ga_3p": family.max_terminus_ga_3p,
         "damage_breadth_d2": family.damage_breadth_d2,
     })
-    # blended = mean + (peak-mean)/D2 = 0.4 + (0.8-0.4)/2.0 = 0.6 -> /0.10 spoke norm, clamped.
+    # pooled rate 0.4 over 400 observations: LB ~0.36 -> well above the 0.15 full-scale knot.
     assert values[DAMAGE_INDEX] == pytest.approx(1.0, abs=0.01)
+    # ... and the peak is ignored: zeroing it changes nothing.
+    values_no_peak = metrics_to_values({
+        "terminus_ct_5p": family.terminus_ct_5p, "terminus_ga_3p": family.terminus_ga_3p,
+        "terminus_ct_n": family.terminus_ct_n, "terminus_ga_n": family.terminus_ga_n,
+        "interior_ct_rate": family.interior_ct_rate, "interior_ga_rate": family.interior_ga_rate,
+    })
+    assert values_no_peak[DAMAGE_INDEX] == pytest.approx(values[DAMAGE_INDEX])
 
 
 def test_damage_interior_window_self_calibrates_background_rate():

@@ -39,6 +39,61 @@ from .viewer_sqlite import (
 from .report import write_metamerge_tables, write_megan_wide, write_holi_compat, write_read2tax, write_krona_like
 
 
+def _env_flag(name: str) -> bool:
+    """True when env var *name* is set to a truthy value (1/true/yes/on)."""
+    return os.environ.get(name, "").strip().lower() in ("1", "true", "yes", "on")
+
+
+class _EnvFlagAction(argparse.Action):
+    """store_true flag that also exports an env var (nargs=0). Output-layout
+    switches (damage PNG pages, viewer.json) must reach cmd_classify from
+    every orchestrator (classify/metagenome/batch/...) without threading a
+    kwarg through each; the env var is inherited by worker threads/processes."""
+
+    def __init__(self, option_strings, dest, env_var=None, **kw):
+        self._env_var = env_var
+        super().__init__(option_strings, dest, nargs=0, default=False, **kw)
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        setattr(namespace, self.dest, True)
+        if self._env_var:
+            os.environ[self._env_var] = "1"
+
+
+def _readme_start(outdir, args) -> None:
+    """Run START: write 00_README/00_INDEX/00_RUN_INFO with status RUNNING (best effort)."""
+    try:
+        from .runinfo import write_run_readme
+        write_run_readme(outdir, args=args, argv=sys.argv, status="running", per_sample=False)
+    except Exception:  # descriptive files must never block a real run
+        pass
+
+
+def _readme_finish(outdir, args) -> None:
+    """Run END: rewrite them with status FINISHED, per-sample READMEs and VERIFY.txt (best effort)."""
+    try:
+        from .runinfo import write_run_readme
+        write_run_readme(outdir, args=args, argv=sys.argv, status="finished", per_sample=True, verify=True)
+    except Exception:
+        pass
+
+
+def _add_output_structure_flags(p) -> None:
+    """Opt-in output-layout flags (all OFF by default; see docs/OUTPUT_STRUCTURE.md)."""
+    p.add_argument("--damage-plot-pages", action=_EnvFlagAction, env_var="FILLET_DAMAGE_PLOT_PAGES",
+                   dest="damage_plot_pages",
+                   help="Also write one PNG per damage-plot page (default: off; the multi-page "
+                        "{prefix}_damage_plots.pdf is always written and has the same content).")
+    p.add_argument("--viewer-json", action=_EnvFlagAction, env_var="FILLET_VIEWER_JSON",
+                   dest="viewer_json",
+                   help="Also write the {prefix}.viewer.json payload (default: off; it is already "
+                        "embedded in {prefix}.viewer.html and not read by Fillet).")
+    p.add_argument("--benchmark-subfolder", action=_EnvFlagAction, env_var="FILLET_BENCHMARK_SUBFOLDER",
+                   dest="benchmark_subfolder",
+                   help="RESERVED (post-v1, no effect yet): would move simulation_* files into a "
+                        "benchmark/ subfolder; documented only because the scoring harness reads the flat names.")
+
+
 QUICK_LCA_FLAGS = [
     ("--min-bitscore", "hit_filters", "min_bitscore", float),
     ("--max-evalue", "hit_filters", "max_evalue", str),
@@ -96,6 +151,25 @@ def add_taxonomy_args(p: argparse.ArgumentParser, required: bool = True) -> None
     p.add_argument("--root-taxid", default="1",
                    help="Taxid to treat as the root of the taxonomy tree (default: 1, the real "
                         "NCBI root). Rarely changed.")
+
+
+def _add_last_whole_read_arg(p) -> None:
+    """--last-whole-read / --no-last-whole-read (default on), shared by every
+    command that runs lastal on reads.  The ONE place the option is defined."""
+    p.add_argument(
+        "--last-whole-read", action=argparse.BooleanOptionalAction, default=True,
+        dest="last_whole_read",
+        help="Score the WHOLE read (lastal -T 1; DEFAULT). This is not how LAST's local "
+             "alignment (-T 0) runs by default: that clips read termini to raise the "
+             "alignment score, which hid terminal C>T damage (aligned C>T at read positions "
+             "0-1 was 0%%) and can occasionally produce false positives (minor effect). "
+             "Fillet uses LAST both for the damage-tolerant scoring matrix (nt_adna.train) "
+             "and for forced full-read alignment instead of letting termini drop to improve "
+             "the score. Earlier v1 runs used local alignment and under-measured terminal "
+             "damage. Pass --no-last-whole-read to restore local alignment (e.g. to "
+             "reproduce an earlier run). The mode used is printed in the run log and "
+             "recorded in the run settings (last_whole_read).",
+    )
 
 
 def _add_severity_escalate_arg(p: argparse.ArgumentParser) -> None:
@@ -292,7 +366,10 @@ def add_simulation_args(p: argparse.ArgumentParser) -> None:
              "AFTER the NT index, only for accessions the index couldn't resolve. "
              "Column names are auto-detected case-insensitively (accession/acc/...; "
              "taxid/tax_id/...; species/spp/name/...) -- see "
-             "fillet.simulation.load_ground_truth_manifest.",
+             "fillet.simulation.load_ground_truth_manifest. STRONGLY RECOMMENDED: include "
+             "an explicit 'taxid' column -- it is used in preference to the species name, "
+             "which can fail to resolve (synonyms/renamed taxa). Accessions are matched "
+             "tolerant of version suffixes and the RefSeq NZ_ prefix.",
     )
     p.add_argument(
         "--simulation-min-resolution-fraction", dest="sim_min_resolution_fraction",
@@ -300,6 +377,14 @@ def add_simulation_args(p: argparse.ArgumentParser) -> None:
         help="Minimum fraction of read-header accessions that must resolve to a taxid "
              "before --simulation's ground truth is trusted (default: 0.5). See "
              "'fillet score-simulation --help' for why this exists.",
+    )
+    p.add_argument(
+        "--simulation-strict", dest="sim_strict", action="store_true", default=False,
+        help="Fail (instead of warning) if any reference accession/species in the ground "
+             "truth cannot be resolved to a taxid -- checked up front against the "
+             "ground-truth manifest, and again at scoring time. Without it, unresolved "
+             "accessions are excluded from scoring with a loud WARNING and listed in "
+             "{prefix}.simulation_unresolved_truth.tsv.",
     )
     p.add_argument(
         "--simulation-metadata", dest="sim_metadata_file", default=None, metavar="FILE",
@@ -346,18 +431,24 @@ def add_benchmark_args(p: argparse.ArgumentParser) -> None:
 
 def add_read_ledger_args(p: argparse.ArgumentParser) -> None:
     """--read-ledger and its supporting flags, shared by metagenome/batch/
-    batch-metagenome. See FILLET_READ_FATE_LEDGER_PLAN.md."""
+    batch-metagenome. ON by default (compact tier); --read-ledger off opts out.
+    See FILLET_READ_FATE_LEDGER_PLAN.md."""
     p.add_argument(
-        "--read-ledger", choices=["off", "compact", "full"], default="off",
+        "--read-ledger", choices=["off", "compact", "full"], default="compact",
         dest="read_ledger",
-        help="Write a per-read read-fate ledger (one row per input read, spanning "
+        help="Per-read read-fate ledger (one row per input read, spanning "
              "preprocessing -> screening -> alignment -> hit filtering -> RELIC-LCA -> "
-             "post-classification filters) to {prefix}.read_ledger.csv.gz alongside "
-             "read_fate_report.txt. 'compact' (~59 columns, no raw alignment evidence, "
-             "~4.4GB gz at 50M reads) or 'full' (adds the tree-walk trace and per-hit "
-             "evidence JSON -- ~7x larger gzipped). Default 'off'. Turning this on also "
-             "enables the reads-that-never-aligned population and preprocessing/screening "
-             "per-read tracking that closing that gap needs -- see CHANGELOG.md.",
+             "post-classification filters) written to Analyses/<sample>/"
+             "<sample>.read_ledger.csv.gz alongside read_fate_report.txt. 'compact' "
+             "(DEFAULT: ~64 columns, no raw alignment evidence; a few minutes and <200 MB "
+             "RAM per ~1M reads, ~4.4GB gz at 50M reads), 'full' (adds the tree-walk trace "
+             "and per-hit evidence JSON -- ~7x larger gzipped) or 'off' (explicit opt-out). "
+             "The ledger carries both the RAW taxon (assigned_*) and the FINAL taxon (final_*, "
+             "was_filtered, filter_reason: a taxon removed by a composite-authenticity/"
+             "stacking filter is rolled up to its nearest surviving ancestor, "
+             "final_fate=assigned_rolled_up). Keeping it on (the default) also enables the "
+             "reads-that-never-aligned population and the per-read preprocessing tracking "
+             "(real adapter/dedup drop TSVs, read_origin.tsv) the ledger needs. See CHANGELOG.md.",
     )
     p.add_argument(
         "--read-ledger-format", choices=["csv.gz", "tsv.gz", "csv", "tsv"], default="csv.gz",
@@ -598,6 +689,10 @@ def build_parser() -> argparse.ArgumentParser:
     c.add_argument("--query-fasta", nargs="+", help="Optional FASTA files matching --input; enables read length, query coverage, and embedded sequence inspection.")
     c.add_argument("--acc2taxid", help="Optional accession-to-taxid map for inputs lacking staxids, e.g. LAST blasttab.")
     add_taxonomy_args(c, required=True)
+    # For a stand-alone classify run this flag DECLARES how the input alignments were made
+    # (whole-read lastal -T 1, the default everywhere, or local -T 0 via --no-last-whole-read);
+    # it selects the composite-v2 damage anchor (see _resolve_composite_v2_damage_anchor).
+    _add_last_whole_read_arg(c)
     c.add_argument("--sample-sheet", help="Optional CSV/TSV/XLSX with sample_id and role: sample, negative, positive, environmental.")
     c.add_argument("--regional-taxa", help="Optional CSV/TSV/XLSX regional taxa/prior table keyed by taxid or name "
                                            "(e.g. from 'fillet plausibility'). Rows match by taxid first; a row "
@@ -610,10 +705,10 @@ def build_parser() -> argparse.ArgumentParser:
                         "Matching taxa get a 'user_contaminant' quality flag in all outputs.")
     c.add_argument("--palynology-table", dest="palynology_table", default=None,
                    help="Optional palynology/pollen taxid table (TSV/CSV/XLSX or plain taxid list). "
-                        "Matching taxa get 'pal_support' flag and contribute to authenticity tier.")
+                        "Matching taxa get 'pal_support' flag and contribute to the evidence tier.")
     c.add_argument("--fossil-table", dest="fossil_table", default=None,
                    help="Optional fossil occurrence table (TSV/CSV/XLSX or plain taxid list). "
-                        "Matching taxa get 'fos_support' flag and contribute to authenticity tier.")
+                        "Matching taxa get 'fos_support' flag and contribute to the evidence tier.")
     c.add_argument("--depth-file", dest="depth_file", default=None,
                    help="TSV with columns sample_id and total_reads for RPM normalization. "
                         "If omitted, total reads are inferred from the alignment input.")
@@ -668,10 +763,17 @@ def build_parser() -> argparse.ArgumentParser:
                    help="Skip auto-generating mapDamage-style smile+fragment-length-distribution "
                         "plots for the top authenticated taxa (written by default to "
                         "{prefix}_damage_plots.pdf/.png). See --damage-plots-top-n/--damage-plots-max-tier.")
+    from .export_theme import add_cli_flag as _add_export_theme_flag_c
+    _add_export_theme_flag_c(c)
     c.add_argument("--damage-plots-top-n", type=int, default=20, dest="damage_plots_top_n",
                    metavar="N", help="Number of top taxa to plot (default: 20).")
     c.add_argument("--damage-plots-max-tier", type=int, default=3, dest="damage_plots_max_tier",
                    metavar="TIER", help="Only plot taxa with authenticity_tier <= TIER (default: 3).")
+    _add_output_structure_flags(c)
+    c.add_argument("--no-legacy-final-classifications", action="store_true",
+                   dest="no_legacy_final_classifications",
+                   help="Do not also write the legacy-named {prefix}.final_classifications.tsv copy "
+                        "(kept for one release; the file is {prefix}.FINAL_read_classifications.tsv).")
     c.add_argument("--mini-db", action="store_true", dest="mini_db",
                    help="Enable per-clade mini-DB enrichment during deconvolution. "
                         "Builds a targeted LAST DB for each ambiguous clade and re-aligns reads "
@@ -782,6 +884,7 @@ def build_parser() -> argparse.ArgumentParser:
     a.add_argument("--with-inspection-fields", type=int, default=1, help="1 includes qlen/qcovhsp/slen/qseq/sseq/stitle/btop/sstrand for the viewer.")
     a.add_argument("--last-db-prefix", help="LAST DB prefix; required for --aligner last.")
     a.add_argument("--last-train-file", help="Optional last-train model file.")
+    _add_last_whole_read_arg(a)
     a.add_argument("--last-threads", type=int, help="LAST -P threads; default uses --threads.")
     a.add_argument("--last-m", type=int, default=1000, metavar="N", dest="last_m",
                    help="Max initial seed matches per query position (-m). LAST's own default "
@@ -847,6 +950,7 @@ def build_parser() -> argparse.ArgumentParser:
                    help="Maximum HSPs per read-subject pair (default: 1). BLAST only.")
     w.add_argument("--last-db-prefix", help="LAST DB prefix; required for --aligner last.")
     w.add_argument("--last-train-file", help="Optional last-train model file.")
+    _add_last_whole_read_arg(w)
     w.add_argument("--last-threads", type=int, help="LAST -P threads; default uses --threads.")
     w.add_argument("--last-m", type=int, default=1000, metavar="N", dest="last_m",
                    help="Max initial seed matches per query position (-m). LAST's own default "
@@ -933,6 +1037,8 @@ def build_parser() -> argparse.ArgumentParser:
     pl.add_argument("--log-scale", action="store_true", default=False,
                     help="Use log scale for heatmap colour.")
     pl.add_argument("--dpi", type=int, default=150, help="DPI for PNG output. Default: 150.")
+    from .export_theme import add_cli_flag as _add_export_theme_flag
+    _add_export_theme_flag(pl)
     pl.add_argument("--width", type=float, default=None, help="Figure width in inches.")
     pl.add_argument("--height", type=float, default=None, help="Figure height in inches.")
     pl.add_argument("--climate-file", dest="climate_file", default=None, metavar="CSV",
@@ -1334,6 +1440,7 @@ Example:
     )
 
     met_align = met.add_argument_group("Stage 3: LAST alignment")
+    _add_last_whole_read_arg(met_align)
     met_align.add_argument("--last-train-file", metavar="FILE",
                            help="LAST training file (last-train output) — strongly recommended for aDNA.")
     met_align.add_argument("--last-min-score", type=int, metavar="N", dest="last_min_score",
@@ -1406,6 +1513,7 @@ Example:
                          help="Number of top taxa to plot (default: 20).")
     met_clf.add_argument("--damage-plots-max-tier", type=int, default=3, dest="damage_plots_max_tier", metavar="TIER",
                          help="Only plot taxa with authenticity_tier <= TIER (default: 3).")
+    _add_output_structure_flags(met_clf)
     met_clf.add_argument("--mini-db", action="store_true", dest="mini_db",
                          help="Enable per-clade mini-DB enrichment during deconvolution. "
                               "Recommended for bone samples with high endogenous content. "
@@ -1552,6 +1660,7 @@ Example:
                       help="Number of chunk DBs to build / align in parallel (default: 1).")
     bmet.add_argument("--last-train-file", metavar="FILE", dest="last_train_file",
                       help="LAST training file (last-train output). Default: bundled nt_adna.train.")
+    _add_last_whole_read_arg(bmet)
     bmet.add_argument("--last-m", type=int, default=1000, metavar="N", dest="last_m",
                       help="Max initial matches per query position in LAST (-m). LAST's own "
                            "default is 10; Fillet defaults to 1000 (confirmed on real Phase13 "
@@ -1586,6 +1695,7 @@ Example:
                       help="Number of top taxa to plot per sample (default: 20).")
     bmet.add_argument("--damage-plots-max-tier", type=int, default=3, dest="damage_plots_max_tier", metavar="TIER",
                       help="Only plot taxa with authenticity_tier <= TIER (default: 3).")
+    _add_output_structure_flags(bmet)
     bmet.add_argument("--mini-db", action="store_true", dest="mini_db",
                       help="Enable per-clade mini-DB enrichment during deconvolution (default: off).")
     bmet.add_argument("--max-clade-seqs", type=int, default=5000, dest="max_clade_seqs_per_taxon",
@@ -1926,7 +2036,7 @@ Example:
         help="Write a single, publication-ready per-taxon evidence table.",
         description=(
             "Combines every authenticity-relevant metric Fillet computes (damage, breadth, "
-            "stacking/window metrics, composite authenticity, authenticity tier, blank "
+            "stacking/window metrics, composite authenticity, evidence tier, blank "
             "fraction, ecological/fossil support, fragment-length stats) with per-taxon "
             "read-level aggregates not summarized elsewhere (mean/min/max percent identity, "
             "mean bitscore, mean e-value) into one flat table, suitable for direct use as a "
@@ -1943,6 +2053,30 @@ Example:
                          "same basename).")
     sr.add_argument("--no-xlsx", dest="write_xlsx", action="store_false", default=True,
                     help="Skip writing the Excel workbook even if openpyxl is installed.")
+
+    # ── auth-overview (W62) ───────────────────────────────────────────────────
+    ao = sub.add_parser(
+        "auth-overview",
+        help="Write the authenticity overview PDF (all taxa, by kingdom) for an existing .fillet file.",
+        description=(
+            "Fully editable vector PDF (live text, no raster, white page by default) showing ALL taxa the "
+            "classifier assigned reads to, organised by kingdom: posterior vs reads, damage vs breadth and "
+            "C vs A scatter plots coloured by evidence tier, the largest taxa of each kingdom labelled, a "
+            "combined panel plus one panel per kingdom, and a legend page. Written automatically at the end of "
+            "every run (config [export] auth_overview_pdf = true); use this command for existing files. "
+            "Read-only on the .fillet file: classification outputs are never touched."
+        ),
+    )
+    ao.add_argument("db", metavar="FILLET_DB", help="Path to the .fillet database.")
+    ao.add_argument("--out", "-o", metavar="PDF", default=None,
+                    help="Output PDF (default: <name>_auth_overview.pdf next to the .fillet file).")
+    ao.add_argument("--x-metric", dest="x_metric", default="spoke",
+                    choices=["spoke", "breadth", "bins", "obs-exp", "depth"],
+                    help="x axis of the damage-vs-coverage plots: spoke = the RELIC Coverage spoke (default, as in the "
+                         "GUI); breadth = fraction of bases covered; bins = coarse 200-bin coverage; obs-exp = observed / "
+                         "expected coverage under random placement; depth = mean depth (log). A footnote names the metric.")
+    from .export_theme import add_cli_flag as _add_theme_flag
+    _add_theme_flag(ao)
 
     # ── score-simulation ───────────────────────────────────────────────────────
     ss = sub.add_parser(
@@ -1980,7 +2114,15 @@ Example:
                           "their true taxid and/or species name, for when a simulation's "
                           "original reference accessions are no longer in the current NT "
                           "snapshot. Tried AFTER --nt-index, only for accessions it "
-                          "couldn't resolve. See fillet.simulation.load_ground_truth_manifest.")
+                          "couldn't resolve. Include an explicit 'taxid' column (preferred "
+                          "over the species name, which can fail on synonyms/renamed taxa); "
+                          "accessions match tolerant of version suffixes and the NZ_ prefix. "
+                          "See fillet.simulation.load_ground_truth_manifest.")
+    ss.add_argument("--strict", dest="sim_strict", action="store_true", default=False,
+                     help="Fail if any reference accession/species cannot be resolved to a "
+                          "taxid (checked up front against --manifest, and again at scoring "
+                          "time). Without it, unresolved accessions are excluded with a loud "
+                          "WARNING and listed in {PREFIX}.simulation_unresolved_truth.tsv.")
     add_taxonomy_args(ss, required=True)
     ss.add_argument("--output", "-o", metavar="PREFIX", default=None,
                      help="Output path prefix for {PREFIX}.simulation_reads.tsv / "
@@ -2178,11 +2320,13 @@ are in the LAST database. If you ran in --ref-mode organelles, nuclear assembly
 viability CANNOT be estimated (and is flagged as a limitation in the output).
 To assess nuclear viability, re-run with a nuclear reference database.
 
-Assembly tiers:
-  A — High confidence: reference-mapped assembly viable now
-  B — Partial: worth attempting; partial assembly likely
-  C — Low coverage: pool replicates or lower thresholds
-  D — De novo viable: very high coverage (rare in aDNA; primarily bacteria)
+Assembly tiers (from the EXACT base-level depth of the taxon's primary reference, all direct reads):
+  A — >=80% of the reference sequence covered at >=3x depth
+  B — Partial: >=80% of the reference at >=1x, or >=50% at >=3x (not A)
+  C — Low coverage: >=50% of the reference at >=1x (not A/B)
+  D — Not a candidate: <50% of the reference covered at >=1x
+  ? — coverage not evaluated (fewer than 10 direct reads or no alignment coordinates)
+  (--threshold overrides only affect the legacy read-count estimate, reported as legacy_tier.)
   ⚡ — Competitive: 2+ species in same genus both Tier A/B with high conflict;
        do NOT assemble independently — use competitive mapping first
 
@@ -2226,6 +2370,124 @@ Examples:
     ac.add_argument("--threshold", metavar="KEY=VALUE", action="append", default=[],
                     dest="ac_thresholds",
                     help="Override a threshold, e.g. mito.tier_a_reads=30. Repeatable.")
+
+    # ── add-gui-cache (W59) ───────────────────────────────────────────────────
+    gcp = sub.add_parser(
+        "add-gui-cache",
+        help="Precompute GUI caches (Assembly tab now) for an existing .fillet into a <file>.guicache sidecar.",
+        formatter_class=__import__("argparse").RawDescriptionHelpFormatter,
+        description="""
+Build the precomputed GUI caches for a .fillet written before they existed (or with the
+[export] gui_cache_* switches off). One sequential, rowid-ordered pass over the reads
+computes, per sample x taxon x reference accession: read counts, reference length, bases at
+>=1x/>=3x, breadth, mean depth, longest gap and the A-D readiness grade (same rules as the
+Assembly tab), plus the Damage tab's per-taxon C->T / G->A counts and fragment lengths and the
+Coverage tab's per-reference depth bins and intervals (exact over all reads; any node is a sum
+over its taxa). The result is written to a SIDECAR SQLite file '<file>.guicache' next to the
+original, which the GUI ATTACHes read-only (the original, possibly 10 GB, is never rewritten).
+With --inplace (raw-SQLite files only) the same tables are copied into the .fillet instead,
+in one transaction. The sidecar records which file it was built from; a mismatching sidecar
+is ignored by the GUI. Refuses to run while another process is writing the file.
+
+Examples:
+  fillet add-gui-cache Libraries/LBL-1c.fillet
+  fillet add-gui-cache LBL-1c.fillet --threads 8 --force
+  fillet add-gui-cache LBL-1c.fillet --dry-run
+  fillet add-gui-cache LBL-1c.fillet --check          # cache == live computation on a sample of taxa
+""",
+    )
+    gcp.add_argument("input", metavar="FILE", help=".fillet database.")
+    gcp.add_argument("--only", metavar="NAME", action="append", default=None,
+                     help="Cache to build (repeatable). Registered: assembly (Assembly tab), topn (Alignment tab "
+                          "top-500 rowids per taxon, index-only), damage (Damage tab counts per taxon), coverage "
+                          "(Coverage tab depth bins + intervals per taxon/reference), annotations (gene features "
+                          "parsed from GenBank records already in the annotation cache; no network: use "
+                          "`fillet fetch-annotations` to fetch them). Default: all registered; "
+                          "assembly/damage/coverage share ONE pass over the reads.")
+    gcp.add_argument("--force", action="store_true", help="Rebuild even if a valid cache already exists.")
+    gcp.add_argument("--sample", metavar="SAMPLE_ID", default=None,
+                     help="Only scan this sample's reads (result is marked partial and not used by the GUI).")
+    gcp.add_argument("--threads", type=int, default=1, metavar="N",
+                     help="Concurrent rowid-range scanners (default 1: the scan is NFS/I-O bound, so more threads "
+                          "help little and load a shared host; each thread reuses one read-only connection).")
+    gcp.add_argument("--nice", type=int, default=0, metavar="N",
+                     help="Raise this process's niceness by N (e.g. 19) before scanning; for I/O also prefix the "
+                          "command with `ionice -c3`.")
+    gcp.add_argument("--limit-reads", type=int, default=None, metavar="N", dest="limit_reads",
+                     help="Benchmark only: scan the first N read rows (marked partial, never used by the GUI).")
+    gcp.add_argument("--dry-run", action="store_true", dest="dry_run",
+                     help="Report what would be done (nothing is written).")
+    gcp.add_argument("--inplace", action="store_true",
+                     help="Write the tables into the .fillet itself instead of a sidecar (raw SQLite only).")
+    gcp.add_argument("--out", metavar="PATH", default=None,
+                     help="Sidecar path (default <file>.guicache; the GUI only looks at the default).")
+    gcp.add_argument("--check", action="store_true",
+                     help="Verify the existing cache against an independent live computation on a sample of taxa.")
+    gcp.add_argument("--check-taxa", type=int, default=20, metavar="N", dest="check_taxa",
+                     help="Number of taxa to verify with --check (default 20).")
+
+    # ── fetch-annotations (W65) ───────────────────────────────────────────────
+    fa = sub.add_parser(
+        "fetch-annotations",
+        help="Pre-fetch GenBank annotations (gene tracks) for the reference accessions a .fillet shows.",
+        formatter_class=__import__("argparse").RawDescriptionHelpFormatter,
+        description="""
+Make the gene annotations of the references shown in a .fillet ready before the viewer asks for them.
+The accession list is derived from the file as the viewer shows it (taxa with direct reads; the Assembly /
+Coverage caches when present, else bounded indexed queries - no payload is read). For each accession the
+local sources are tried first (the annotation cache ~/.cache/fillet/annotations, directories / multi-record
+GBFF files given with --local-dir or [annotations] local_dirs), then NCBI efetch (db=nuccore,
+rettype=gbwithparts) in small batches: at most 3 requests/s (10/s with an NCBI API key in the environment
+variable named by --api-key-env), retry with backoff, resumable (cached records are never fetched again),
+atomic writes. Finally the compact 'annotations' GUI cache (gui_annotations in <file>.guicache) is rebuilt
+so the alignment window and Coverage tab use it automatically. Offline or failing network = a summary, never
+an error. Nothing about the reads is sent to NCBI: only accession numbers.
+
+Examples:
+  fillet fetch-annotations Libraries/LBL-1c.fillet --dry-run
+  fillet fetch-annotations Libraries/LBL-1c.fillet --taxa top:50
+  fillet fetch-annotations Libraries/LBL-1c.fillet --offline --local-dir /data/genbank_records
+""",
+    )
+    fa.add_argument("input", metavar="FILE", help=".fillet database.")
+    fa.add_argument("--taxa", default="all-shown", metavar="SPEC",
+                    help="top:N (N busiest taxa), all-shown (default: every taxon with >=10 direct reads) or a text "
+                         "file of taxids and/or accessions.")
+    fa.add_argument("--cache", default=None, metavar="DIR",
+                    help="Annotation cache directory (default ~/.cache/fillet/annotations or $FILLET_ANNOT_CACHE).")
+    fa.add_argument("--local-dir", action="append", default=[], metavar="PATH", dest="local_dirs",
+                    help="Local GenBank directory (<accession>.gb/.gbk/.gbff[.gz]) or multi-record GBFF file; "
+                         "repeatable; searched before the network.")
+    fa.add_argument("--offline", action="store_true", help="Never use the network (local sources + cache only).")
+    fa.add_argument("--max-records", type=int, default=None, metavar="N", dest="max_records",
+                    help="Fetch at most N references (most important first). Default [annotations] max_records (300).")
+    fa.add_argument("--dry-run", action="store_true", dest="dry_run",
+                    help="Print what would be fetched (counts, estimated size); nothing is downloaded or written.")
+    fa.add_argument("--api-key-env", default="NCBI_API_KEY", metavar="VAR", dest="api_key_env",
+                    help="Environment variable holding an NCBI API key (raises the limit to 10 requests/s).")
+    fa.add_argument("--no-table", action="store_true", dest="no_table",
+                    help="Only fill the cache directory; do not (re)build the gui_annotations table.")
+    fa.add_argument("--workers", type=int, default=1, metavar="N", help="Concurrent request workers (1-2; default 1).")
+    fa.add_argument("--config", default=None, help="Config TOML ([annotations] section).")
+
+    # ── make-readme ───────────────────────────────────────────────────────────
+    mr = sub.add_parser(
+        "make-readme",
+        help="(Re)generate 00_README.txt, 00_INDEX.tsv, 00_RUN_INFO.json and per-sample READMEs for a run folder.",
+        description="Describe a finished, interrupted or classify-only run folder: writes 00_README.txt, "
+                    "00_INDEX.tsv, 00_RUN_INFO.json (+ COMMAND.txt if absent) at the run root and "
+                    "Analyses/<sample>/<sample>.README.txt. Only small files are read; results are never modified.",
+    )
+    mr.add_argument("run_dir", help="Run folder (the one containing Analyses/ and Libraries/).")
+    mr.add_argument("--no-sample-readmes", action="store_true", dest="no_sample_readmes",
+                    help="Skip the per-sample README files.")
+    mr.add_argument("--verify", action="store_true",
+                    help="Also write VERIFY.txt (completeness check; exit status 1 if it fails).")
+    mr.add_argument("--migrate-final-names", action="store_true", dest="migrate_final_names",
+                    help="For runs made before the rename: create <s>.FINAL_read_classifications.tsv "
+                         "(ALL-CAPS FINAL_* header) from the old <s>.final_classifications.tsv. Old file kept.")
+    mr.add_argument("--status", default="finished", choices=["finished", "running", "interrupted"],
+                    help="Status label to record (default: finished).")
 
     # ── read-fate ─────────────────────────────────────────────────────────────
     rf = sub.add_parser(
@@ -3038,6 +3300,7 @@ Example run:
     )
 
     bt_align = bt.add_argument_group("Stage 3: LAST alignment")
+    _add_last_whole_read_arg(bt_align)
     bt_align.add_argument("--last-train-file", metavar="FILE",
                           help="LAST training file. Default: bundled nt_adna.train.")
     bt_align.add_argument("--last-m", type=int, default=1000, metavar="N", dest="last_m",
@@ -3129,6 +3392,7 @@ Example run:
                         help="Number of top taxa to plot per sample (default: 20).")
     bt_clf.add_argument("--damage-plots-max-tier", type=int, default=3, dest="damage_plots_max_tier", metavar="TIER",
                         help="Only plot taxa with authenticity_tier <= TIER (default: 3).")
+    _add_output_structure_flags(bt_clf)
     bt_clf.add_argument("--mini-db", action="store_true", dest="mini_db",
                         help="Enable per-clade mini-DB enrichment during deconvolution. "
                              "Recommended for bone samples with high endogenous content. "
@@ -3237,6 +3501,41 @@ def infer_sample_id(path: str) -> str:
     return Path(name).stem
 
 
+def _resolve_composite_v2_damage_anchor(cfg: Dict, args: argparse.Namespace) -> float:
+    """Pick the composite-v2 damage anchor for this run's LAST alignment mode and
+    store it in ``cfg["summary"]["composite_v2_damage_anchor"]`` (the key
+    ``summarize_assignments`` reads). Returns the value applied.
+
+    ``[summary] composite_v2_damage_anchor`` (default 0.10) is the pooled
+    terminal C>T/G>A rate at which the v2 damage term saturates, calibrated on
+    LOCAL alignments (lastal -T 0). Whole-read alignment (lastal -T 1, the
+    default) reports ~4x higher pooled terminal rates, so for a whole-read run
+    ``[summary] composite_v2_damage_anchor_whole_read`` is used instead. Its
+    default is also 0.10 (gate unchanged): a 0.40 whole-read anchor removes the
+    ~+0.09 v2 uplift every above-genus row gets under whole-read alignment, but
+    was measured (four-region benchmark, 2026-11) to act like a uniform ~0.59 v2
+    bar, i.e. less targeted than the high-rank/outside-floor clauses; the knob is
+    kept so the calibration can be chosen per alignment mode. The alignment mode comes from
+    ``args.__last_whole_read__`` (injected by run_metagenome_pipeline(), i.e.
+    every batch/metagenome run) or ``args.last_whole_read`` (a direct
+    ``fillet classify`` invocation that declares how its MAF was made); when
+    neither is set the MAF's origin is unknown and the local-alignment anchor is
+    kept, exactly as before this knob existed.
+    """
+    from .relic_lca import COMPOSITE_V2_DAMAGE_ANCHOR_DEFAULT, COMPOSITE_V2_DAMAGE_ANCHOR_WHOLE_READ_DEFAULT
+    summary = cfg.setdefault("summary", {})
+    local_anchor = float(summary.get("composite_v2_damage_anchor", COMPOSITE_V2_DAMAGE_ANCHOR_DEFAULT) or COMPOSITE_V2_DAMAGE_ANCHOR_DEFAULT)
+    whole = getattr(args, "__last_whole_read__", None)
+    if whole is None:
+        whole = getattr(args, "last_whole_read", None)
+    if whole:
+        anchor = float(summary.get("composite_v2_damage_anchor_whole_read", COMPOSITE_V2_DAMAGE_ANCHOR_WHOLE_READ_DEFAULT) or local_anchor)
+    else:
+        anchor = local_anchor
+    summary["composite_v2_damage_anchor"] = anchor
+    return anchor
+
+
 def _read_depth_file(path: Optional[str]) -> Dict[str, int]:
     """Read a TSV with sample_id and total_reads columns; returns {sample_id: int}."""
     if not path:
@@ -3261,6 +3560,12 @@ def _sample_roles(sheet: Dict[str, Dict[str, str]]) -> Dict[str, str]:
         role = row.get("role") or row.get("type") or row.get("control_type") or row.get("sample_type") or "sample"
         out[sid] = role
     return out
+
+
+def _neg_ids_for_antiquity(sample_roles: Dict[str, str]) -> List[str]:
+    """W79: blank / negative-control sample ids (the Blank ctrl spoke's definition)."""
+    from .authenticity_spokes import negative_samples_from_roles
+    return negative_samples_from_roles(sample_roles)
 
 
 def _load_tax(args: argparse.Namespace) -> Taxonomy:
@@ -3320,6 +3625,36 @@ def _resolve_uniweight_for_classify(args: argparse.Namespace, argv: Sequence[str
     return None, None
 
 
+def _simulation_preflight(args: argparse.Namespace) -> int:
+    """Run-start ground-truth manifest check for ``--simulation`` (before any
+    alignment/classification compute): every manifest accession/species must
+    resolve to a taxid. Prints a loud WARNING for unresolved ones; with
+    ``--simulation-strict`` returns 1 so the caller aborts early. Returns 0
+    otherwise (including when there is no manifest to check or the taxonomy
+    isn't available yet -- the scoring stage still reports unresolved truth)."""
+    if not getattr(args, "simulation", False) or not getattr(args, "sim_manifest", None):
+        return 0
+    from .simulation import UnresolvedTruthError, preflight_ground_truth
+    try:
+        tax = _load_tax(args)
+    except (AttributeError, ValueError, OSError) as exc:
+        print(f"[Fillet] WARNING: --simulation preflight skipped (taxonomy not loadable: {exc})",
+              file=sys.stderr)
+        return 0
+    try:
+        preflight_ground_truth(
+            args.sim_manifest, getattr(args, "sim_nt_index", None), tax,
+            strict=getattr(args, "sim_strict", False),
+        )
+    except UnresolvedTruthError as exc:
+        print(f"Error: --simulation-strict: {exc}", file=sys.stderr)
+        return 1
+    except (FileNotFoundError, ValueError) as exc:
+        print(f"Error: --simulation-ground-truth-manifest: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
 def _run_inline_simulation_scoring(
     args: argparse.Namespace,
     assignments: "List[ReadAssignment]",
@@ -3358,10 +3693,17 @@ def _run_inline_simulation_scoring(
         return None
 
     from .simulation import (
-        ReadScore, iter_dedup_dropped_ids, read_scores_to_rows, score_dedup_dropped_as_tn,
-        score_simulation_from_read_rows, taxon_summaries_to_rows,
+        ReadScore, UNRESOLVED_TRUTH_FIELDS, UnresolvedTruthError, iter_dedup_dropped_ids,
+        read_scores_to_rows, score_dedup_dropped_as_tn, score_simulation_from_read_rows,
+        taxon_summaries_to_rows,
     )
     min_resolution_fraction = getattr(args, "sim_min_resolution_fraction", 0.5)
+    sim_strict = getattr(args, "sim_strict", False)
+    dedup_unresolved: Dict[str, int] = {}
+
+    def _strict_abort(exc: Exception) -> None:
+        print(f"Error: --simulation-strict: {exc}", file=sys.stderr)
+        raise SystemExit(1)
 
     # Row-preserving scoring straight off the in-memory `assignments` list --
     # NOT via a {read_id: ...} dict (see score_simulation_from_read_rows's
@@ -3401,8 +3743,11 @@ def _run_inline_simulation_scoring(
             tn_scores, _n_dropped_rows, _n_dropped_distinct = score_dedup_dropped_as_tn(
                 lambda: iter_dedup_dropped_ids(sim_dedup_dropped_path), tax,
                 sim_nt_index, min_resolution_fraction=min_resolution_fraction,
-                manifest_path=sim_manifest,
+                manifest_path=sim_manifest, strict=sim_strict,
+                unresolved_counts=dedup_unresolved,
             )
+        except UnresolvedTruthError as e:
+            _strict_abort(e)
         except (FileNotFoundError, ValueError) as e:
             print(f"[Fillet] WARNING: --simulation could not incorporate dedup-dropped "
                   f"reads for {args.prefix} (continuing without true-negative "
@@ -3416,7 +3761,10 @@ def _run_inline_simulation_scoring(
             manifest_path=sim_manifest, source_desc=f"{args.prefix} read assignments",
             query_fasta_path=_query_fasta_path,
             extra_scores=tn_scores or None,
+            strict=sim_strict, dedup_unresolved_counts=dedup_unresolved,
         )
+    except UnresolvedTruthError as e:
+        _strict_abort(e)
     except ValueError as e:
         print(f"[Fillet] WARNING: --simulation scoring skipped for {args.prefix}: {e}",
               file=sys.stderr)
@@ -3455,7 +3803,10 @@ def _run_inline_simulation_scoring(
             # dropped-as-duplicate reads never reached classification at all,
             # so there's no raw-vs-final distinction for them.
             extra_scores=tn_scores or None,
+            strict=sim_strict, dedup_unresolved_counts=dedup_unresolved,
         )
+    except UnresolvedTruthError as e:
+        _strict_abort(e)
     except ValueError as e:
         sim_result_final = None
         print(f"[Fillet] WARNING: --simulation final-gated scoring skipped for "
@@ -3483,6 +3834,12 @@ def _run_inline_simulation_scoring(
             f"n_simulated=0, n_input_reads>0.",
         )
     print(f"[Fillet] Wrote: {sim_summary_path} ({len(sim_result.taxon_summaries)} simulated taxa) [raw, pre-filter]")
+    # Always written (header-only when everything resolved) so a clean run is
+    # distinguishable from one that never checked.
+    sim_unresolved_path = outdir / f"{args.prefix}.simulation_unresolved_truth.tsv"
+    write_tsv(sim_unresolved_path, sim_result.unresolved_truth, UNRESOLVED_TRUTH_FIELDS)
+    print(f"[Fillet] Wrote: {sim_unresolved_path} "
+          f"({len(sim_result.unresolved_truth)} unresolved reference accession(s))")
     if sim_result.n_duplicate_id_rows:
         print(
             f"[Fillet] Note: {args.prefix}: {sim_result.n_rows} simulated read(s), "
@@ -3534,7 +3891,23 @@ def _run_inline_simulation_scoring(
     return read_rows, taxon_rows, sim_metadata
 
 
+def _gate_params_for_display(cfg) -> Optional[Dict[str, str]]:
+    """The composite-gate settings of this run (display only: the RELIC chart's
+    gate text in the tooltip/legend), taken from the effective config; None when none are present."""
+    sc = cfg.get("summary", {}) if isinstance(cfg, dict) else {}
+    keys = ("composite_version", "min_composite_authenticity",
+            "min_composite_authenticity_v2", "min_composite_authenticity_v2_leaf")
+    out = {k: str(sc[k]) for k in keys if k in sc}
+    return out or None
+
+
 def cmd_classify(args: argparse.Namespace) -> int:
+    # Direct `fillet classify` only: batch/metagenome callers (which set
+    # analyses_outdir) already ran the preflight once at their own start.
+    if not getattr(args, "analyses_outdir", None):
+        _rc = _simulation_preflight(args)
+        if _rc:
+            return _rc
     outdir = Path(args.outdir)
     outdir.mkdir(parents=True, exist_ok=True)
     # Per-sample outputs -- read_assignments/taxon_summary/filter_removals/
@@ -3581,6 +3954,9 @@ def cmd_classify(args: argparse.Namespace) -> int:
     cfg = load_config(args.config)
     cfg = apply_mode_profile(cfg, getattr(args, "mode", "auto"))
     cfg = apply_config_overrides(cfg, args)
+    # Composite-v2 damage anchor follows the MAF's alignment mode (whole-read
+    # lastal -T 1 vs local -T 0) -- see _resolve_composite_v2_damage_anchor.
+    _composite_v2_anchor_applied = _resolve_composite_v2_damage_anchor(cfg, args)
     tax = _load_tax(args)
     acc2taxid = read_acc2taxid(args.acc2taxid)
     sample_sheet = read_sample_sheet(args.sample_sheet)
@@ -3793,6 +4169,22 @@ def cmd_classify(args: argparse.Namespace) -> int:
         )
         assignments.extend(sample_assignments)
         if args.verbose and not live_display_active:
+            # W77: which damage mode the classifier resolved for this sample, and why (record only).
+            try:
+                from .antiquity_record import describe as _antiq_describe
+                _antiq_rec = getattr(clf, "antiquity_decisions", lambda: {})().get(sid)
+                if _antiq_rec:
+                    _antiq_rec["damage_mode_source"] = (
+                        "per-sample" if getattr(args, "__damage_mode_source__", None) == "per-sample" else "run-wide")
+                    # W79: control flag = sample-sheet role in the Blank ctrl spoke's vocabulary (warning only)
+                    _antiq_rec["is_control"] = sid in set(_neg_ids_for_antiquity(sample_roles))
+                    print(f"[Fillet] {_antiq_describe(sid, _antiq_rec)}", file=sys.stderr)
+                    from .antiquity_record import control_warning as _antiq_cw
+                    _cw = _antiq_cw(sid, _antiq_rec)
+                    if _cw:
+                        print(f"[Fillet] WARNING: {_cw}", file=sys.stderr)
+            except Exception:  # pragma: no cover - never fail a run over a log line
+                pass
             n_assigned = sum(1 for a in sample_assignments if a.assigned_taxid != "0")
             n_em = sum(1 for a in sample_assignments if a.em_refined)
             n_dmg = sum(1 for a in sample_assignments if a.damage_score > 0)
@@ -3906,6 +4298,34 @@ def cmd_classify(args: argparse.Namespace) -> int:
             if not live_display_active:
                 print(f"[Fillet] Wrote: {deconv_path} ({len(deconv_results)} clade(s))")
 
+    # RELIC C/A display scores (v4): fill the display_* fields AFTER all gating, so
+    # nothing downstream of a gate ever reads them. Display only.
+    try:
+        from .authenticity_spokes import (
+            annotate_display_scores as _annotate_display, contexts_for_summaries as _ca_ctxs,
+            negative_samples_from_roles as _neg_from_roles,
+        )
+        _ca_alignment = (
+            getattr(args, "__last_whole_read__", None)
+            if getattr(args, "__last_whole_read__", None) is not None
+            else getattr(args, "last_whole_read", None)
+        )
+        _ca_ctx_map = _ca_ctxs(
+            summaries, alignment_mode=_ca_alignment, udg_treatment=_udg_treatment_override,
+            negative_samples=_neg_from_roles(sample_roles),
+            gate_params=_gate_params_for_display(cfg), regional_provided=bool(regional),
+        )
+        from .evidence_tier import apply_config_to_contexts as _apply_cov_cfg
+        _apply_cov_cfg(_ca_ctx_map, cfg)   # W91: C uses the run's Coverage-adjustment settings
+        _annotate_display(summaries, _ca_ctx_map)
+        # Evidence tier ([authenticity] tier_scheme; display + output selection only): re-applied
+        # here with the run's real alignment mode (summarize_assignments used a best-effort one).
+        from .evidence_tier import annotate_evidence_tiers as _annotate_tiers
+        _annotate_tiers(summaries, config=cfg, negative_samples=_neg_from_roles(sample_roles),
+                        ctx_by_sample=_ca_ctx_map)
+    except Exception as _ca_exc:  # display-only: never fail a run over it
+        print(f"[Fillet] WARNING: RELIC C/A display scores / evidence tiers not computed: {_ca_exc}")
+
     if tracker is not None:
         tracker.start_step("Write reports")
 
@@ -3931,12 +4351,12 @@ def cmd_classify(args: argparse.Namespace) -> int:
     if assignments:
         from .read_fate import final_classification_rows
         final_rows = final_classification_rows(assignments, _filter_removal_log, tax)
-        final_path = analyses_outdir / f"{args.prefix}.final_classifications.tsv"
-        write_tsv(
-            final_path, final_rows,
-            ["read_id", "sample_id", "raw_assigned_taxid", "raw_assigned_name",
-             "raw_assigned_rank", "final_taxid", "final_name", "final_rank",
-             "was_filtered", "filter_reason", "posterior", "entropy", "damage_score"],
+        # <prefix>.FINAL_read_classifications.tsv (ALL-CAPS FINAL_* header) plus,
+        # for one release, the legacy-named copy with the old lower-case header.
+        from .io import write_final_classification_files
+        write_final_classification_files(
+            analyses_outdir, args.prefix, final_rows,
+            legacy_copy=not getattr(args, "no_legacy_final_classifications", False),
         )
     if _plausibility_audit_log:
         plausibility_audit_path = analyses_outdir / f"{args.prefix}.plausibility_audit.tsv"
@@ -3973,15 +4393,18 @@ def cmd_classify(args: argparse.Namespace) -> int:
             # are rebuilt from those folders under a lock -- or once at the end
             # of the batch, when the caller defers it.
             from .report import rebuild_combined_exports, write_sample_exports
-            write_sample_exports(analyses_outdir, sample_ids, summaries, assignments, tax, lock_dir=outdir)
+            write_sample_exports(analyses_outdir, sample_ids, summaries, assignments, tax, lock_dir=outdir,
+                                 filter_removal_log=_filter_removal_log or {}, prefix=args.prefix)
             if not getattr(args, "defer_combined_exports", False):
                 rebuild_combined_exports(outdir, analyses_outdir.parent)
         else:
             write_metamerge_tables(outdir, summaries, sample_ids=sample_ids)
             write_megan_wide(outdir, summaries, sample_ids=sample_ids)
             write_holi_compat(outdir, summaries, taxonomy=tax, sample_ids=sample_ids)
-            write_read2tax(outdir, assignments, sample_ids=sample_ids)
-            write_krona_like(outdir, assignments, tax, sample_ids=sample_ids)
+            write_read2tax(outdir, assignments, sample_ids=sample_ids,
+                           filter_removal_log=_filter_removal_log or {}, taxonomy=tax)
+            write_krona_like(outdir, assignments, tax, sample_ids=sample_ids,
+                             filter_removal_log=_filter_removal_log or {})
     except OSError as exc:
         print(
             f"[Fillet] Warning: could not write the MetaMerge/MEGAN/read2tax export files "
@@ -4028,13 +4451,29 @@ def cmd_classify(args: argparse.Namespace) -> int:
     # the visual design this reproduces natively from Fillet's own alignment evidence).
     if not getattr(args, "no_damage_plots", False):
         from .damage_plots import generate_damage_plots
+        from .authenticity_spokes import negative_samples_from_roles
         dmg_written = generate_damage_plots(
             assignments, summaries, analyses_outdir,
             prefix=args.prefix,
             top_n=getattr(args, "damage_plots_top_n", 20),
             max_tier=getattr(args, "damage_plots_max_tier", 3),
+            # PNG pages duplicate the multi-page PDF: opt-in (--damage-plot-pages).
+            write_png=_env_flag("FILLET_DAMAGE_PLOT_PAGES") or bool(getattr(args, "damage_plot_pages", False)),
             taxonomy=tax,
+            export_theme=getattr(args, "export_theme", "light") or "light",
             ref_mode=getattr(args, "ref_mode", "organelles-prokaryotes"),
+            # Run context for the spoke panel (display only): alignment mode,
+            # UDG treatment, and whether the run contains any blank control.
+            alignment_mode=(
+                getattr(args, "__last_whole_read__", None)
+                if getattr(args, "__last_whole_read__", None) is not None
+                else getattr(args, "last_whole_read", None)
+            ),
+            udg_treatment=_udg_treatment_override,
+            has_negative_control=bool(negative_samples_from_roles(sample_roles)),
+            # The gate thresholds actually in force (tooltip/legend only; not drawn on the face).
+            gate_params=_gate_params_for_display(cfg),
+            regional_provided=bool(regional),
         )
         for _fmt, _paths in dmg_written.items():
             for _path in _paths:
@@ -4044,11 +4483,25 @@ def cmd_classify(args: argparse.Namespace) -> int:
 
     if not args.no_viewer:
         payload = build_viewer_payload(tax, assignments, summaries, max_reads=args.max_viewer_reads)
-        write_viewer_json(payload, analyses_outdir / f"{args.prefix}.viewer.json")
+        # The standalone .viewer.html embeds the payload; the separate .viewer.json
+        # (~120 MB duplicate, read by nothing in Fillet) is opt-in.
+        if _env_flag("FILLET_VIEWER_JSON") or getattr(args, "viewer_json", False):
+            write_viewer_json(payload, analyses_outdir / f"{args.prefix}.viewer.json")
         write_viewer_html(payload, analyses_outdir / f"{args.prefix}.viewer.html")
     if getattr(args, "sqlite_viewer", True):
         sqlite_path = outdir / f"{args.prefix}.fillet"
         _dark_tsv = outdir / "dark_taxids.tsv"
+        # W77: the classifier's per-sample antiquity decision (output only; {} if the classifier has none)
+        try:
+            _antiquity_for_db = {sid: r for sid, r in getattr(clf, "antiquity_decisions", lambda: {})().items()
+                                 if sid in set(sample_ids)} or None
+            _neg_ids_aq = set(_neg_ids_for_antiquity(sample_roles))
+            for _sid_aq, _r in (_antiquity_for_db or {}).items():
+                _r["damage_mode_source"] = (
+                    "per-sample" if getattr(args, "__damage_mode_source__", None) == "per-sample" else "run-wide")
+                _r["is_control"] = _sid_aq in _neg_ids_aq     # W79: warning only
+        except Exception:  # pragma: no cover
+            _antiquity_for_db = None
         _sim_read_rows, _sim_taxon_rows, _sim_metadata = (
             sim_rows_for_db if sim_rows_for_db else (None, None, None)
         )
@@ -4076,9 +4529,45 @@ def cmd_classify(args: argparse.Namespace) -> int:
                             simulation_taxon_rows=_sim_taxon_rows,
                             simulation_metadata=_sim_metadata,
                             nt_db_manifest=_nt_db_manifest,
-                            kraken_db_manifest=_kraken_db_manifest)
+                            kraken_db_manifest=_kraken_db_manifest,
+                            antiquity_decisions=_antiquity_for_db,
+                            gui_cache_assembly=bool((cfg.get("export", {}) or {}).get("gui_cache_assembly", True)
+                                                    if isinstance(cfg, dict) else True),
+                            gui_cache_topn=bool((cfg.get("export", {}) or {}).get("gui_cache_topn", True)
+                                                if isinstance(cfg, dict) else True),
+                            gui_cache_damage=bool((cfg.get("export", {}) or {}).get("gui_cache_damage", True)
+                                                  if isinstance(cfg, dict) else True),
+                            gui_cache_coverage=bool((cfg.get("export", {}) or {}).get("gui_cache_coverage", True)
+                                                    if isinstance(cfg, dict) else True))
         if _plausibility_audit_log:
             write_plausibility_audit(sqlite_path, _plausibility_audit_log)
+        # W62: authenticity overview PDF (all taxa, by kingdom; editable vector, white page). Output only and strictly
+        # after the .fillet is final: it reads the file exactly as the GUI does and never touches a classification
+        # result. [export] auth_overview_pdf = false switches it off; a failure never fails the run.
+        _exp_cfg = (cfg.get("export", {}) or {}) if isinstance(cfg, dict) else {}
+        if bool(_exp_cfg.get("auth_overview_pdf", True)) and not getattr(args, "no_damage_plots", False):
+            try:
+                from .auth_plots import auth_overview_from_fillet
+                _ao_pdf = auth_overview_from_fillet(
+                    str(sqlite_path), str(analyses_outdir / f"{args.prefix}_auth_overview.pdf"),
+                    theme=getattr(args, "export_theme", "light") or "light", title=str(args.prefix))
+                if _ao_pdf:
+                    _written_files.append(_ao_pdf)
+                    if not live_display_active:
+                        print(f"[Fillet] Wrote: {_ao_pdf} (authenticity overview PDF)")
+            except Exception as _ao_exc:      # pragma: no cover - never fail a classification run over a figure
+                print(f"[Fillet] Note: authenticity overview PDF skipped ({_ao_exc})", file=sys.stderr)
+        # W65: pre-fetch the GenBank annotations of the references shown (gene tracks ready for the viewer), strictly
+        # AFTER the .fillet is final; writes only the <file>.guicache sidecar + the annotation cache directory and never
+        # changes a classification result. [annotations] prefetch = auto|true|false; a failure never fails the run.
+        try:
+            from . import annotations_fetch as _af
+            _ast = _af.settings_from_config(cfg)
+            if _af.hook_enabled(_ast):
+                _ares = _af.prefetch_for_fillet(str(sqlite_path), _ast, probe=(_ast.prefetch == "auto"))
+                print(f"[Fillet] {_ares['line']}")
+        except Exception as _af_exc:        # pragma: no cover - never fail a classification run over annotations
+            print(f"[Fillet] Note: annotation prefetch skipped ({_af_exc})", file=sys.stderr)
 
     _written_files.append(str(assign_path))
     _written_files.append(str(summary_path))
@@ -4247,6 +4736,7 @@ def cmd_run_align(args: argparse.Namespace) -> int:
         last_train_file=args.last_train_file,
         last_threads=args.last_threads,
         last_m=getattr(args, 'last_m', None),
+        last_whole_read=bool(getattr(args, 'last_whole_read', True)),
         last_output_format=getattr(args, 'last_output_format', 'tab'),
     )
     return 0
@@ -4561,6 +5051,8 @@ def cmd_batch(args: argparse.Namespace) -> int:
     if (err := _validate_plausibility_inputs(args)) is not None:
         print(f"Error: {err}", file=sys.stderr)
         return 1
+    if _simulation_preflight(args):
+        return 1
 
     # These four are consumed only by _build_shared_db() in batch.py; the
     # --no-shared-db per-sample path never reaches it, so they would be
@@ -4642,6 +5134,7 @@ def cmd_batch(args: argparse.Namespace) -> int:
             return 1
 
     from .batch import run_batch_pipeline
+    _readme_start(args.outdir, args)  # crash-safe: a killed run still has 00_README.txt
     batch_result = run_batch_pipeline(
         metadata_path=args.metadata,
         outdir=args.outdir,
@@ -4688,6 +5181,7 @@ def cmd_batch(args: argparse.Namespace) -> int:
         last_train_file=getattr(args, "last_train_file", None),
         last_min_score=getattr(args, "last_min_score", None),
         last_m=getattr(args, "last_m", None),
+        last_whole_read=bool(getattr(args, "last_whole_read", True)),
         evalue=args.evalue,
         max_target_seqs=args.max_target_seqs,
         chunk_size=args.chunk_size,
@@ -4731,7 +5225,7 @@ def cmd_batch(args: argparse.Namespace) -> int:
         dedup=getattr(args, "dedup", True),
         adapter_check=getattr(args, "adapter_check", True),
         track_dropped_reads=getattr(args, "track_dropped_reads", False),
-        read_ledger=getattr(args, "read_ledger", "off"),
+        read_ledger=getattr(args, "read_ledger", "compact"),
         read_ledger_format=getattr(args, "read_ledger_format", "csv.gz"),
         read_ledger_in_db=getattr(args, "read_ledger_in_db", False),
         preprocess_tool=getattr(args, "preprocess_tool", "auto"),
@@ -4753,6 +5247,7 @@ def cmd_batch(args: argparse.Namespace) -> int:
         write_output_readme(args.outdir)
     except OSError:
         pass  # purely descriptive index file -- never block a real run over it
+    _readme_finish(args.outdir, args)
     # A failed replicate-group merge does not stop the batch, but the run as a
     # whole must not look successful to a script or scheduler.
     if (batch_result or {}).get("merged_group_errors"):
@@ -4767,6 +5262,8 @@ def cmd_metagenome(args: argparse.Namespace) -> int:
 
     for _err in sample_id_errors([args.sample_id], "--sample-id"):
         print(f"Error: {_err}", file=sys.stderr)
+        return 1
+    if _simulation_preflight(args):
         return 1
 
     # Validate input: need exactly one of --query, --fastq-r1, or --bam
@@ -4863,6 +5360,8 @@ def cmd_metagenome(args: argparse.Namespace) -> int:
         print(f"  BLAST dir:  {getattr(args, 'blast_db_dir', None) or 'N/A'}")
         _train = getattr(args, 'last_train_file', None) or "(bundled nt_adna.train)"
         print(f"  LAST train: {_train}")
+        print("  LAST align: " + ("whole-read (lastal -T 1)" if getattr(args, "last_whole_read", True)
+                                  else "local (lastal -T 0)"))
         print(f"  Threads:    {args.threads}")
         print()
         try:
@@ -4894,6 +5393,7 @@ def cmd_metagenome(args: argparse.Namespace) -> int:
         "two_color_chemistry": poly_g,
     }
 
+    _readme_start(args.outdir, args)  # crash-safe: a killed run still has 00_README.txt
     run_pipeline(
         [sample],
         outdir=args.outdir,
@@ -4910,7 +5410,7 @@ def cmd_metagenome(args: argparse.Namespace) -> int:
         dedup=getattr(args, "dedup", True),
         adapter_check=getattr(args, "adapter_check", True),
         track_dropped_reads=getattr(args, "track_dropped_reads", False),
-        read_ledger=getattr(args, "read_ledger", "off"),
+        read_ledger=getattr(args, "read_ledger", "compact"),
         read_ledger_format=getattr(args, "read_ledger_format", "csv.gz"),
         read_ledger_in_db=getattr(args, "read_ledger_in_db", False),
         kraken_db=getattr(args, "kraken_db", None),
@@ -4930,6 +5430,7 @@ def cmd_metagenome(args: argparse.Namespace) -> int:
         last_train_file=getattr(args, "last_train_file", None),
         last_min_score=getattr(args, "last_min_score", None),
         last_m=getattr(args, "last_m", None),
+        last_whole_read=bool(getattr(args, "last_whole_read", True)),
         evalue=args.evalue,
         max_target_seqs=args.max_target_seqs,
         max_hsps=getattr(args, "max_hsps", 1),
@@ -4999,6 +5500,7 @@ def cmd_metagenome(args: argparse.Namespace) -> int:
         write_output_readme(args.outdir)
     except OSError:
         pass  # purely descriptive index file -- never block a real run over it
+    _readme_finish(args.outdir, args)
     return 0
 
 
@@ -5050,6 +5552,7 @@ def cmd_workflow(args: argparse.Namespace) -> int:
         last_train_file=args.last_train_file,
         last_threads=args.last_threads,
         last_m=getattr(args, 'last_m', None),
+        last_whole_read=bool(getattr(args, 'last_whole_read', True)),
         last_output_format=last_fmt,
     )
     if args.aligner == 'last' and last_fmt == 'tab' and not args.acc2taxid:
@@ -5192,7 +5695,7 @@ def cmd_plot(args: argparse.Namespace) -> int:
         print(f"Unknown plot type: {plot_type}", file=sys.stderr)
         return 1
 
-    save_figure(fig, args.out, dpi=args.dpi)
+    save_figure(fig, args.out, dpi=args.dpi, export_theme=getattr(args, "export_theme", "light"))
     print(f"Saved {args.plot_type} plot to {args.out}")
     return 0
 
@@ -5223,6 +5726,9 @@ def cmd_batch_metagenome(args: argparse.Namespace) -> int:
     """Run batch metagenomics pipeline: shared DB per sample group."""
     import csv
     from .metagenome import run_batch_metagenome_pipeline
+
+    if _simulation_preflight(args):
+        return 1
 
     # Parse sample sheet TSV
     samples = []
@@ -5256,6 +5762,15 @@ def cmd_batch_metagenome(args: argparse.Namespace) -> int:
         for _err in _sid_errors:
             print(f"Error: {_err}", file=sys.stderr)
         return 1
+    # W77: a per-sample damage_mode column (it is one of the per-sample LCA override columns) must be a real mode;
+    # an unknown value would otherwise silently disable the damage-aware path for that sample.
+    from .batchmeta import damage_mode_error
+    _dm_errors = [e for e in (damage_mode_error((s.get("_lca_overrides") or {}).get("damage_mode"), s["sample_id"])
+                              for s in samples) if e]
+    if _dm_errors:
+        for _err in _dm_errors:
+            print(f"Error: {_err}", file=sys.stderr)
+        return 1
 
     groups = {}
     for s in samples:
@@ -5279,6 +5794,8 @@ def cmd_batch_metagenome(args: argparse.Namespace) -> int:
         "suppress_unclassified_nodes": getattr(args, "suppress_unclassified_nodes", False),
         "cross_clade_graduated_off": getattr(args, "cross_clade_graduated_off", False),
     }
+    for _od in {s["outdir"] for s in samples if s.get("outdir")}:
+        _readme_start(_od, args)  # crash-safe: a killed run still has 00_README.txt
     run_batch_metagenome_pipeline(
         samples,
         shared_db_outdir=args.shared_db_dir,
@@ -5299,6 +5816,7 @@ def cmd_batch_metagenome(args: argparse.Namespace) -> int:
         parallel_chunks=getattr(args, "parallel_chunks", 1),
         last_train_file=getattr(args, "last_train_file", None),
         last_m=getattr(args, "last_m", None),
+        last_whole_read=bool(getattr(args, "last_whole_read", True)),
         last_min_score=getattr(args, "last_min_score", None),
         evalue=args.evalue,
         max_target_seqs=args.max_target_seqs,
@@ -5338,7 +5856,7 @@ def cmd_batch_metagenome(args: argparse.Namespace) -> int:
         uniqueness_index=getattr(args, "uniqueness_index", None),
         no_uniweight=getattr(args, "no_uniweight", False),
         track_dropped_reads=getattr(args, "track_dropped_reads", False),
-        read_ledger=getattr(args, "read_ledger", "off"),
+        read_ledger=getattr(args, "read_ledger", "compact"),
         read_ledger_format=getattr(args, "read_ledger_format", "csv.gz"),
         read_ledger_in_db=getattr(args, "read_ledger_in_db", False),
         yes=getattr(args, "yes", True),
@@ -5359,6 +5877,7 @@ def cmd_batch_metagenome(args: argparse.Namespace) -> int:
             write_output_readme(_outdir)
         except OSError:
             pass  # purely descriptive index file -- never block a real run over it
+        _readme_finish(_outdir, args)
     return 0
 
 
@@ -5662,6 +6181,23 @@ def cmd_plausibility(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_auth_overview(args: argparse.Namespace) -> int:
+    """Write the authenticity overview PDF (W62) for an existing .fillet file (read-only on the file)."""
+    from .auth_plots import auth_overview_from_fillet
+    db_path = Path(args.db)
+    if not db_path.exists():
+        print(f"Error: {db_path} not found.", file=sys.stderr)
+        return 1
+    out = auth_overview_from_fillet(str(db_path), getattr(args, "out", None),
+                                    theme=getattr(args, "export_theme", "light") or "light",
+                                    x_metric=getattr(args, "x_metric", "spoke") or "spoke")
+    if out is None:
+        print(f"Warning: no taxa with reads in {db_path}; nothing written.", file=sys.stderr)
+        return 0
+    print(f"[Fillet] Wrote: {out} (authenticity overview PDF)")
+    return 0
+
+
 def cmd_supplementary_report(args: argparse.Namespace) -> int:
     """Write a publication-ready per-taxon supplementary table from an existing .fillet file."""
     from .supplementary_report import (
@@ -5717,7 +6253,8 @@ def cmd_supplementary_report(args: argparse.Namespace) -> int:
 def cmd_score_simulation(args: argparse.Namespace) -> int:
     """Grade an existing run's classification calls against ART/gargammel simulation ground truth."""
     from .simulation import (
-        ReadScore, iter_dedup_dropped_ids, iter_fillet_db_read_pairs, iter_read_assignment_pairs,
+        ReadScore, UNRESOLVED_TRUTH_FIELDS, UnresolvedTruthError, iter_dedup_dropped_ids,
+        iter_fillet_db_read_pairs, iter_read_assignment_pairs, preflight_ground_truth,
         read_scores_to_rows, score_dedup_dropped_as_tn, score_simulation_from_read_rows,
         taxon_summaries_to_rows,
     )
@@ -5770,6 +6307,16 @@ def cmd_score_simulation(args: argparse.Namespace) -> int:
         # Loaded before ground-truth resolution so it can be passed in for the
         # manifest's species-name fallback tier.
         taxonomy = _load_tax(args)
+        sim_strict = getattr(args, "sim_strict", False)
+
+        # Preflight: every manifest accession/species must resolve (fail early
+        # in --strict mode, loud WARNING otherwise), before any scoring work.
+        if sim_manifest:
+            try:
+                preflight_ground_truth(sim_manifest, args.sim_nt_index, taxonomy, strict=sim_strict)
+            except (FileNotFoundError, ValueError) as e:
+                print(f"Error: --manifest: {e}", file=sys.stderr)
+                return 1
 
         query_fasta_path = getattr(args, "sim_query_fasta", None)
 
@@ -5780,13 +6327,15 @@ def cmd_score_simulation(args: argparse.Namespace) -> int:
         # score_simulation_from_read_rows's own extra_scores/query_fasta_path
         # machinery sees the true-negative population from the start.
         tn_scores: List["ReadScore"] = []
+        dedup_unresolved: Dict[str, int] = {}
         dedup_dropped_path = getattr(args, "sim_dedup_dropped_file", None)
         if dedup_dropped_path:
             try:
                 tn_scores, _n_dropped_rows, _n_dropped_distinct = score_dedup_dropped_as_tn(
                     lambda: iter_dedup_dropped_ids(dedup_dropped_path), taxonomy,
                     args.sim_nt_index, min_resolution_fraction=args.sim_min_resolution_fraction,
-                    manifest_path=sim_manifest,
+                    manifest_path=sim_manifest, strict=sim_strict,
+                    unresolved_counts=dedup_unresolved,
                 )
             except (FileNotFoundError, ValueError) as e:
                 print(f"Error: --dedup-dropped-file: {e}", file=sys.stderr)
@@ -5799,8 +6348,9 @@ def cmd_score_simulation(args: argparse.Namespace) -> int:
                 manifest_path=sim_manifest, source_desc=str(input_path),
                 query_fasta_path=query_fasta_path,
                 extra_scores=tn_scores or None,
+                strict=sim_strict, dedup_unresolved_counts=dedup_unresolved,
             )
-        except ValueError as e:
+        except ValueError as e:  # includes UnresolvedTruthError (strict)
             print(f"Error: {e}", file=sys.stderr)
             return 1
 
@@ -5818,6 +6368,10 @@ def cmd_score_simulation(args: argparse.Namespace) -> int:
         taxon_rows = taxon_summaries_to_rows(result.taxon_summaries)
         write_tsv(reads_path, read_rows, reads_fields)
         write_tsv(summary_path, taxon_rows, summary_fields)
+        unresolved_path = Path(f"{out_prefix}.simulation_unresolved_truth.tsv")
+        write_tsv(unresolved_path, result.unresolved_truth, UNRESOLVED_TRUTH_FIELDS)
+        print(f"[Fillet] Wrote: {unresolved_path} "
+              f"({len(result.unresolved_truth)} unresolved reference accession(s))")
 
         print(f"[Fillet] Wrote: {reads_path} ({result.n_scored_reads} reads)")
         print(f"[Fillet] Wrote: {summary_path} ({len(result.taxon_summaries)} simulated taxa)")
@@ -6558,6 +7112,151 @@ def cmd_assembly_candidates(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_add_gui_cache(args: argparse.Namespace) -> int:
+    """Build / check the precomputed GUI caches of a .fillet (see gui_cache.py)."""
+    from . import gui_cache as gc
+
+    path = Path(args.input)
+    if not path.is_file():
+        print(f"Error: file not found: {path}", file=sys.stderr)
+        return 1
+    names = args.only or list(gc.REGISTRY)
+    unknown = [n for n in names if n not in gc.REGISTRY]
+    if unknown:
+        print(f"Error: unknown cache(s) {unknown}; registered: {sorted(gc.REGISTRY)}", file=sys.stderr)
+        return 2
+    rc = 0
+    if args.check:
+        for n in names:
+            res = gc.REGISTRY[n].check(str(path), n_taxa=args.check_taxa, sample=args.sample)
+            if res["ok"]:
+                print(f"[add-gui-cache] {n}: OK -- cache == live computation on {res['checked']} taxa")
+            else:
+                st = res.get("state", {})
+                # the annotations cache is optional (it needs GenBank records fetched separately): its absence is
+                # only an error when it was asked for explicitly
+                if not (n == "annotations" and not args.only and res["checked"] == 0):
+                    rc = 1
+                if res["checked"] == 0:
+                    print(f"[add-gui-cache] {n}: no valid cache to check ({st.get('state')}: {st.get('reason')})")
+                else:
+                    print(f"[add-gui-cache] {n}: MISMATCH on {len(res['mismatches'])} of {res['checked']} taxa")
+                    for m in res["mismatches"][:20]:
+                        print(f"    {m}")
+        return rc
+
+    last = {"t": 0.0}
+    is_tty = sys.stderr.isatty()
+
+    def progress(done: int, total: int, note: str) -> None:
+        now = time.time()
+        if done < total and now - last["t"] < (0.2 if is_tty else 10.0):
+            return
+        last["t"] = now
+        pct = 100.0 * done / max(1, total)
+        bar = "#" * int(pct / 4) + "-" * (25 - int(pct / 4))
+        end = "\r" if is_tty else "\n"
+        print(f"[add-gui-cache] {note}: [{bar}] {pct:5.1f}% ({done:,}/{total:,})", end=end, file=sys.stderr, flush=True)
+
+    if getattr(args, "nice", 0):
+        try:
+            os.nice(int(args.nice))
+        except OSError:
+            pass
+    opts = gc.BuildOptions(sample=args.sample, threads=max(1, args.threads), limit_reads=args.limit_reads,
+                           force=args.force, dry_run=args.dry_run, inplace=args.inplace, out=args.out)
+    import threading
+    cancel = threading.Event()
+    try:
+        # W63: every payload-fed cache that is still missing is produced by ONE sequential pass (each payload decoded
+        # once); topn is index-only and runs separately.
+        reports = gc.build_caches(str(path), names, opts, progress, cancel)
+    except KeyboardInterrupt:
+        cancel.set()
+        print("\n[add-gui-cache] interrupted (nothing was modified)", file=sys.stderr)
+        return 130
+    for rep in reports:
+        if is_tty and rep.status == "built":
+            print(file=sys.stderr)
+        print(f"[add-gui-cache] {rep.cache}: {rep.status}: {rep.message}"
+              + (f" -> {rep.out_path} ({rep.seconds:.1f}s, {rep.reads_scanned:,} read rows scanned)"
+                 if rep.status == "built" else ""))
+        if rep.status in ("error", "refused"):
+            rc = 1
+    return rc
+
+
+def cmd_fetch_annotations(args: argparse.Namespace) -> int:
+    """Pre-fetch GenBank annotations for a .fillet's references and (re)build its annotations cache (W65)."""
+    from . import annotations_fetch as af
+
+    path = Path(args.input)
+    if not path.is_file():
+        print(f"Error: file not found: {path}", file=sys.stderr)
+        return 1
+    try:
+        mode, taxa_arg = af.parse_taxa_arg(args.taxa)
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+    try:
+        cfg = load_config(args.config) if args.config else None
+    except Exception:
+        cfg = None
+    st = af.settings_from_config(cfg)
+    if args.cache:
+        st.cache_dir = args.cache
+    st.local_dirs = list(st.local_dirs) + list(args.local_dirs or [])
+    if args.max_records is not None:
+        st.max_records = int(args.max_records)
+    st.api_key_env = args.api_key_env
+    is_tty = sys.stderr.isatty()
+
+    def progress(done: int, total: int, note: str) -> None:
+        print(f"[fetch-annotations] {note}: {done}/{total}", end="\r" if is_tty else "\n", file=sys.stderr, flush=True)
+
+    res = af.prefetch_for_fillet(str(path), st, mode=mode, taxa_arg=taxa_arg, offline=bool(args.offline),
+                                 dry_run=bool(args.dry_run), workers=max(1, min(2, int(args.workers))),
+                                 build_table=not args.no_table, probe=False, progress=progress)
+    if is_tty:
+        print(file=sys.stderr)
+    summ = res["summary"]
+    print(f"[fetch-annotations] references from: {res['source']}")
+    print(f"[fetch-annotations] {res['line']}")
+    for e in summ.errors[:5]:
+        print(f"[fetch-annotations]   note: {e}", file=sys.stderr)
+    return 0
+
+
+def cmd_make_readme(args: argparse.Namespace) -> int:
+    """(Re)generate the run-level README/INDEX/RUN_INFO for an existing run folder."""
+    from . import runinfo
+    run_dir = Path(args.run_dir)
+    if not run_dir.is_dir():
+        print(f"Error: {run_dir} is not a directory", file=sys.stderr)
+        return 1
+    if getattr(args, "migrate_final_names", False):
+        for p in runinfo.migrate_final_names(run_dir):
+            print(f"[Fillet] Wrote: {p}")
+    written = runinfo.write_run_readme(
+        # argv=None: sys.argv here is make-readme itself, not the run's command; any
+        # previously recorded command (00_RUN_INFO.json) is preserved.
+        run_dir, argv=None, status=getattr(args, "status", "finished"),
+        per_sample=not getattr(args, "no_sample_readmes", False),
+    )
+    for p in written:
+        print(f"[Fillet] Wrote: {p}")
+    if not written:
+        print("Error: could not write any README files (read-only folder?)", file=sys.stderr)
+        return 1
+    if getattr(args, "verify", False):
+        vp = runinfo.write_verify(run_dir)
+        print(f"[Fillet] Wrote: {vp}")
+        ok, _bad, _n = runinfo.verify_run(run_dir)
+        return 0 if ok else 1
+    return 0
+
+
 def cmd_read_fate(args: argparse.Namespace) -> int:
     """Report read fate funnel for one or more samples."""
     from .read_fate import (
@@ -7148,8 +7847,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         return cmd_build_palaeo_db(args)
     if args.cmd == "assembly-candidates":
         return cmd_assembly_candidates(args)
+    if args.cmd == "add-gui-cache":
+        return cmd_add_gui_cache(args)
+    if args.cmd == "fetch-annotations":
+        return cmd_fetch_annotations(args)
     if args.cmd == "read-fate":
         return cmd_read_fate(args)
+    if args.cmd == "make-readme":
+        return cmd_make_readme(args)
     if args.cmd == "compress":
         return cmd_compress(args)
     if args.cmd == "decompress":
@@ -7158,6 +7863,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return cmd_export_unassigned(args)
     if args.cmd == "supplementary-report":
         return cmd_supplementary_report(args)
+    if args.cmd == "auth-overview":
+        return cmd_auth_overview(args)
     if args.cmd == "score-simulation":
         return cmd_score_simulation(args)
     if args.cmd == "bait-eval":

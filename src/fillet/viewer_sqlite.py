@@ -74,6 +74,14 @@ def _j(x: object) -> str:
     return json.dumps(x, ensure_ascii=False, separators=(",", ":"))
 
 
+def _nan_to_none(v: object) -> Optional[float]:
+    try:
+        x = float(v)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return None
+    return None if x != x else x
+
+
 def _float_or_none(v: object) -> Optional[float]:
     try:
         return float(v)  # type: ignore[arg-type]
@@ -517,8 +525,25 @@ def write_viewer_sqlite(
     simulation_metadata: Optional[Dict[str, str]] = None,
     nt_db_manifest: Optional[Dict] = None,
     kraken_db_manifest: Optional[Dict] = None,
+    antiquity_decisions: Optional[Dict[str, Dict]] = None,
+    gui_cache_assembly: bool = True,
+    gui_cache_topn: bool = True,
+    gui_cache_damage: bool = True,
+    gui_cache_coverage: bool = True,
 ) -> None:
     """Write an SQLite-backed Fillet viewer database.
+
+    gui_cache_damage / gui_cache_coverage (W63, config ``[export] gui_cache_damage`` / ``gui_cache_coverage``): also
+    write ``gui_damage_taxon`` (per sample x taxon additive C->T / G->A counts at positions 1-25 + fragment-length
+    histogram) and ``gui_cov_ref`` + ``gui_cov_taxon`` (per sample x taxon x reference depth bins and packed
+    intervals), accumulated in the read loop below from the hits it already decodes (no second decode).
+
+    gui_cache_assembly (W59, config ``[export] gui_cache_assembly``): also write the display-only
+    ``assembly_candidates`` + ``gui_cache_meta`` tables (see gui_cache.py) from the in-memory hits,
+    in the same transaction.  Output-only: no classification column, summary or gate is read from or
+    changed by it; a failure to build it is reported and the export continues without it.
+    gui_cache_topn (config ``[export] gui_cache_topn``): also write ``gui_topn_reads`` (per sample x taxon
+    top-500 read rowids by posterior) so the Alignment tab fetches only 500 reads by rowid.
 
     The DB stores the full taxonomy skeleton required for supported nodes, per-sample
     taxon metrics, and all read/alignment evidence. The HTML viewer served by
@@ -709,7 +734,25 @@ def write_viewer_sqlite(
         meta_rows.append(("versions_json", _j(_vers)))
     except Exception:
         pass
+    # W77: per-sample antiquity decision (which damage mode the classifier resolved, how, and the probe
+    # numbers). Descriptive only: stored as a meta JSON + pipeline_params('classify', 'antiquity.<sample>.<field>')
+    # rows; nothing in classification or the summaries reads it.  (sample_meta is deliberately not used: the
+    # community panel treats every extra_json key there as a sample-metadata variable.)
+    if antiquity_decisions:
+        try:
+            from . import antiquity_record as _aq
+            meta_rows.append((_aq.META_KEY, _aq.dumps(antiquity_decisions)))
+        except Exception:
+            antiquity_decisions = None
     cur.executemany("INSERT INTO meta(key,value) VALUES(?,?)", meta_rows)
+    if antiquity_decisions:
+        try:
+            cur.executemany(
+                "INSERT OR REPLACE INTO pipeline_params(stage, param_key, param_value) VALUES('classify',?,?)",
+                list(_aq.to_param_rows(antiquity_decisions).items()),
+            )
+        except Exception:
+            pass
 
     supported: Set[str] = set()
     for s in summaries:
@@ -765,6 +808,16 @@ def write_viewer_sqlite(
             "depth_ratio": getattr(s, "depth_ratio", 0.0),
             "gini_occupied": getattr(s, "gini_occupied", 0.0),
             "coverage_terms_available": bool(getattr(s, "coverage_terms_available", False)),
+            "coarse_terms_available": bool(getattr(s, "coarse_terms_available", False)),
+            "coarse_breadth_200": getattr(s, "coarse_breadth_200", 0.0),
+            "coarse_expected_200": getattr(s, "coarse_expected_200", 0.0),
+            "coarse_max_gap_200": getattr(s, "coarse_max_gap_200", 0.0),
+            "coarse_n_reads": getattr(s, "coarse_n_reads", 0),
+            # Exact primary-reference coverage fractions for the assembly tier (display only;
+            # -1 = not computed, i.e. older run or relic_lca without W12_relic_lca_patch)
+            "coarse_cov_ge1": getattr(s, "coarse_cov_ge1", -1.0),
+            "coarse_cov_ge3": getattr(s, "coarse_cov_ge3", -1.0),
+            "coarse_ref_len": getattr(s, "coarse_ref_len", 0),
             "effective_ref_length": getattr(s, "effective_ref_length", 0),
             "non_stack_reads": getattr(s, "non_stack_reads", 0),
             "stack_excluded_breadth": getattr(s, "stack_excluded_breadth", 0.0),
@@ -776,6 +829,13 @@ def write_viewer_sqlite(
             "max_damage_score": s.max_damage_score,
             "terminus_ct_5p": getattr(s, "terminus_ct_5p", 0.0),
             "terminus_ga_3p": getattr(s, "terminus_ga_3p", 0.0),
+            # Display-only fields for the RELIC spider (authenticity_spokes): terminal
+            # observation counts, interior (background) rates, mean aligned length.
+            "terminus_ct_n": getattr(s, "terminus_ct_n", 0),
+            "terminus_ga_n": getattr(s, "terminus_ga_n", 0),
+            "interior_ct_rate": getattr(s, "interior_ct_rate", 0.0),
+            "interior_ga_rate": getattr(s, "interior_ga_rate", 0.0),
+            "mean_aligned_len": getattr(s, "mean_aligned_len", 0.0),
             "mean_pident": getattr(s, "mean_pident", 0.0),
             "mean_qcov": getattr(s, "mean_qcov", 0.0),
             "mean_entropy": getattr(s, "mean_entropy", 0.0),
@@ -839,17 +899,58 @@ def write_viewer_sqlite(
             # RELIC-LCA holistic-fix Cluster 4, GUI parity -- see
             # TaxonSummary.unranked_effective_rank's own docstring.
             "unranked_effective_rank": getattr(s, "unranked_effective_rank", "") or "",
+            # RELIC C/A redesign (v4) display-only fields, LAST. NaN is stored as null
+            # (= "not computed / N/A"); payload() never pools the display_* keys (the GUI
+            # recomputes C/A from the pooled inputs).
+            "eco_checked": bool(getattr(s, "eco_checked", False)),
+            "display_relic_C": _nan_to_none(getattr(s, "display_relic_C", None)),
+            "display_relic_A": _nan_to_none(getattr(s, "display_relic_A", None)),
+            "display_relic_A_basis": str(getattr(s, "display_relic_A_basis", "") or ""),
+            "display_relic_A_damage_state": str(getattr(s, "display_relic_A_damage_state", "") or ""),
+            "display_relic_CA": _nan_to_none(getattr(s, "display_relic_CA", None)),
+            "display_eco_context": str(getattr(s, "display_eco_context", "") or ""),
+            # Evidence-tier scheme fields (W11, appended LAST; display only). Legacy files lack
+            # them: payload() then falls back to the stored n_support_lines (see there).
+            "tier_scheme": str(getattr(s, "tier_scheme", "") or ""),
+            "tier_lines_met": int(getattr(s, "tier_lines_met", -1)),
+            "tier_lines_assessable": int(getattr(s, "tier_lines_assessable", -1)),
+            "tier_lines_detail": str(getattr(s, "tier_lines_detail", "") or ""),
+            "authenticity_tier_legacy": int(getattr(s, "authenticity_tier_legacy", -1)),
         }
         cur.execute(
             "INSERT OR REPLACE INTO summary(taxid,sample_id,metrics_json,flags) VALUES(?,?,?,?)",
             (s.taxid, s.sample_id, _j(metrics), s.flags),
         )
 
+    # W63: accumulators for the damage / coverage caches, fed from the hits this loop decodes anyway.  A failure only
+    # drops that accumulator (reported below); it can never affect the rows written here.
+    _gc_acc: Dict[str, object] = {}
+    try:
+        from .gui_cache import CoverageAccumulator, DamageAccumulator
+        if gui_cache_damage:
+            _gc_acc["damage"] = DamageAccumulator()
+        if gui_cache_coverage:
+            _gc_acc["coverage"] = CoverageAccumulator()
+    except Exception:
+        _gc_acc = {}
+
     for i, a in enumerate(assignments, start=1):
         try:
             hits = json.loads(a.alignment_evidence_json or "[]")
         except Exception:
             hits = []
+        if _gc_acc and a.assigned_taxid and a.assigned_taxid != "0":
+            try:
+                if "damage" in _gc_acc:
+                    _gc_acc["damage"].add(str(a.sample_id), str(a.assigned_taxid), hits, a.read_len, a.read_sequence)
+                if "coverage" in _gc_acc:
+                    _gc_acc["coverage"].add(str(a.sample_id), str(a.assigned_taxid), a.best_subject_id,
+                                            a.best_hit_name, a.best_sstart, a.best_send, a.best_slen, a.posterior)
+            except Exception as _exc:
+                import sys as _sys
+                print(f"[Fillet] WARNING: GUI cache accumulation failed ({type(_exc).__name__}: {_exc}); "
+                      f"damage/coverage caches skipped.", file=_sys.stderr)
+                _gc_acc = {}
         payload = {
             "read_id": a.read_id,
             "sample_id": a.sample_id,
@@ -998,6 +1099,21 @@ def write_viewer_sqlite(
     _vbc["by_sample"] = _vbc_by_sample
     cur.execute("INSERT OR REPLACE INTO meta(key,value) VALUES(?,?)",
                 ("virtual_branch_counts", _j(_vbc)))
+
+    _gc_which = [n for n, on in (("assembly", gui_cache_assembly), ("topn", gui_cache_topn),
+                                 ("damage", gui_cache_damage), ("coverage", gui_cache_coverage)) if on]
+    if _gc_which:
+        # W59/W63: precomputed GUI caches (same transaction, one SAVEPOINT each; display only).
+        try:
+            from .gui_cache import build_gui_caches_from_assignments
+            _gc_res = build_gui_caches_from_assignments(con, assignments, _gc_which, _gc_acc)
+        except Exception as _exc:
+            _gc_res = {n: f"{type(_exc).__name__}: {_exc}" for n in _gc_which}
+        for _n, _r in _gc_res.items():
+            if isinstance(_r, str):
+                import sys as _sys
+                print(f"[Fillet] WARNING: GUI cache '{_n}' not written ({_r}); the panel will compute lazily "
+                      f"(or run `fillet add-gui-cache`).", file=_sys.stderr)
 
     con.commit()
     con.close()
@@ -1402,6 +1518,16 @@ class ViewerDB:
             return {}
         return parsed if isinstance(parsed, dict) else {}
 
+    def antiquity_decisions(self) -> Dict[str, Dict]:
+        """Per-sample antiquity decision recorded by the classifier (W77): ``{sample_id: {"mode": "ancient"|
+        "modern", "method": ..., "probe_mean": ..., ...}}``; {} for a .fillet written before W77. Purely
+        descriptive -- never affects classification."""
+        from .antiquity_record import META_KEY, loads
+        try:
+            return loads(self.meta().get(META_KEY))
+        except Exception:
+            return {}
+
     def reference_db_manifests(self) -> Dict[str, Dict]:
         """Build-provenance manifests for the reference DB(s) used to produce
         this .fillet file's classifications (Manifest Phase 2), keyed
@@ -1791,7 +1917,8 @@ class ViewerDB:
     # weakest sample is the more conservative summary) so these numbers
     # agree with what the Taxon Details panel shows elsewhere in the GUI.
     _TAXON_METRICS_FIELDS: Dict[str, str] = {
-        "hard_reads": "sum", "best_reference_breadth": "max", "mean_damage_score": "max",
+        # W23: mean_damage_score is a hard_reads-weighted mean (as payload() now pools it), not a max.
+        "hard_reads": "sum", "best_reference_breadth": "max", "mean_damage_score": "weighted_mean",
         # terminus_ct_5p: "weighted_mean", NOT "max" (beacon-fix follow-up B-3).
         # terminus_ct_5p is itself already a pooled Sigma(count)/Sigma(denom) rate
         # WITHIN one sample (see relic_lca.py's DamageEvidence/cum_ct_count/
@@ -1817,6 +1944,7 @@ class ViewerDB:
     # style). Falls back to an unweighted mean if every row's weight is 0/absent.
     _TAXON_METRICS_WEIGHT_FIELD: Dict[str, str] = {
         "terminus_ct_5p": "hard_reads",
+        "mean_damage_score": "hard_reads",
     }
     # Per-field "no data at all" fallback -- defaults to 0.0 (the generic
     # "nothing observed" value) EXCEPT where a field's own "no data" meaning
@@ -2120,6 +2248,7 @@ class ViewerDB:
                       "mean_reference_breadth", "top_locus_fraction",
                       "mean_damage_score", "max_damage_score", "stack_concentration",
                       "estimated_damage_rate", "mean_windows_per_ref", "composite_authenticity",
+                      "composite_authenticity_v2",
                       "max_per_ref_ses", "barcode_fraction", "coverage_gini",
                       "stack_excess_score", "stack_excluded_breadth",
                       "direct_conflicted_fraction", "frac_reads_24_30bp", "median_frag_len",
@@ -2129,9 +2258,15 @@ class ViewerDB:
                 m[k] = max(float(m.get(k) or 0), float(metrics.get(k) or 0))
             # Bool "supported/flagged if true in ANY sample" fields.
             for k in ["eco_support", "pal_support", "fos_support", "windows_capped",
-                      "short_fragment_only", "eco_implausibility_flag", "organelle_gap_flag"]:
+                      "short_fragment_only", "eco_implausibility_flag", "organelle_gap_flag",
+                      "eco_checked"]:
                 if metrics.get(k):
                     m[k] = True
+            # eco_checked is tri-state for display: True (checked in any sample), False (the
+            # key is present but never True: plausibility did not check this taxon) and
+            # ABSENT (legacy file; not recorded).
+            if "eco_checked" in metrics:
+                m["eco_checked"] = bool(m.get("eco_checked")) or bool(metrics.get("eco_checked"))
             for k in ("plausibility_category", "plausibility_review"):
                 if metrics.get(k) and not m.get(k):
                     m[k] = metrics[k]
@@ -2159,15 +2294,15 @@ class ViewerDB:
                 m["organelle_gap_weight"] = (
                     float(org_w) if cur_org_w is None else min(float(cur_org_w), float(org_w))
                 )
-            # n_support_lines: relic_lca.py defines this as
-            # sum([eco_support, pal_support, fos_support]) (0-3) for a SINGLE
-            # sample -- it must be re-derived from THIS aggregate's own
-            # eco/pal/fos_support values, not summed independently across
-            # samples (which could exceed the field's natural 0-3 domain and
-            # disagree with the aggregated booleans sitting right next to it).
-            m["n_support_lines"] = sum([
-                bool(m.get("eco_support")), bool(m.get("pal_support")), bool(m.get("fos_support")),
-            ])
+            # n_support_lines / tier_lines_*: the number of evidence lines met by a taxon is a
+            # per-sample count (legacy scheme: 0-7; c5: met of the lines ASSESSABLE for the
+            # taxon, tier_lines_assessable). It used to be re-derived here as the 0-3
+            # eco/pal/fos count, which disagreed with the count relic_lca stores (all lines)
+            # and with the tier. Merged-node rule (W11): the lines travel WITH the
+            # worst-tier sample, exactly like authenticity_badge below, so "n/N lines" always
+            # describes the same sample that sets the displayed tier (ties: the sample with
+            # fewer lines met). They are set in the tier block below; default here.
+            m.setdefault("n_support_lines", 0)
             # First non-empty fossil-evidence text wins (informational only).
             fos_ev = metrics.get("fos_evidence_text")
             if fos_ev and not m.get("fos_evidence_text"):
@@ -2196,9 +2331,29 @@ class ViewerDB:
             tier = metrics.get("authenticity_tier")
             if tier is not None and not metrics.get("is_negative_control"):
                 cur_tier = m.get("authenticity_tier")
-                if cur_tier is None or tier_rank(int(tier)) > tier_rank(int(cur_tier)):
+                # lines met / assessable of THIS sample (older files: the stored legacy count of 7)
+                _met = metrics.get("tier_lines_met")
+                _ass = metrics.get("tier_lines_assessable")
+                if _met is None or int(_met) < 0:
+                    _met = int(metrics.get("n_support_lines", 0) or 0)
+                    _ass = 7
+                    _scheme = metrics.get("tier_scheme") or "legacy"
+                else:
+                    _ass = int(_ass if _ass is not None and int(_ass) >= 0 else 7)
+                    _scheme = metrics.get("tier_scheme") or "legacy"
+                _worse = (cur_tier is None or tier_rank(int(tier)) > tier_rank(int(cur_tier))
+                          or (tier_rank(int(tier)) == tier_rank(int(cur_tier))
+                              and int(_met) < int(m.get("tier_lines_met", 10 ** 6))))
+                if _worse:
                     m["authenticity_tier"] = int(tier)
                     m["authenticity_badge"] = metrics.get("authenticity_badge") or ""
+                    m["n_support_lines"] = int(_met)
+                    m["tier_lines_met"] = int(_met)
+                    m["tier_lines_assessable"] = int(_ass)
+                    m["tier_scheme"] = str(_scheme)
+                    m["tier_lines_detail"] = metrics.get("tier_lines_detail") or ""
+                    m["authenticity_tier_legacy"] = int(metrics.get("authenticity_tier_legacy", -1))
+                    m["tier_sample_id"] = str(sid)
             # Soft-call LCA annotation (top_child_name/top_child_fraction): a linked
             # pair like authenticity_tier/badge above -- take whichever SAMPLE shows
             # the single most dominant child (highest fraction), not an independent
@@ -2243,6 +2398,25 @@ class ViewerDB:
             for f in str(r["flags"] or "").split(";"):
                 if f:
                     flags.setdefault(tid, set()).add(f)
+        # Display-only spider inputs (RELIC chart; no gate reads them): pooled
+        # across samples by the ONE shared helper, so the GUI node equals the PDF
+        # row for a single-sample file and a count-weighted pool for a merged one
+        # (terminal counts summed, rates n-weighted, coverage flags + geometry
+        # from the primary sample -- NOT max-reduced, which mixed samples and
+        # dropped coverage_terms_available/coarse_terms_available entirely).
+        # W23: mean_damage_score is pooled by the same helper (hard_reads-weighted), overriding
+        # the cross-sample max kept above for the other damage-family fields.
+        from .authenticity_spokes import pool_sample_metrics as _pool_display
+        for _tid, _m in by_tax.items():
+            _bs = _m.get("by_sample")
+            if _bs:
+                _m.update(_pool_display(_bs))
+                # The spoke code reads the taxon's rank from the metrics dict (the
+                # Robustness entropy ceiling, the gate text); a TaxonSummary row
+                # carries it, the payload node only had it one level up.
+                _rk = (taxa.get(_tid) or {}).get("rank")
+                if _rk and not _m.get("rank"):
+                    _m["rank"] = _rk
         # Attach --simulation grading to each taxon's metrics dict, the
         # same way every other cross-sample aggregate field above already gets
         # attached -- tree_graphics.py's colour-by-simulation-truth mode and any
@@ -2543,7 +2717,7 @@ class ViewerDB:
                     the selected node has thousands of descendants (avoids huge
                     multi-chunk queries that are slow to sort on large DBs).
         """
-        samples = self._normalize_sample_arg(sample)
+        samples = self._collapse_full_selection(self._normalize_sample_arg(sample))
 
         # Route virtual-branch taxids (prefixed with __) to their own SQL logic
         taxid_list = list(taxids)
@@ -2567,6 +2741,12 @@ class ViewerDB:
         if not wanted:
             return []
         wanted_list = list(wanted)
+        # W59: precomputed per-taxon top-500 lists -> fetch only the winning reads by rowid.  Same rows as
+        # the live query except at posterior ties (see gui_cache.TopnAccumulator); any problem -> live path.
+        if ordered and limit is not None and 0 < int(limit) <= 500:
+            cached = self._reads_from_topn(wanted_list, samples, int(limit))
+            if cached is not None:
+                return cached
         # SQLite SQLITE_LIMIT_VARIABLE_NUMBER defaults to 999; chunk IN clause to stay safe.
         _CHUNK = 990
         all_rows: list = []
@@ -2589,6 +2769,112 @@ class ViewerDB:
             result.sort(key=lambda r: (-(r.get("posterior") or 0), -(r.get("read_len") or 0)))
         return result[:limit] if limit is not None else result
 
+    def gui_cache_handle(self):
+        """Per-file view of the precomputed GUI caches (in-file tables or the ``<file>.guicache`` sidecar)."""
+        h = getattr(self, "_gc_handle", None)
+        if h is None:
+            from .gui_cache import CacheHandle
+            h = self._gc_handle = CacheHandle(self.con, self.path)
+        return h
+
+    def _reads_from_topn(self, taxids: List[str], samples: "str | List[str]", limit: int
+                         ) -> Optional[List[Dict[str, object]]]:
+        """reads(ordered=True, limit<=500) answered from the ``topn`` cache, or None (use the live query)."""
+        try:
+            from .gui_cache import topn_reads
+            with self._lock:
+                h = self.gui_cache_handle()
+                if not h.has("topn"):
+                    return None
+                rids = topn_reads(self.con, h.schema("topn"), taxids, samples, limit)
+                rows: list = []
+                for i in range(0, len(rids), 500):
+                    part = rids[i:i + 500]
+                    ph = ",".join("?" for _ in part)
+                    rows.extend(self.con.execute(
+                        f"SELECT rowid, payload_json FROM read_assignment WHERE rowid IN ({ph})", part).fetchall())
+            if len(rows) != len(rids):
+                return None          # cache points at rowids that no longer exist: ignore it
+            pos = {rid: i for i, rid in enumerate(rids)}
+            rows.sort(key=lambda r: pos[r[0]])
+            result = [json.loads(r[1]) for r in rows]
+            result.sort(key=lambda r: (-(r.get("posterior") or 0), -(r.get("read_len") or 0)))
+            return result[:limit]
+        except Exception:
+            return None
+
+    def _node_taxids(self, taxids: Iterable[str]) -> Optional[List[str]]:
+        """The union of ``taxids`` and all their descendants (None when a virtual-branch id is among them: the
+        precomputed caches only know real taxa)."""
+        wanted: Set[str] = set()
+        for t in taxids:
+            if str(t).startswith("__"):
+                return None
+            wanted.update(self.descendants(str(t), include_self=True))
+        return sorted(wanted)
+
+    def damage_cache_patterns(self, taxids: Iterable[str], samples: Optional[List[str]],
+                              n_pos: int, fld_min: int, fld_max: int):
+        """Damage-panel groups for a node from the precomputed ``damage`` cache (exact, all reads), or None (use the
+        live path: no/stale/partial cache, virtual node, other parameters, any error).  W63."""
+        try:
+            wanted = self._node_taxids(taxids)
+            if not wanted:
+                return None
+            from .gui_cache import damage_patterns
+            with self._lock:
+                h = self.gui_cache_handle()
+                if not h.has("damage"):
+                    return None
+                return damage_patterns(self.con, h.schema("damage"), wanted, samples, n_pos, fld_min, fld_max)
+        except Exception:
+            return None
+
+    def coverage_cache_view(self, taxids: Iterable[str], samples: Optional[List[str]]):
+        """Coverage-tab default view for a node from the precomputed ``coverage`` cache (exact, all reads), or None
+        (use the live path).  W63."""
+        try:
+            wanted = self._node_taxids(taxids)
+            if not wanted:
+                return None
+            from .gui_cache import coverage_view
+            with self._lock:
+                h = self.gui_cache_handle()
+                if not h.has("coverage"):
+                    return None
+                return coverage_view(self.con, h.schema("coverage"), wanted, samples)
+        except Exception:
+            return None
+
+    def annotation_provider(self):
+        """W65: gene annotations for this file: the precomputed ``annotations`` table (``gui_annotations``) first, the
+        GenBank cache directory second (the manual 'Fetch annotations' path).  Never touches the network."""
+        p = getattr(self, "_annot_provider", None)
+        if p is None:
+            from .annotations_fetch import layered_provider_for
+            p = self._annot_provider = layered_provider_for(self)
+        return p
+
+    def count_reads(self, taxids: Iterable[str], descendants: bool = True) -> int:
+        """Reads assigned under *taxids* (+ descendants), ALL samples: an index-only COUNT on the
+        ``assigned_taxid`` index, so it is cheap even on a multi-GB file (W56: used to size "Load entire node").
+        An upper bound when the panel is restricted to a subset of samples."""
+        wanted: Set[str] = set()
+        for t in taxids:
+            if descendants:
+                wanted.update(self.descendants(str(t), include_self=True))
+            else:
+                wanted.add(str(t))
+        lst = [t for t in wanted if not str(t).startswith("__")]
+        total = 0
+        for i in range(0, len(lst), 990):
+            part = lst[i:i + 990]
+            ph = ",".join("?" for _ in part)
+            with self._lock:
+                total += int(self.con.execute(
+                    f"SELECT count(*) FROM read_assignment WHERE assigned_taxid IN ({ph})", part).fetchone()[0])
+        return total
+
     @staticmethod
     def _normalize_sample_arg(sample: "str | Iterable[str]") -> "str | List[str]":
         """"__ALL__"/a bare sample_id string pass through unchanged; any other
@@ -2607,14 +2893,46 @@ class ViewerDB:
         """Append a sample_id filter to *sql*/*params* for either a single
         sample or a list of samples (IN clause) -- shared by reads()'s main
         query and _reads_virtual()."""
+        # W59 (P0-0): the sample column is wrapped in a unary plus so SQLite can NOT pick
+        # idx_read_sample for it.  With `assigned_taxid IN (...) AND sample_id IN (?)` the planner chose the
+        # sample index, i.e. a full-table walk in rowid order testing the taxid on every row (a 10 GB file:
+        # minutes, the bottom panels "never completed").  `+sample_id` keeps the filter but makes the taxid
+        # index (idx_read_taxid / idx_read_taxid_post) the access path.  Same result set.
         if isinstance(sample, list):
             if not sample:
                 return sql + " AND 0", params  # explicit empty selection -> no rows, ever
             ph = ",".join("?" for _ in sample)
-            return sql + f" AND sample_id IN ({ph})", params + list(sample)
+            return sql + f" AND +sample_id IN ({ph})", params + list(sample)
         if sample and sample != "__ALL__":
-            return sql + " AND sample_id=?", params + [sample]
+            return sql + " AND +sample_id=?", params + [sample]
         return sql, params
+
+    def _all_sample_ids(self) -> Optional[Set[str]]:
+        """Every sample id of this file as recorded at export (meta 'samples'); None when not recorded."""
+        cached = getattr(self, "_all_samples_cache", False)
+        if cached is not False:
+            return cached
+        out: Optional[Set[str]] = None
+        try:
+            with self._lock:
+                r = self.con.execute("SELECT value FROM meta WHERE key='samples'").fetchone()
+            if r:
+                val = json.loads(r[0])
+                if isinstance(val, list):
+                    out = {str(s) for s in val}
+        except Exception:
+            out = None
+        self._all_samples_cache = out
+        return out
+
+    def _collapse_full_selection(self, samples: "str | List[str]") -> "str | List[str]":
+        """When the selection names every sample of the file, drop the sample filter altogether ("__ALL__":
+        identical result set, one less predicate; W59 P0-0)."""
+        if isinstance(samples, list) and samples:
+            allv = self._all_sample_ids()
+            if allv and set(map(str, samples)) >= allv:
+                return "__ALL__"
+        return samples
 
     def _reads_virtual(
         self, vtid: str, sample: "str | List[str]", limit: int

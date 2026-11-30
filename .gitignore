@@ -31,6 +31,8 @@ ENV/
 *.fillet
 *.fltmerge
 *.fltcomp
+# ...except the tiny real-data test fixture used by the alignment-window tests
+!tests/data/alnview_real_extract.fillet
 *.viewer.sqlite
 *.last.maf
 *.last.maf.gz
@@ -92,6 +94,9 @@ docs/PAPER_SUPPLEMENT.md
 
 # Internal-only, not for public repo
 CLAUDE.md
+
+# Generated at build time by tools/write_build_info.py (records the release commit); never commit
+src/fillet/_build_info.json
 
 # tools/build_palaeo_db.py ETL scratch caches — local, rebuildable, not source
 .neotoma_cache/

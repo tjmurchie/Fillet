@@ -5,6 +5,11 @@ RELIC-LCA holistic-fix engagement, "Cluster 3 — LAST terminal-trimming" fix. S
 ``/tmp/cluster3_last_trimming_review_fable.md`` (Fable, adversarial review) for the full
 investigation this module implements Option 1 of.
 
+SCOPE: the problem below exists only under LOCAL alignment. Fillet's default is whole-read
+alignment (``lastal -T 1``), which does not clip read termini, so this recovery is opt-in
+(off by default) and relevant only for ``--no-last-whole-read`` (``-T 0``) runs. All
+magnitudes in this module were measured on local alignments.
+
 THE PROBLEM (settled, not re-derived here): LAST's local alignment (``-T 0``) combined
 with Fillet's own ``nt_adna.train`` scoring matrix makes it near-impossible for the
 FIRST 1-3 aligned positions of a hit to contain a mismatch -- a structural property of
@@ -25,8 +30,8 @@ reconstruct the clipped columns post-hoc from information already available --
 
 ...and feed the RECOVERED (extended) qseq/sseq into damage-ASSESSMENT functions only
 (``compute_read_damage``, ``_terminal_and_interior_counts``, ``compute_damage_pattern``,
-and their downstream reporting consumers). Production alignment (``lastal -T 0``,
-``nt_adna.train``) and every classification/scoring/candidate-selection code path's OWN
+and their downstream reporting consumers). Production alignment (``lastal -T 1`` whole-read by default,
+or ``-T 0`` local with ``--no-last-whole-read``; ``nt_adna.train``) and every classification/scoring/candidate-selection code path's OWN
 LOGIC are completely untouched by this module (verified independently by two adversarial
 reviews at the AST/function-body level) -- the alignment used to decide `assigned_taxid`
 never changes, and neither does the candidate-widening/damage-corrected-pident mechanism's

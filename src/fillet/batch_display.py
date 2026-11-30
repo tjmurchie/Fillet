@@ -1825,6 +1825,7 @@ def print_batch_header(
     n_complete: int,
     n_screened: int,
     last_train_file: Any = None,
+    last_whole_read: bool = True,
     # Phase 1 settings
     min_length: int = 24,
     dedup: bool = True,
@@ -1880,6 +1881,8 @@ def print_batch_header(
         _kv("LAST train file", str(last_train_file))
     else:
         _kv("LAST train file", "built-in aDNA model")
+    _kv("LAST alignment", "whole-read (lastal -T 1)" if last_whole_read
+        else "local (lastal -T 0; --no-last-whole-read)")
     _kv("Plausibility TSV", str(regional_taxa) if regional_taxa else "— not used")
     _kv("Fossil table TSV", str(fossil_table) if fossil_table else "— not used")
     _kv("Config TOML", str(config) if config else "— using defaults")
@@ -2100,7 +2103,8 @@ def print_lca_settings(config_path: Optional[str],
                        uniqueness_index: Any,
                        no_uniweight: bool,
                        blast_db_dir: Any = None,
-                       lca_overrides: Optional[Dict[str, Any]] = None) -> None:
+                       lca_overrides: Optional[Dict[str, Any]] = None,
+                       last_whole_read: bool = True) -> None:
     """Print a summary of RELIC-LCA classification settings before Phase 2.
 
     Every row added/edited below must follow two design rules:
@@ -2204,6 +2208,9 @@ def print_lca_settings(config_path: Optional[str],
 
     if last_train_file:
         print(f"  {'LAST train file':<48}  {last_train_file}")
+    print(f"  {'LAST alignment':<48}  "
+          + ("whole-read (lastal -T 1)" if last_whole_read
+             else "local (lastal -T 0; --no-last-whole-read)"))
 
     # ── Hit filters ───────────────────────────────────────────────────────────
     print()
