@@ -6227,6 +6227,19 @@ class FilletMainWindow(QMainWindow):
         fm.addAction(self._act_save_proj)
 
         fm.addSeparator()
+        act_wizard = QAction("&New analysis (launch wizard)…", self)
+        act_wizard.setShortcut(QKeySequence("Ctrl+Shift+N"))
+        act_wizard.setToolTip("Set up and start a run with the launch wizard")
+        act_wizard.triggered.connect(lambda: self.open_launch_wizard())
+        fm.addAction(act_wizard)
+        self._act_new_analysis = act_wizard
+
+        act_profile = QAction("Open run &profile…", self)
+        act_profile.setToolTip("Open a saved run profile (fillet_run.toml) in the launch wizard")
+        act_profile.triggered.connect(self.open_run_profile)
+        fm.addAction(act_profile)
+        self._act_open_run_profile = act_profile
+
         act_run = QAction("Classi&fy…", self)
         act_run.setShortcut(QKeySequence("Ctrl+R"))
         act_run.triggered.connect(self.run_analysis_dialog)
@@ -6454,6 +6467,11 @@ class FilletMainWindow(QMainWindow):
         # same slot.
         self._act_analyze.triggered.connect(lambda: self._switch_view("analyze"))
         am.addAction(self._act_analyze)
+
+        self._act_legacy_run = QAction("Legacy run dialog…", self)
+        self._act_legacy_run.setToolTip("The earlier single-sample run dialog")
+        self._act_legacy_run.triggered.connect(self.run_analysis_dialog)
+        am.addAction(self._act_legacy_run)
 
         am.addSeparator()
 
@@ -6697,7 +6715,8 @@ class FilletMainWindow(QMainWindow):
         tb.addWidget(btn_open)
 
         btn_run = QPushButton("Run…")
-        btn_run.clicked.connect(self.run_analysis_dialog)
+        btn_run.clicked.connect(lambda: self.open_launch_wizard())
+        self._btn_run = btn_run
         btn_run.setFixedHeight(26)
         tb.addWidget(btn_run)
 
@@ -10368,6 +10387,37 @@ class FilletMainWindow(QMainWindow):
         dlg = RunAnalysisDialog(self)
         dlg.exec()
 
+    def open_launch_wizard(self, profile_path: Optional[str] = None):
+        """Open the launch wizard (one window; an open one is raised). Returns the window, or None when it cannot start."""
+        wizard = getattr(self, "_launch_wizard", None)
+        if wizard is None or not wizard.isVisible():
+            if wizard is not None:
+                wizard.deleteLater()        # a closed wizard is dropped, so instances do not accumulate
+                self._launch_wizard = None
+            try:
+                from .launch_wizard.window import FilletLaunchWizard
+                wizard = FilletLaunchWizard(parent=self)
+            except Exception as exc:    # noqa: BLE001 - a wizard problem must not break the main window
+                QMessageBox.warning(self, "Launch wizard", "The launch wizard could not be opened:\n%s" % exc)
+                return None
+            wizard.setWindowModality(Qt.WindowModality.NonModal)
+            wizard.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, False)
+            wizard.open_results_handler = self.open_db
+            self._launch_wizard = wizard
+            wizard.show()
+            if profile_path:
+                wizard.open_profile(profile_path)
+        elif profile_path:
+            wizard.open_profile(profile_path)
+        wizard.raise_()
+        wizard.activateWindow()
+        return wizard
+
+    def open_run_profile(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(self, "Open run profile", "", "Run profiles (*.toml);;All files (*)")
+        if path:
+            self.open_launch_wizard(path)
+
     def reclassify_subtree_dialog(self, taxids: List[str], taxon_name: str) -> None:
         # ReclassifySubtreeDialog has never worked (confirmed via the codebase
         # audit, 2026-07-10): it never uses the taxids/subtree it's given, and
@@ -11040,6 +11090,16 @@ tr:hover{{background:{_css['panel']}}}
             pass
 
     def closeEvent(self, event) -> None:
+        # An open launch wizard is asked first (its own unsaved-changes and stop-the-run questions); if it refuses, stay open.
+        wizard = getattr(self, "_launch_wizard", None)
+        try:
+            if wizard is not None and wizard.isVisible():
+                wizard.reject()
+                if wizard.isVisible():
+                    event.ignore()
+                    return
+        except RuntimeError:        # the wizard was already deleted
+            pass
         self._settings.setValue("mainWindow/geometry", self.saveGeometry())
         self._settings.setValue("mainWindow/state", self.saveState(3))
         self._save_toolbar_settings()

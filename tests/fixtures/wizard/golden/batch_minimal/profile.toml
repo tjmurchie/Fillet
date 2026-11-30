@@ -1,0 +1,24 @@
+# Fillet run profile. Open it with `fillet wizard <this file>` or run it with `fillet run --profile <this file>`.
+# Only settings that differ from Fillet's defaults are listed. Comments added by hand are not kept when the wizard saves; use `description` for notes.
+
+[profile]
+spec_version = "1.0"
+name = "minimal"
+workflow = "batch"
+created = 2026-11-11T12:00:00
+modified = 2026-11-11T12:00:00
+
+[inputs]
+metadata = "/work/fillet_runs/minimal/batch_metadata.tsv"
+
+[databases]
+blast-db-dir = "/work/fillet_runs/nt"
+kraken-db = "/work/fillet_runs/kraken"
+names = "/work/fillet_runs/tax/names.dmp"
+nodes = "/work/fillet_runs/tax/nodes.dmp"
+
+[outputs]
+outdir = "/work/fillet_runs/minimal/out"
+
+[launch]
+python = "/opt/fillet/bin/python"

@@ -1,0 +1,15 @@
+/opt/fillet/bin/python \
+  -m fillet.cli metagenome \
+  --fastq-r1 /work/fillet_runs/reads/sampleA_R1.fastq.gz \
+  --fastq-r2 /work/fillet_runs/reads/sampleA_R2.fastq.gz \
+  --sample-id sampleA \
+  --blast-db-dir /work/fillet_runs/nt \
+  --config /work/fillet_runs/files/sampleA.config.toml \
+  --kraken-db /work/fillet_runs/kraken \
+  --names /work/fillet_runs/tax/names.dmp \
+  --nodes /work/fillet_runs/tax/nodes.dmp \
+  --min-kraken-unique-kmers 75 \
+  --no-uniqweight \
+  --threads "${FILLET_THREADS}" \
+  --yes \
+  --outdir /work/fillet_runs/sampleA

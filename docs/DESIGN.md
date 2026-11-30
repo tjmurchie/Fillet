@@ -39,7 +39,7 @@ For each read:
    - genus soft-cap: both TP and sister-FP species within `genus_soft_cap_tbf_fraction` (default 0.80) of genus-best bitscore survive (prevents premature LCA escalation)
    - `max_hits_per_genus=1` (default): taken alone would collapse multi-species genera to the best hit, but at default settings the soft-cap rule above re-admits every other same-genus hit that already survived candidate filtering (a mathematical tautology at its default fraction -- see FILLET_MANUAL.md section 8.5), so no real collapse happens in practice
    - cross-clade graduated penalty (`cross_clade_graduated=True`): ≤family=1.0, ≤order=0.60, ≤class=0.25, ≤phylum=0.08, >phylum=0.02
-   - query coverage, percent identity, alignment length
+   - query coverage, percent identity, alignment length (each raised to a default exponent: bitscore 1.0, query coverage 0.85, identity 0.65, alignment length 0.30, read length 0.20)
    - regional/ecological prior weight
    - reference-quality weight
    - uniqueness weight (UniqWeight): down-weights hits to low-complexity/highly-conserved reference windows
@@ -47,7 +47,7 @@ For each read:
 5. Aggregate hit scores to every ancestor in the NCBI taxonomy via BFS.
 6. Descend from root: step into the best child only when it has sufficient posterior support AND sufficient margin over competing children.
 7. Stop at the deepest stable node — this is the RELIC-LCA assignment.
-8. (Optional) EM refinement: after classifying all reads in a sample, redistribute fractional read weights across competing taxa and re-classify. Converges in 1–3 iterations.
+8. EM refinement (one pass by default, `em_iterations = 1`): after classifying all reads in a sample, re-score ambiguous reads (posterior below 0.80) using the sample's own taxon support as a prior.
 
 ---
 
@@ -160,7 +160,7 @@ There is no stored `assembly_candidates` table — assembly readiness is compute
 **Virtual unclassified branch.** `__unclassified__` synthetic root with 5 children:
 - `__no_hits__` — no alignments passing quality filters
 - `__em_demoted__` — reassigned to unclassified by EM
-- `__lca_broad__` — LCA too broad (above `--max-rank-cap`)
+- `__lca_broad__` — LCA too broad (resolved only to a domain or the root, or above `--max-assignment-rank-level` when that is set)
 - `__rank_capped__` — capped at rank ceiling
 - `__contaminants__` — user-marked contaminants
 

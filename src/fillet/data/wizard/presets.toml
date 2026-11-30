@@ -1,0 +1,23 @@
+# Presets fill option values; they never change a default. The wizard shows what a preset would change
+# before it applies it. `options` maps catalogue option ids to values; `reset_all` clears every override first.
+# `source` is a pointer for maintainers and is not shown.
+
+[[preset]]
+id = "v1-validated-defaults"
+label = "Validated defaults (recommended)"
+level = "common"
+reset_all = true
+options = {}
+summary = "Clears every change and uses the shipped defaults, which are the validated configuration."
+evidence = "The shipped defaults are the configuration behind every validation figure in the manual's section 15.6, measured on simulated data. They put false positives ahead of recall."
+source = "FILLET_MANUAL.md 15.6 (Result tables; Benchmark configuration adopted as the default)."
+
+[[preset]]
+id = "benchmark-run-simulation"
+label = "Benchmark run (simulated data)"
+level = "expert"
+reset_all = false
+options = { "track-dropped-reads" = true, "benchmark" = true, "stop-on-error" = true, "yes" = true, "per-sample-plausibility" = false }
+summary = "Records dropped reads and resource use, stops at the first failure, skips the confirmation prompt, and uses one regional table instead of per-sample plausibility."
+evidence = "These are the accounting and run-control options used for benchmark runs on simulated data. They do not change classification settings. Set the regional table on the Plausibility page after applying the preset."
+source = "Design document 5.7; the option set of the benchmark launch script."

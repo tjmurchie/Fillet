@@ -1,0 +1,206 @@
+# Terms used in the wizard that the manual's glossary does not define. Plain language, one or two sentences each.
+# The embedded manual shows these together with the manual's own glossary.
+
+[[term]]
+term = "Run profile"
+definition = "A small text file that records every choice made in the wizard for one run. You can reopen it in the wizard or run it from the command line with fillet run."
+
+[[term]]
+term = "Launch script"
+definition = "A shell script the wizard writes next to the run profile. It starts the run with exactly the saved settings, either in a background session or in the foreground."
+
+[[term]]
+term = "Workflow"
+definition = "The kind of job a run performs: a batch of libraries, a single sample, reclassification of existing alignments, setting up the databases, or building the plausibility table of a site."
+
+[[term]]
+term = "Library"
+definition = "One sequencing preparation of a sample, with its own read files. A sample can be sequenced as several libraries, and each library is one row of the sample sheet."
+
+[[term]]
+term = "Sample sheet"
+definition = "A table with one row per library that lists its read files, platform, controls, coordinates, age and other details. Fillet reads it for batch runs."
+
+[[term]]
+term = "Screening"
+definition = "A fast first pass that assigns reads to taxa by k-mer matching, so that only the references of taxa that are present go into the alignment database. Fillet uses KrakenUniq for it."
+
+[[term]]
+term = "KrakenUniq"
+definition = "A k-mer classifier that, besides read counts, reports how many unique k-mers support each taxon. Fillet uses that count to discard taxa that rest on a few repeated k-mers."
+
+[[term]]
+term = "Unique k-mers"
+definition = "The number of different k-mers that support a taxon in screening. A genuine organism usually has many, while a spurious match from a shared repeat has few."
+
+[[term]]
+term = "RefKing"
+definition = "Fillet's reference selection: for each taxon that passed screening it picks the most informative NT sequences kingdom by kingdom (complete genomes for bacteria, archaea and viruses; organelle genomes and barcode markers for eukaryotes), caps them per taxon and screens out adapter residue, unresolved bases, low-complexity sequence and implausible lengths."
+
+[[term]]
+term = "Reference subset"
+definition = "Another name for the RefKing database: the reference sequences chosen from NT for the taxa found in screening. Reads are aligned against it instead of the whole of NT."
+
+[[term]]
+term = "Plausibility table"
+definition = "A table of taxa with weights for one site and age, built from occurrence and fossil records; passed to a run as the regional taxa table."
+
+[[term]]
+term = "NT snapshot"
+definition = "A dated copy of NCBI nt. The date is read from the database itself, not from the folder name."
+
+[[term]]
+term = "Build manifest"
+definition = "A small file written next to a database that records when, from what and with which settings it was built."
+
+[[term]]
+term = "Database registry"
+definition = "Fillet's list of the databases on this computer, with their snapshot dates, used by the wizard to offer consistent sets."
+
+[[term]]
+term = "Alignment database"
+definition = "The LAST database built from the RefKing reference sequences. Reads are aligned against it in Stage 3."
+
+[[term]]
+term = "Shared database"
+definition = "One alignment database built for a whole batch from the union of every library's screening hits, instead of one database per library."
+
+[[term]]
+term = "Reference mode"
+definition = "A reference preset for the RefKing database. RefKing applies its per-kingdom selection to every taxon whose kingdom it can read from the taxonomy, whichever preset is chosen; the preset only changes taxa of undetermined kingdom."
+
+[[term]]
+term = "NT"
+definition = "The NCBI nucleotide collection, a very large database of DNA sequences from many organisms. Fillet takes its reference sequences from a local copy."
+
+[[term]]
+term = "Taxonomy snapshot"
+definition = "A dated copy of the NCBI taxonomy (the nodes and names files). Using the same snapshot date as the NT copy keeps taxon names and tree positions consistent."
+
+[[term]]
+term = "Preprocessing"
+definition = "Stage 0 of the pipeline: adapter trimming, merging of read pairs, quality filtering and removal of duplicate reads."
+
+[[term]]
+term = "Deduplication"
+definition = "Removal of reads whose sequences are exactly identical, so that PCR copies are not counted as independent evidence."
+
+[[term]]
+term = "Poly-G trimming"
+definition = "Removal of runs of G bases at the end of reads, an artefact of two-colour sequencers such as the NextSeq and NovaSeq."
+
+[[term]]
+term = "Damage"
+definition = "The chemical changes typical of ancient DNA, mainly C-to-T changes at the 5' end of reads and G-to-A changes at the 3' end. Fillet uses them as one line of evidence that a taxon is ancient."
+
+[[term]]
+term = "Damage mode"
+definition = "The setting that decides whether damage is allowed for when scoring alignments: detected per sample (auto), always applied (ancient), or never applied (modern)."
+
+[[term]]
+term = "Soft clip"
+definition = "A read end that the aligner left out of the alignment. Terminal damage is often clipped away this way, so alignments can under-report it."
+
+[[term]]
+term = "Damage recovery"
+definition = "An optional step that rebuilds clipped read ends after alignment, using the reference flank from a full NT BLAST database, so that damage is measured more completely. It affects damage assessment only, never classification."
+
+[[term]]
+term = "UDG treatment"
+definition = "Treatment of a library with uracil-DNA glycosylase, which removes most deamination damage before sequencing. The sample sheet records whether a library was treated fully, partly or not at all."
+
+[[term]]
+term = "Negative control"
+definition = "A blank library, such as an extraction, library or field blank, that contains no sample. Taxa that are common in blanks are likely contaminants."
+
+[[term]]
+term = "Positive control"
+definition = "A library of known composition that is run alongside samples to show that the laboratory and analysis steps work."
+
+[[term]]
+term = "Plausibility prior"
+definition = "A weight for each taxon that reflects how likely it is at the place and age of the sample, based on occurrence records and fossils. It adjusts scores; it is one line of evidence among several and does not by itself show that a taxon is present."
+
+[[term]]
+term = "Evidence tier"
+definition = "A tally of how many independent lines of evidence (damage, coverage, posterior, reads, blank controls, robustness, identity and plausibility) support a taxon, from tier 1 (strongest) to tier 5, with tier 6 for flagged taxa. It is not an authenticity verdict."
+
+[[term]]
+term = "Per-sample plausibility"
+definition = "Building a separate plausibility table for each library from its own coordinates and age, instead of using one table for the whole batch."
+
+[[term]]
+term = "Ecological support"
+definition = "A flag on a taxon that is given when the plausibility table finds it at or near the site, now or in the fossil record."
+
+[[term]]
+term = "Direct reads"
+definition = "The reads that were assigned to a taxon itself, as opposed to reads assigned to its descendants that are counted in its total."
+
+[[term]]
+term = "Ancestor row"
+definition = "A row in the results for a broad taxon, such as a family, that holds reads which could not be resolved to a more specific taxon."
+
+[[term]]
+term = "Unclassified"
+definition = "Reads that Fillet leaves without a taxon, for example because they had no usable hits or because their call would have been too broad to be informative."
+
+[[term]]
+term = "Conserved locus"
+definition = "A stretch of DNA that is nearly identical across many species, such as parts of ribosomal or chloroplast genes. Reads from it can match many taxa equally well."
+
+[[term]]
+term = "Stacking"
+definition = "Many reads piling up on one narrow stretch of a reference. It is a typical sign of a false positive from a conserved locus."
+
+[[term]]
+term = "Entropy pull-up"
+definition = "A rule that moves a read's call to a broader rank when the read's candidate taxa are too spread out for the call to be trusted at the original rank."
+
+[[term]]
+term = "Organelle genome"
+definition = "The mitochondrial or chloroplast genome. Organelles are present in many copies per cell, so they preserve better than nuclear DNA and are the main targets in ancient DNA work."
+
+[[term]]
+term = "Marker gene"
+definition = "A short, well-studied gene used to tell organisms apart, such as 16S, ITS, COI or rbcL."
+
+[[term]]
+term = "Simulated data"
+definition = "Reads generated by software from known genomes, with a known truth. Fillet's default settings were validated on simulated data, which allows false positives to be counted exactly."
+
+[[term]]
+term = "Ground truth"
+definition = "The known true composition of a simulated sample, used to grade the calls that a run makes."
+
+[[term]]
+term = "Recall"
+definition = "The fraction of the taxa or reads that truly belong to the sample that the analysis recovers. Raising recall usually admits more false positives."
+
+[[term]]
+term = "Validated default"
+definition = "A setting whose shipped value is part of the configuration that was tested on simulated data with known ground truth."
+
+[[term]]
+term = "Opt-in setting"
+definition = "A setting that is off or at a different value by default and is not part of the validated configuration. Its effect, where measured, is noted beside it."
+
+[[term]]
+term = "Setting status"
+definition = "A label on each option: validated default, opt-in, experimental, provisional, deprecated or not wired. Not wired means the option has no effect."
+
+[[term]]
+term = "Preset"
+definition = "A named set of option values that the wizard fills in for you after showing what would change. Presets never change the defaults themselves."
+
+[[term]]
+term = "Thread intent"
+definition = "How many processor threads you ask for: automatic, a percentage of the computer's processors, or an exact number. The percentage is resolved on the computer that runs the job."
+
+[[term]]
+term = "Resume"
+definition = "Restarting an interrupted run so that finished samples are skipped and work continues where it stopped."
+
+[[term]]
+term = "Screen session"
+definition = "A background terminal session that keeps a run going after you log out. The wizard can start the run in one and tells you how to attach to it."

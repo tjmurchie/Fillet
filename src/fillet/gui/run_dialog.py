@@ -119,6 +119,10 @@ class RunAnalysisDialog(QDialog):
 
     def _build_ui(self) -> None:
         layout = QVBoxLayout(self)
+        banner = QLabel("For batches, databases and saved run profiles use File > New analysis (launch wizard).")
+        banner.setObjectName("wizardBanner")
+        banner.setWordWrap(True)
+        layout.addWidget(banner)
 
         # ── Mode selector ──────────────────────────────────────────────────
         mode_grp = QGroupBox("Mode")

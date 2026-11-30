@@ -1,0 +1,30 @@
+# Fillet run profile. Open it with `fillet wizard <this file>` or run it with `fillet run --profile <this file>`.
+# Only settings that differ from Fillet's defaults are listed. Comments added by hand are not kept when the wizard saves; use `description` for notes.
+
+[profile]
+spec_version = "1.0"
+name = "rerun"
+workflow = "metagenome"
+created = 2026-11-11T12:00:00
+modified = 2026-11-11T12:00:00
+
+[inputs]
+from-stage = "classify"
+maf = "/work/fillet_runs/sampleA/sampleA.maf.gz"
+sample-id = "sampleA"
+
+[databases]
+blast-db-dir = "/work/fillet_runs/nt"
+names = "/work/fillet_runs/tax/names.dmp"
+nodes = "/work/fillet_runs/tax/nodes.dmp"
+
+[outputs]
+outdir = "/work/fillet_runs/sampleA"
+
+[compute]
+threads = 16
+
+[launch]
+python = "/opt/fillet/bin/python"
+method = "nohup"
+env = { PYTHONPATH = "/work/fillet_runs/pinned/src" }

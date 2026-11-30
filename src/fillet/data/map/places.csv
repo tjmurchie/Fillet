@@ -1,0 +1,397 @@
+# National capitals and major world cities for the site map. Written from well-known public coordinates;
+# positions are approximate (about 0.1 degree) and meant for map context only. Public domain.
+# Columns: name, country, lat, lon, kind (capital or city), tier (1 = labelled when zoomed out, 2 = moderate zoom, 3 = close zoom).
+# A country with a split or disputed capital lists the seat most widely used (Sri Lanka lists Colombo).
+name,country,lat,lon,kind,tier
+Kabul,Afghanistan,34.5,69.2,capital,2
+Tirana,Albania,41.3,19.8,capital,3
+Algiers,Algeria,36.8,3.1,capital,2
+Andorra la Vella,Andorra,42.5,1.5,capital,3
+Luanda,Angola,-8.8,13.2,capital,2
+St. John's,Antigua and Barbuda,17.1,-61.8,capital,3
+Buenos Aires,Argentina,-34.6,-58.4,capital,1
+Yerevan,Armenia,40.2,44.5,capital,3
+Canberra,Australia,-35.3,149.1,capital,2
+Vienna,Austria,48.2,16.4,capital,2
+Baku,Azerbaijan,40.4,49.9,capital,3
+Nassau,Bahamas,25.0,-77.4,capital,3
+Manama,Bahrain,26.2,50.6,capital,3
+Dhaka,Bangladesh,23.8,90.4,capital,1
+Bridgetown,Barbados,13.1,-59.6,capital,3
+Minsk,Belarus,53.9,27.6,capital,2
+Brussels,Belgium,50.8,4.4,capital,2
+Belmopan,Belize,17.3,-88.8,capital,3
+Porto-Novo,Benin,6.5,2.6,capital,3
+Thimphu,Bhutan,27.5,89.6,capital,3
+Sucre,Bolivia,-19.0,-65.3,capital,3
+Sarajevo,Bosnia and Herzegovina,43.9,18.4,capital,3
+Gaborone,Botswana,-24.7,25.9,capital,3
+Brasilia,Brazil,-15.8,-47.9,capital,1
+Bandar Seri Begawan,Brunei,4.9,114.9,capital,3
+Sofia,Bulgaria,42.7,23.3,capital,2
+Ouagadougou,Burkina Faso,12.4,-1.5,capital,3
+Gitega,Burundi,-3.4,29.9,capital,3
+Praia,Cabo Verde,14.9,-23.5,capital,3
+Phnom Penh,Cambodia,11.6,104.9,capital,3
+Yaounde,Cameroon,3.9,11.5,capital,3
+Ottawa,Canada,45.4,-75.7,capital,1
+Bangui,Central African Republic,4.4,18.6,capital,3
+N'Djamena,Chad,12.1,15.0,capital,3
+Santiago,Chile,-33.4,-70.7,capital,1
+Beijing,China,39.9,116.4,capital,1
+Bogota,Colombia,4.7,-74.1,capital,1
+Moroni,Comoros,-11.7,43.3,capital,3
+Brazzaville,Republic of the Congo,-4.3,15.3,capital,3
+Kinshasa,Democratic Republic of the Congo,-4.4,15.3,capital,1
+San Jose,Costa Rica,9.9,-84.1,capital,3
+Yamoussoukro,Cote d'Ivoire,6.8,-5.3,capital,3
+Zagreb,Croatia,45.8,16.0,capital,3
+Havana,Cuba,23.1,-82.4,capital,2
+Nicosia,Cyprus,35.2,33.4,capital,3
+Prague,Czechia,50.1,14.4,capital,2
+Copenhagen,Denmark,55.7,12.6,capital,2
+Djibouti,Djibouti,11.6,43.1,capital,3
+Roseau,Dominica,15.3,-61.4,capital,3
+Santo Domingo,Dominican Republic,18.5,-69.9,capital,3
+Quito,Ecuador,-0.2,-78.5,capital,2
+Cairo,Egypt,30.0,31.2,capital,1
+San Salvador,El Salvador,13.7,-89.2,capital,3
+Malabo,Equatorial Guinea,3.8,8.8,capital,3
+Asmara,Eritrea,15.3,38.9,capital,3
+Tallinn,Estonia,59.4,24.7,capital,3
+Mbabane,Eswatini,-26.3,31.1,capital,3
+Addis Ababa,Ethiopia,9.0,38.7,capital,1
+Suva,Fiji,-18.1,178.4,capital,3
+Helsinki,Finland,60.2,24.9,capital,2
+Paris,France,48.9,2.4,capital,1
+Libreville,Gabon,0.4,9.5,capital,3
+Banjul,Gambia,13.5,-16.6,capital,3
+Tbilisi,Georgia,41.7,44.8,capital,3
+Berlin,Germany,52.5,13.4,capital,1
+Accra,Ghana,5.6,-0.2,capital,2
+Athens,Greece,38.0,23.7,capital,2
+St. George's,Grenada,12.1,-61.7,capital,3
+Guatemala City,Guatemala,14.6,-90.5,capital,2
+Conakry,Guinea,9.6,-13.7,capital,3
+Bissau,Guinea-Bissau,11.9,-15.6,capital,3
+Georgetown,Guyana,6.8,-58.2,capital,3
+Port-au-Prince,Haiti,18.5,-72.3,capital,3
+Tegucigalpa,Honduras,14.1,-87.2,capital,3
+Budapest,Hungary,47.5,19.0,capital,2
+Reykjavik,Iceland,64.1,-21.9,capital,2
+New Delhi,India,28.6,77.2,capital,1
+Jakarta,Indonesia,-6.2,106.8,capital,1
+Tehran,Iran,35.7,51.4,capital,1
+Baghdad,Iraq,33.3,44.4,capital,1
+Dublin,Ireland,53.3,-6.3,capital,2
+Jerusalem,Israel,31.8,35.2,capital,3
+Rome,Italy,41.9,12.5,capital,1
+Kingston,Jamaica,18.0,-76.8,capital,3
+Tokyo,Japan,35.7,139.7,capital,1
+Amman,Jordan,31.9,35.9,capital,3
+Astana,Kazakhstan,51.2,71.4,capital,2
+Nairobi,Kenya,-1.3,36.8,capital,1
+Tarawa,Kiribati,1.5,173.0,capital,3
+Pristina,Kosovo,42.7,21.2,capital,3
+Kuwait City,Kuwait,29.4,48.0,capital,3
+Bishkek,Kyrgyzstan,42.9,74.6,capital,3
+Vientiane,Laos,18.0,102.6,capital,3
+Riga,Latvia,56.9,24.1,capital,3
+Beirut,Lebanon,33.9,35.5,capital,3
+Maseru,Lesotho,-29.3,27.5,capital,3
+Monrovia,Liberia,6.3,-10.8,capital,3
+Tripoli,Libya,32.9,13.2,capital,2
+Vaduz,Liechtenstein,47.1,9.5,capital,3
+Vilnius,Lithuania,54.7,25.3,capital,3
+Luxembourg,Luxembourg,49.6,6.1,capital,3
+Antananarivo,Madagascar,-18.9,47.5,capital,2
+Lilongwe,Malawi,-14.0,33.8,capital,3
+Kuala Lumpur,Malaysia,3.1,101.7,capital,2
+Male,Maldives,4.2,73.5,capital,3
+Bamako,Mali,12.6,-8.0,capital,3
+Valletta,Malta,35.9,14.5,capital,3
+Majuro,Marshall Islands,7.1,171.4,capital,3
+Nouakchott,Mauritania,18.1,-16.0,capital,3
+Port Louis,Mauritius,-20.2,57.5,capital,3
+Mexico City,Mexico,19.4,-99.1,capital,1
+Palikir,Micronesia,6.9,158.2,capital,3
+Chisinau,Moldova,47.0,28.9,capital,3
+Monaco,Monaco,43.7,7.4,capital,3
+Ulaanbaatar,Mongolia,47.9,106.9,capital,2
+Podgorica,Montenegro,42.4,19.3,capital,3
+Rabat,Morocco,34.0,-6.8,capital,2
+Maputo,Mozambique,-26.0,32.6,capital,3
+Naypyidaw,Myanmar,19.8,96.1,capital,3
+Windhoek,Namibia,-22.6,17.1,capital,3
+Yaren,Nauru,-0.5,166.9,capital,3
+Kathmandu,Nepal,27.7,85.3,capital,2
+Amsterdam,Netherlands,52.4,4.9,capital,2
+Wellington,New Zealand,-41.3,174.8,capital,2
+Managua,Nicaragua,12.1,-86.3,capital,3
+Niamey,Niger,13.5,2.1,capital,3
+Abuja,Nigeria,9.1,7.5,capital,2
+Pyongyang,North Korea,39.0,125.8,capital,2
+Skopje,North Macedonia,42.0,21.4,capital,3
+Oslo,Norway,59.9,10.8,capital,2
+Muscat,Oman,23.6,58.4,capital,3
+Islamabad,Pakistan,33.7,73.1,capital,2
+Ngerulmud,Palau,7.5,134.6,capital,3
+Panama City,Panama,9.0,-79.5,capital,3
+Port Moresby,Papua New Guinea,-9.4,147.2,capital,3
+Asuncion,Paraguay,-25.3,-57.6,capital,3
+Lima,Peru,-12.0,-77.0,capital,1
+Manila,Philippines,14.6,121.0,capital,1
+Warsaw,Poland,52.2,21.0,capital,2
+Lisbon,Portugal,38.7,-9.1,capital,2
+Doha,Qatar,25.3,51.5,capital,3
+Bucharest,Romania,44.4,26.1,capital,2
+Moscow,Russia,55.8,37.6,capital,1
+Kigali,Rwanda,-1.9,30.1,capital,3
+Basseterre,St Kitts and Nevis,17.3,-62.7,capital,3
+Castries,St Lucia,14.0,-61.0,capital,3
+Kingstown,St Vincent and the Grenadines,13.2,-61.2,capital,3
+Apia,Samoa,-13.8,-171.8,capital,3
+San Marino,San Marino,43.9,12.4,capital,3
+Sao Tome,Sao Tome and Principe,0.3,6.7,capital,3
+Riyadh,Saudi Arabia,24.7,46.7,capital,1
+Dakar,Senegal,14.7,-17.5,capital,2
+Belgrade,Serbia,44.8,20.5,capital,2
+Victoria,Seychelles,-4.6,55.5,capital,3
+Freetown,Sierra Leone,8.5,-13.2,capital,3
+Singapore,Singapore,1.4,103.8,capital,3
+Bratislava,Slovakia,48.1,17.1,capital,3
+Ljubljana,Slovenia,46.1,14.5,capital,3
+Honiara,Solomon Islands,-9.4,160.0,capital,3
+Mogadishu,Somalia,2.0,45.3,capital,3
+Pretoria,South Africa,-25.7,28.2,capital,2
+Seoul,South Korea,37.6,127.0,capital,1
+Juba,South Sudan,4.9,31.6,capital,3
+Madrid,Spain,40.4,-3.7,capital,1
+Colombo,Sri Lanka,6.9,79.9,capital,3
+Khartoum,Sudan,15.5,32.6,capital,2
+Paramaribo,Suriname,5.9,-55.2,capital,3
+Stockholm,Sweden,59.3,18.1,capital,2
+Bern,Switzerland,46.9,7.4,capital,3
+Damascus,Syria,33.5,36.3,capital,2
+Taipei,Taiwan,25.0,121.6,capital,2
+Dushanbe,Tajikistan,38.6,68.8,capital,3
+Dodoma,Tanzania,-6.2,35.7,capital,3
+Bangkok,Thailand,13.8,100.5,capital,1
+Dili,Timor-Leste,-8.6,125.6,capital,3
+Lome,Togo,6.1,1.2,capital,3
+Nuku'alofa,Tonga,-21.1,-175.2,capital,3
+Port of Spain,Trinidad and Tobago,10.7,-61.5,capital,3
+Tunis,Tunisia,36.8,10.2,capital,3
+Ankara,Turkey,39.9,32.9,capital,1
+Ashgabat,Turkmenistan,37.9,58.4,capital,3
+Funafuti,Tuvalu,-8.5,179.2,capital,3
+Kampala,Uganda,0.3,32.6,capital,3
+Kyiv,Ukraine,50.5,30.5,capital,2
+Abu Dhabi,United Arab Emirates,24.5,54.4,capital,3
+London,United Kingdom,51.5,-0.1,capital,1
+"Washington, D.C.",United States,38.9,-77.0,capital,1
+Montevideo,Uruguay,-34.9,-56.2,capital,3
+Tashkent,Uzbekistan,41.3,69.2,capital,2
+Port Vila,Vanuatu,-17.7,168.3,capital,3
+Caracas,Venezuela,10.5,-66.9,capital,2
+Hanoi,Vietnam,21.0,105.8,capital,2
+Sanaa,Yemen,15.4,44.2,capital,3
+Lusaka,Zambia,-15.4,28.3,capital,3
+Harare,Zimbabwe,-17.8,31.0,capital,3
+Nuuk,Greenland,64.2,-51.7,capital,3
+San Juan,Puerto Rico,18.5,-66.1,capital,3
+Torshavn,Faroe Islands,62.0,-6.8,capital,3
+Noumea,New Caledonia,-22.3,166.5,capital,3
+Papeete,French Polynesia,-17.5,-149.6,capital,3
+Stanley,Falkland Islands,-51.7,-57.9,capital,3
+Longyearbyen,Svalbard,78.2,15.6,capital,3
+New York,United States,40.7,-74.0,city,1
+Los Angeles,United States,34.1,-118.2,city,1
+Chicago,United States,41.9,-87.6,city,1
+Houston,United States,29.8,-95.4,city,2
+Phoenix,United States,33.4,-112.1,city,3
+Philadelphia,United States,40.0,-75.2,city,3
+San Antonio,United States,29.4,-98.5,city,3
+San Diego,United States,32.7,-117.2,city,3
+Dallas,United States,32.8,-96.8,city,2
+San Francisco,United States,37.8,-122.4,city,2
+Seattle,United States,47.6,-122.3,city,2
+Denver,United States,39.7,-105.0,city,2
+Boston,United States,42.4,-71.1,city,3
+Atlanta,United States,33.7,-84.4,city,2
+Miami,United States,25.8,-80.2,city,2
+Minneapolis,United States,45.0,-93.3,city,3
+Detroit,United States,42.3,-83.0,city,3
+Las Vegas,United States,36.2,-115.1,city,3
+New Orleans,United States,30.0,-90.1,city,3
+Salt Lake City,United States,40.8,-111.9,city,3
+Portland,United States,45.5,-122.7,city,3
+Anchorage,United States,61.2,-149.9,city,2
+Fairbanks,United States,64.8,-147.7,city,3
+Juneau,United States,58.3,-134.4,city,3
+Honolulu,United States,21.3,-157.9,city,2
+Toronto,Canada,43.7,-79.4,city,1
+Montreal,Canada,45.5,-73.6,city,2
+Vancouver,Canada,49.3,-123.1,city,1
+Calgary,Canada,51.0,-114.1,city,2
+Edmonton,Canada,53.5,-113.5,city,3
+Winnipeg,Canada,49.9,-97.1,city,3
+Halifax,Canada,44.6,-63.6,city,3
+Whitehorse,Canada,60.7,-135.1,city,3
+Yellowknife,Canada,62.5,-114.4,city,3
+Iqaluit,Canada,63.7,-68.5,city,3
+St. John's,Canada,47.6,-52.7,city,3
+Victoria,Canada,48.4,-123.4,city,3
+Quebec City,Canada,46.8,-71.2,city,3
+Guadalajara,Mexico,20.7,-103.3,city,3
+Monterrey,Mexico,25.7,-100.3,city,3
+Merida,Mexico,21.0,-89.6,city,3
+Tijuana,Mexico,32.5,-117.0,city,3
+Sao Paulo,Brazil,-23.6,-46.6,city,1
+Rio de Janeiro,Brazil,-22.9,-43.2,city,2
+Salvador,Brazil,-13.0,-38.5,city,3
+Fortaleza,Brazil,-3.7,-38.5,city,3
+Belo Horizonte,Brazil,-19.9,-43.9,city,3
+Manaus,Brazil,-3.1,-60.0,city,2
+Recife,Brazil,-8.1,-34.9,city,3
+Porto Alegre,Brazil,-30.0,-51.2,city,3
+Belem,Brazil,-1.5,-48.5,city,3
+Curitiba,Brazil,-25.4,-49.3,city,3
+Medellin,Colombia,6.2,-75.6,city,3
+Cali,Colombia,3.5,-76.5,city,3
+Barranquilla,Colombia,11.0,-74.8,city,3
+Guayaquil,Ecuador,-2.2,-79.9,city,3
+Cordoba,Argentina,-31.4,-64.2,city,3
+Rosario,Argentina,-32.9,-60.7,city,3
+Mendoza,Argentina,-32.9,-68.8,city,3
+Punta Arenas,Chile,-53.2,-70.9,city,3
+Ushuaia,Argentina,-54.8,-68.3,city,3
+Valparaiso,Chile,-33.0,-71.6,city,3
+Arequipa,Peru,-16.4,-71.5,city,3
+Cusco,Peru,-13.5,-72.0,city,3
+Iquitos,Peru,-3.7,-73.3,city,3
+La Paz,Bolivia,-16.5,-68.1,city,3
+Santa Cruz,Bolivia,-17.8,-63.2,city,3
+Istanbul,Turkey,41.0,29.0,city,1
+Izmir,Turkey,38.4,27.1,city,3
+Saint Petersburg,Russia,59.9,30.3,city,2
+Novosibirsk,Russia,55.0,82.9,city,2
+Yekaterinburg,Russia,56.8,60.6,city,3
+Vladivostok,Russia,43.1,131.9,city,3
+Irkutsk,Russia,52.3,104.3,city,3
+Yakutsk,Russia,62.0,129.7,city,3
+Krasnoyarsk,Russia,56.0,92.9,city,3
+Murmansk,Russia,69.0,33.1,city,3
+Magadan,Russia,59.6,150.8,city,3
+Petropavlovsk-Kamchatsky,Russia,53.0,158.7,city,3
+Kazan,Russia,55.8,49.1,city,3
+Omsk,Russia,55.0,73.4,city,3
+Barcelona,Spain,41.4,2.2,city,3
+Seville,Spain,37.4,-6.0,city,3
+Milan,Italy,45.5,9.2,city,3
+Naples,Italy,40.9,14.3,city,3
+Munich,Germany,48.1,11.6,city,3
+Hamburg,Germany,53.6,10.0,city,3
+Frankfurt,Germany,50.1,8.7,city,3
+Cologne,Germany,50.9,7.0,city,3
+Lyon,France,45.8,4.8,city,3
+Marseille,France,43.3,5.4,city,3
+Manchester,United Kingdom,53.5,-2.2,city,3
+Edinburgh,United Kingdom,56.0,-3.2,city,3
+Glasgow,United Kingdom,55.9,-4.3,city,3
+Thessaloniki,Greece,40.6,22.9,city,3
+Porto,Portugal,41.2,-8.6,city,3
+Gothenburg,Sweden,57.7,12.0,city,3
+Bergen,Norway,60.4,5.3,city,3
+Tromso,Norway,69.7,19.0,city,3
+Krakow,Poland,50.1,19.9,city,3
+Odesa,Ukraine,46.5,30.7,city,3
+Kharkiv,Ukraine,50.0,36.2,city,3
+Rotterdam,Netherlands,51.9,4.5,city,3
+Zurich,Switzerland,47.4,8.5,city,3
+Lagos,Nigeria,6.5,3.4,city,1
+Kano,Nigeria,12.0,8.5,city,3
+Johannesburg,South Africa,-26.2,28.0,city,2
+Cape Town,South Africa,-33.9,18.4,city,1
+Durban,South Africa,-29.9,31.0,city,3
+Gqeberha,South Africa,-34.0,25.6,city,3
+Casablanca,Morocco,33.6,-7.6,city,3
+Marrakesh,Morocco,31.6,-8.0,city,3
+Oran,Algeria,35.7,-0.6,city,3
+Alexandria,Egypt,31.2,29.9,city,3
+Luxor,Egypt,25.7,32.6,city,3
+Abidjan,Cote d'Ivoire,5.3,-4.0,city,2
+Dar es Salaam,Tanzania,-6.8,39.3,city,2
+Mombasa,Kenya,-4.0,39.7,city,3
+Kumasi,Ghana,6.7,-1.6,city,3
+Douala,Cameroon,4.1,9.7,city,3
+Lubumbashi,Democratic Republic of the Congo,-11.7,27.5,city,3
+Kisangani,Democratic Republic of the Congo,0.5,25.2,city,3
+Timbuktu,Mali,16.8,-3.0,city,3
+Bulawayo,Zimbabwe,-20.2,28.6,city,3
+Benghazi,Libya,32.1,20.1,city,3
+Port Sudan,Sudan,19.6,37.2,city,3
+Mumbai,India,19.1,72.9,city,1
+Kolkata,India,22.6,88.4,city,1
+Chennai,India,13.1,80.3,city,2
+Bangalore,India,13.0,77.6,city,2
+Hyderabad,India,17.4,78.5,city,3
+Ahmedabad,India,23.0,72.6,city,3
+Pune,India,18.5,73.9,city,3
+Kochi,India,10.0,76.3,city,3
+Karachi,Pakistan,24.9,67.0,city,1
+Lahore,Pakistan,31.6,74.3,city,2
+Chittagong,Bangladesh,22.3,91.8,city,3
+Shanghai,China,31.2,121.5,city,1
+Guangzhou,China,23.1,113.3,city,2
+Shenzhen,China,22.5,114.1,city,3
+Chengdu,China,30.7,104.1,city,2
+Chongqing,China,29.6,106.5,city,2
+Wuhan,China,30.6,114.3,city,3
+Xi'an,China,34.3,108.9,city,3
+Harbin,China,45.8,126.6,city,3
+Urumqi,China,43.8,87.6,city,3
+Lhasa,China,29.7,91.1,city,3
+Kunming,China,25.0,102.7,city,3
+Hong Kong,China,22.3,114.2,city,3
+Tianjin,China,39.1,117.2,city,3
+Shenyang,China,41.8,123.4,city,3
+Lanzhou,China,36.1,103.8,city,3
+Kashgar,China,39.5,76.0,city,3
+Osaka,Japan,34.7,135.5,city,2
+Nagoya,Japan,35.2,136.9,city,3
+Sapporo,Japan,43.1,141.4,city,3
+Fukuoka,Japan,33.6,130.4,city,3
+Busan,South Korea,35.1,129.0,city,3
+Ho Chi Minh City,Vietnam,10.8,106.7,city,2
+Surabaya,Indonesia,-7.3,112.7,city,3
+Bandung,Indonesia,-6.9,107.6,city,3
+Medan,Indonesia,3.6,98.7,city,3
+Makassar,Indonesia,-5.1,119.4,city,3
+Jayapura,Indonesia,-2.5,140.7,city,3
+Cebu,Philippines,10.3,123.9,city,3
+Davao,Philippines,7.1,125.6,city,3
+Mandalay,Myanmar,22.0,96.1,city,3
+Yangon,Myanmar,16.8,96.2,city,2
+Chiang Mai,Thailand,18.8,99.0,city,3
+Dubai,United Arab Emirates,25.2,55.3,city,3
+Jeddah,Saudi Arabia,21.5,39.2,city,3
+Mecca,Saudi Arabia,21.4,39.8,city,3
+Basra,Iraq,30.5,47.8,city,3
+Mashhad,Iran,36.3,59.6,city,3
+Isfahan,Iran,32.7,51.7,city,3
+Haifa,Israel,32.8,35.0,city,3
+Almaty,Kazakhstan,43.2,76.9,city,3
+Samarkand,Uzbekistan,39.7,67.0,city,3
+Sydney,Australia,-33.9,151.2,city,1
+Melbourne,Australia,-37.8,145.0,city,2
+Brisbane,Australia,-27.5,153.0,city,2
+Perth,Australia,-32.0,115.9,city,2
+Adelaide,Australia,-34.9,138.6,city,3
+Darwin,Australia,-12.5,130.8,city,3
+Hobart,Australia,-42.9,147.3,city,3
+Alice Springs,Australia,-23.7,133.9,city,3
+Cairns,Australia,-16.9,145.8,city,3
+Auckland,New Zealand,-36.9,174.8,city,2
+Christchurch,New Zealand,-43.5,172.6,city,3
+Lae,Papua New Guinea,-6.7,147.0,city,3

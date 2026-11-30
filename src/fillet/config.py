@@ -3,7 +3,11 @@ from __future__ import annotations
 from importlib import resources
 from pathlib import Path
 from typing import Any, Dict
-import tomllib
+
+try:
+    import tomllib
+except ModuleNotFoundError:     # Python 3.10
+    import tomli as tomllib
 
 
 def _load_toml(path: str | Path) -> Dict[str, Any]:

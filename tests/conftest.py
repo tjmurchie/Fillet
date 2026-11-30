@@ -15,6 +15,10 @@ import pytest
 # watching a GUI test run interactively) still works.
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
+# W96: the wizard's GBIF reachability probe makes one real HTTP request. No test may touch the network, so the probe is
+# switched off for the whole suite; the probe's own tests clear this variable and pass a fake opener.
+os.environ.setdefault("FILLET_WIZARD_NO_NETWORK_PROBE", "1")
+
 # The GUI persists state through QSettings("TackleBox", "Fillet"), which on
 # Linux resolves to $XDG_CONFIG_HOME/TackleBox/Fillet.conf. Point it at a
 # throwaway directory before any test can import Qt, so a GUI test that saves
@@ -55,6 +59,57 @@ def _point_qsettings_at(directory: str) -> None:
 
 
 @pytest.fixture(autouse=True)
+def _gc_between_wizard_tests(request):
+    """Run the cyclic garbage collector only between launch-wizard GUI tests, never inside one.
+
+    PyQt5 finalizes the C++ side of a collected widget tree (and runs Python slots connected to it) on whatever
+    thread-stack the collection happens to start in. When that is the middle of a page's show/polish loop, the
+    loop's own widget wrappers can be left dangling and the process segfaults, at a different test each run.
+    Collecting at the test boundary, after pending events were delivered, makes the group deterministic.
+    """
+    # FILLET_TEST_GC_ALWAYS=1 leaves the collector running during the tests, so leaks that the
+    # between-tests collection would hide stay visible (a scheduled check, not the default).
+    if (not request.module.__name__.startswith("test_gui_launch_wizard")
+            or os.environ.get("FILLET_TEST_GC_ALWAYS", "") not in ("", "0")):
+        yield
+        return
+    import gc
+    was_enabled = gc.isenabled()
+    gc.disable()
+    try:
+        yield
+    finally:
+        try:
+            from qtpy.QtWidgets import QApplication
+            app = QApplication.instance()
+            if app is not None:
+                app.processEvents()
+        except Exception:                                   # noqa: BLE001 - Qt unavailable: just collect
+            pass
+        gc.collect()
+        if was_enabled:
+            gc.enable()
+
+
+@pytest.fixture(autouse=True)
+def _wizard_launch_dialogs_stubbed(request, monkeypatch):
+    """Launch-wizard GUI tests never block on the pre-launch dialogs and never probe this computer.
+
+    The reminder answers Continue, the plausibility launch question answers 'run in this window', and the readiness checks
+    find nothing. Tests of those pieces call the real functions (``ask_reminder_real``, ``ask_launch_model_real``,
+    ``readiness.run_checks`` with injected probes) or set their own stub with ``monkeypatch``."""
+    if not request.module.__name__.startswith("test_gui_launch_wizard"):
+        yield
+        return
+    from fillet.gui.launch_wizard.widgets import prelaunch_dialog
+    from fillet.wizard import readiness
+    monkeypatch.setattr(prelaunch_dialog, "ask_reminder", lambda parent, reminder: True)
+    monkeypatch.setattr(prelaunch_dialog, "ask_launch_model", lambda parent, what="": prelaunch_dialog.LaunchChoice())
+    monkeypatch.setattr(readiness, "run_checks", lambda *a, **k: [])
+    yield
+
+
+@pytest.fixture(autouse=True)
 def _isolate_qt_settings(tmp_path_factory, monkeypatch):
     """Every test gets its own empty QSettings store, so persisted GUI state
     can neither leak into the user's real config nor between tests. Kept out
@@ -85,6 +140,20 @@ def _no_annotation_prefetch(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _isolate_user_paths_file(tmp_path_factory, monkeypatch):
+    """Every test starts with no per-user paths file (the variable names a file that does not exist), so neither the
+    developer's checkout file nor ~/.config/fillet can fill in or receive paths. Tests that need one set the variable."""
+    monkeypatch.setenv("FILLET_USER_PATHS", str(tmp_path_factory.mktemp("user_paths") / "none.toml"))
+
+
+@pytest.fixture(autouse=True)
+def _isolate_wizard_drafts_dir(tmp_path_factory, monkeypatch):
+    """Every test gets its own empty wizard drafts folder, so no test writes drafts into a real user folder or finds a
+    draft from another test (which would pop the recovery question). Tests of the drafts set the variable themselves."""
+    monkeypatch.setenv("FILLET_DRAFTS_DIR", str(tmp_path_factory.mktemp("wizard_drafts")))
+
+
+@pytest.fixture(autouse=True)
 def _isolate_lastdb_reservation_dir(tmp_path, monkeypatch):
     """Every test gets its own lastdb cross-process reservation directory (see
     builddb._lastdb_launch_lock / _wait_for_lastdb_headroom) so test runs never
@@ -94,3 +163,15 @@ def _isolate_lastdb_reservation_dir(tmp_path, monkeypatch):
     real concurrently-running Fillet jobs on a shared dev/prod box.
     """
     monkeypatch.setenv("FILLET_LASTDB_LOCK_DIR", str(tmp_path / "lastdb_reservations"))
+
+
+@pytest.fixture(autouse=True)
+def _wizard_host_tool_probe_stubbed(request, monkeypatch):
+    """Launch-wizard tests never run the host's real tools: the run manifest's tool versions are a fixed fake.
+
+    Tests of the real probe (``test_wizard_f4_fixes.py``) take the original function at import time."""
+    name = request.module.__name__
+    if "wizard" not in name:
+        return
+    from fillet.wizard import manifest_run
+    monkeypatch.setattr(manifest_run, "tool_versions", lambda: {"python": sys.version.split()[0], "fastp": "not found"})

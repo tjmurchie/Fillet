@@ -1,9 +1,6 @@
 """Fillet GUI application entry point."""
 from __future__ import annotations
 
-import atexit
-import datetime
-import logging
 import os
 import signal
 import sys
@@ -37,124 +34,19 @@ def main(db_path: str | None = None) -> int:
 
     app = QApplication(sys.argv)
 
-    # ── Session log ───────────────────────────────────────────────────────────
-    log_dir = Path.home() / ".fillet" / "logs"
-    log_dir.mkdir(parents=True, exist_ok=True)
+    # ── Session log, Qt message forwarding, uncaught-exception hook ─────────────
+    from .session import install_session_logging
+    session_log_path = install_session_logging("fillet")
 
-    # Keep only the 5 most recent session logs
-    old_logs = sorted(log_dir.glob("fillet_*.log"), key=lambda p: p.stat().st_mtime)
-    for stale in old_logs[:-4]:
-        try:
-            stale.unlink()
-        except OSError:
-            pass
-
-    session_ts = datetime.datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
-    session_log_path = log_dir / f"fillet_{session_ts}.log"
-
-    _file_handler = logging.FileHandler(session_log_path, encoding="utf-8")
-    _file_handler.setLevel(logging.DEBUG)
-    _file_handler.setFormatter(
-        logging.Formatter(
-            "%(asctime)s %(levelname)-8s %(name)s: %(message)s",
-            datefmt="%Y-%m-%d %H:%M:%S",
-        )
-    )
-    logging.getLogger().setLevel(logging.DEBUG)
-    logging.getLogger().addHandler(_file_handler)
-    # Silence noisy third-party DEBUG output — these produce hundreds of lines per render
-    logging.getLogger("matplotlib").setLevel(logging.WARNING)
-    logging.getLogger("PIL").setLevel(logging.WARNING)
-
-    _session_log = logging.getLogger("fillet.gui")
-    _session_log.info("=== Fillet GUI session started (log: %s) ===", session_log_path)
-    atexit.register(
-        lambda: _session_log.info("=== Fillet GUI session ended cleanly ===")
-    )
-
-    # Redirect Qt internal messages to Python logging
-    try:
-        from qtpy.QtCore import (
-            qInstallMessageHandler,
-            QtCriticalMsg, QtWarningMsg, QtFatalMsg, QtInfoMsg,
-        )
-        _qt_log = logging.getLogger("fillet.qt")
-        def _qt_msg_handler(msg_type, _ctx, message):
-            if msg_type == QtFatalMsg:
-                _qt_log.critical("Qt: %s", message)
-            elif msg_type == QtCriticalMsg:
-                _qt_log.error("Qt: %s", message)
-            elif msg_type == QtWarningMsg:
-                _qt_log.warning("Qt: %s", message)
-            elif msg_type == QtInfoMsg:
-                _qt_log.info("Qt: %s", message)
-            else:
-                _qt_log.debug("Qt: %s", message)
-        qInstallMessageHandler(_qt_msg_handler)
-    except Exception:
-        pass
-
-    # Global uncaught-exception handler — log + crash file + dialog
-    def _excepthook(exc_type, exc_value, exc_tb):
-        import traceback
-        import platform
-        from fillet import __version__ as _fv
-        from qtpy.QtWidgets import QMessageBox
-        msg = "".join(traceback.format_exception(exc_type, exc_value, exc_tb))
-        _session_log.critical("UNCAUGHT EXCEPTION:\n%s", msg)
-
-        # Write structured crash file for bug reporting
-        try:
-            crash_dir = Path.home() / ".fillet" / "crashes"
-            crash_dir.mkdir(parents=True, exist_ok=True)
-            crash_ts = datetime.datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
-            crash_path = crash_dir / f"crash_{crash_ts}.txt"
-            sysinfo = (
-                f"Fillet: {_fv}\n"
-                f"Python: {sys.version}\n"
-                f"Platform: {platform.platform()}\n"
-                f"Session log: {session_log_path}\n"
-            )
-            crash_path.write_text(
-                f"=== Fillet Crash Report {crash_ts} ===\n\n"
-                + sysinfo + "\n"
-                + msg,
-                encoding="utf-8",
-            )
-            # Keep only the 10 most recent crash files
-            old_crashes = sorted(crash_dir.glob("crash_*.txt"), key=lambda p: p.stat().st_mtime)
-            for stale in old_crashes[:-9]:
-                try:
-                    stale.unlink()
-                except OSError:
-                    pass
-        except Exception:
-            crash_path = None
-
-        try:
-            dlg = QMessageBox()
-            dlg.setWindowTitle("Unexpected Error")
-            dlg.setIcon(QMessageBox.Critical)
-            crash_note = f"\nCrash report saved to:\n{crash_path}" if crash_path else ""
-            dlg.setText(
-                "An unexpected error occurred. The GUI will try to continue.\n\n"
-                "Please save your work. Full details are in the Error Log below\n"
-                f"and in the session log:\n{session_log_path}{crash_note}"
-            )
-            dlg.setDetailedText(msg)
-            dlg.exec()
-        except Exception:
-            pass
-        sys.__excepthook__(exc_type, exc_value, exc_tb)
-
-    sys.excepthook = _excepthook
+    # install_session_logging() (above) already installed the logging + crash-file + dialog excepthook.
+    _hook_from_session = sys.excepthook
     # W60: the rate-limited, non-modal handler (also threading.excepthook + faulthandler) supersedes the modal one
     # above (it also logs to the session log).
     try:
         from . import crash_safety as _cs
         _cs.install()
     except Exception:
-        sys.excepthook = _excepthook
+        sys.excepthook = _hook_from_session
     # Belt-and-suspenders: also apply filter rules after app creation
     try:
         from qtpy.QtCore import QLoggingCategory

@@ -1,0 +1,8 @@
+python \
+  -m fillet.cli batch \
+  --metadata /work/fillet_runs/minimal/batch_metadata.tsv \
+  --blast-db-dir /work/fillet_runs/nt \
+  --kraken-db /work/fillet_runs/kraken \
+  --names /work/fillet_runs/tax/names.dmp \
+  --nodes /work/fillet_runs/tax/nodes.dmp \
+  --outdir /work/fillet_runs/minimal/out

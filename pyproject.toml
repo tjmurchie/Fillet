@@ -30,6 +30,7 @@ classifiers = [
 ]
 dependencies = [
     "psutil>=5.9",
+    "tomli>=2; python_version<'3.11'",
 ]
 
 [project.optional-dependencies]
@@ -54,7 +55,7 @@ Repository = "https://github.com/tjmurchie/fillet"
 where = ["src"]
 
 [tool.setuptools.package-data]
-fillet = ["_build_info.json", "data/*.toml", "data/*.html", "data/*.train", "data/palaeo_db/*.sqlite", "data/palaeo_db/*.tsv", "data/palaeo_db/*.json", "data/plausibility/*.tsv", "data/reference/*.txt", "gui/resources/*", "gui/resources/skull_icons/*.png"]
+fillet = ["_build_info.json", "data/*.toml", "data/*.html", "data/*.train", "data/palaeo_db/*.sqlite", "data/palaeo_db/*.tsv", "data/palaeo_db/*.json", "data/plausibility/*.tsv", "data/reference/*.txt", "data/map/*", "gui/resources/*", "gui/resources/skull_icons/*.png", "data/wizard/*.json", "data/wizard/*.toml", "data/help/*.toml", "data/help/pages/*.md", "data/help/manual/*.md"]
 
 # Matches TackleBox/ruff.toml's rule selection -- see that file's comments for rationale
 # (in particular, why UP/pyupgrade is deliberately left out of the baseline).

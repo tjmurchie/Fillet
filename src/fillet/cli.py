@@ -280,18 +280,8 @@ def _validate_plausibility_inputs(args: argparse.Namespace) -> Optional[str]:
     """Load the researcher's plausibility inputs (--plausible-taxa / --plausible-taxon /
     --captive-prone / --never-implausible) once, up front. Returns an error message for the
     first bad input (to be printed as 'Error: ...'), or None when all are fine."""
-    try:
-        _palaeo_geo.validate_researcher_inputs(
-            plausible_taxa_path=getattr(args, "plausible_taxa_path", None),
-            plausible_taxa_extra=list(getattr(args, "plausible_taxon", None) or []),
-            captive_prone_path=(getattr(args, "captive_prone_path", None)
-                                if getattr(args, "captive_prone", True) else None),
-            never_implausible_path=(getattr(args, "never_implausible_path", None)
-                                    if getattr(args, "never_implausible", True) else None),
-        )
-    except ValueError as exc:
-        return str(exc)
-    return None
+    from .preflight_guards import plausibility_input_error
+    return plausibility_input_error(args)
 
 
 def _add_never_implausible_args(p: argparse.ArgumentParser) -> None:
@@ -674,15 +664,49 @@ _PIPELINE_MAX_TARGET_SEQS_HELP = (
 )
 
 
+_LAST_M_HELP = (
+    "Max initial seed matches per query position (lastal -m; default: 1000). LAST's own default "
+    "is 10, which can silently exclude a read's own correct-species candidate at conserved loci "
+    "shared by many congeners before it reaches classification; the higher value markedly reduces "
+    "false positives at no recall cost on validation data. Pass --last-m 10 to restore LAST's "
+    "behaviour. Values of 10000 or more may help with very small reference sets (for example "
+    "organelle-only); they are not validated for larger databases."
+)
+
+_TOP_EPILOG = """\
+Quick start:
+  fillet wizard                       prepare a run step by step (window; --text for a terminal version)
+  fillet run --profile P.fillet_run.toml --check     validate a saved wizard profile without a window
+  fillet download-nt / update-taxonomy / build-kraken-db   set up the three databases (one time)
+  fillet batch --metadata sheet.tsv ...              screen, align and classify a whole sequencing batch
+  fillet metagenome ...               the same pipeline for one sample
+  fillet classify --input hits.tsv ...               classify existing BLAST/LAST tabular alignments
+  fillet gui RESULT.fillet            browse results (tree, authenticity, damage, coverage, plausibility)
+  fillet batch-status --outdir DIR    progress of a running or finished batch
+  fillet db list                      databases registered on this computer
+
+Run 'fillet COMMAND -h' for the options of one command. Documentation: README.md, FILLET_MANUAL.md and
+docs/ (GETTING_STARTED.md, INSTALLATION.md, WIZARD.md, OPTIONS_REFERENCE.md).
+"""
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="fillet",
         description="Fillet: independent RELIC-LCA classifier + MEGAN-like browser for TackleBox.",
+        epilog=_TOP_EPILOG,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     p.add_argument("--version", action="version", version=f"Fillet {__version__}")
     sub = p.add_subparsers(dest="cmd")
 
-    c = sub.add_parser("classify", help="Classify BLAST/LAST-like tabular alignments with RELIC-LCA.")
+    c = sub.add_parser(
+        "classify", help="Classify BLAST/LAST-like tabular alignments with RELIC-LCA.",
+        description="Classify reads from existing BLAST outfmt6 / LAST blasttab alignments with RELIC-LCA "
+                    "(damage-aware, EM-refined lowest-common-ancestor assignment). Writes the read assignment "
+                    "and taxon summary tables, per-taxon evidence tiers (T1 to T6) and a .fillet database for the "
+                    "GUI. Use 'fillet metagenome' or 'fillet batch' to also do screening and alignment.",
+    )
     c.add_argument("--input", nargs="+", required=True, help="One or more BLAST outfmt6/LAST blasttab files.")
     c.add_argument("--sample-id", nargs="+", help="Sample IDs matching --input. If omitted, inferred from filenames.")
     c.add_argument("--columns", default=None, help="Column names for tabular input. Default expects Fillet BLAST fields; standard 12-col BLAST also works.")
@@ -795,7 +819,7 @@ def build_parser() -> argparse.ArgumentParser:
                    help="Minimum reference sequence length in bp; sequences shorter than this are excluded during extraction and curation (default: 300; prevents 107 bp predicted ncRNA from consuming alignment DB slots ahead of mitochondrial genomes and mRNA)")
     c.add_argument("--max-ref-n-fraction", type=float, default=0.5, dest="max_ref_n_fraction",
                    help="Maximum fraction of N/ambiguous bases in a reference sequence [default: 0.5]")
-    c.add_argument("--verbose", action="store_true")
+    c.add_argument("--verbose", action="store_true", help="Print classification progress details.")
     c.add_argument(
         "--mode", default="auto", dest="mode",
         choices=["auto", "bacteria-genome", "animal-mito", "plant-chloroplast", "fungi-its", "mixed"],
@@ -851,12 +875,16 @@ def build_parser() -> argparse.ArgumentParser:
     v.add_argument("--assignments", required=True, help="Read assignment TSV from fillet classify.")
     v.add_argument("--summary", required=True, help="Taxon summary TSV from fillet classify.")
     add_taxonomy_args(v, required=True)
-    v.add_argument("--out-html", required=True)
-    v.add_argument("--max-viewer-reads", type=int, default=5000)
+    v.add_argument("--out-html", required=True, help="Path of the standalone HTML viewer to write.")
+    v.add_argument("--max-viewer-reads", type=int, default=5000,
+                   help="Max read examples embedded in the standalone HTML viewer (default: 5000).")
     v.add_argument("--out-sqlite", help="Optional path to also write a SQLite-backed viewer database.")
 
-    i = sub.add_parser("init", help="Create a runnable skeleton directory with config and sample sheets.")
-    i.add_argument("--outdir", required=True)
+    i = sub.add_parser(
+        "init", help="Create a runnable skeleton directory with config and sample sheets.",
+        description="Create a directory containing an example configuration file and sample sheets to edit.",
+    )
+    i.add_argument("--outdir", required=True, help="Directory to create the skeleton in.")
 
     a = sub.add_parser("run-align", help="Restartable BLAST or LAST alignment wrapper with chunks, ETA, resume, and Fillet-friendly output.")
     a.add_argument("--aligner", choices=["blast", "last"], default="blast",
@@ -887,14 +915,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_last_whole_read_arg(a)
     a.add_argument("--last-threads", type=int, help="LAST -P threads; default uses --threads.")
     a.add_argument("--last-m", type=int, default=1000, metavar="N", dest="last_m",
-                   help="Max initial seed matches per query position (-m). LAST's own default "
-                        "is 10; Fillet defaults to 1000 (as of the Phase13 --last-m "
-                        "investigation) since LAST's default silently excludes a read's own "
-                        "correct-species candidate at conserved loci shared by many congeners "
-                        "before it ever reaches classification — confirmed on real Phase13 data "
-                        "to cut region-wide false-positive burden by roughly 70 to 85 percent, "
-                        "with no TAS/recall cost in the clearer case. Pass --last-m 10 to "
-                        "restore LAST's original behavior.")
+                   help=_LAST_M_HELP)
     a.add_argument("--last-output-format", choices=["tab", "maf"], default="tab",
                    help="'tab' (blasttab via maf-convert, default) or 'maf' (raw MAF — preserves qseq/sseq for damage detection).")
 
@@ -953,14 +974,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_last_whole_read_arg(w)
     w.add_argument("--last-threads", type=int, help="LAST -P threads; default uses --threads.")
     w.add_argument("--last-m", type=int, default=1000, metavar="N", dest="last_m",
-                   help="Max initial seed matches per query position (-m). LAST's own default "
-                        "is 10; Fillet defaults to 1000 (as of the Phase13 --last-m "
-                        "investigation) since LAST's default silently excludes a read's own "
-                        "correct-species candidate at conserved loci shared by many congeners "
-                        "before it ever reaches classification — confirmed on real Phase13 data "
-                        "to cut region-wide false-positive burden by roughly 70 to 85 percent, "
-                        "with no TAS/recall cost in the clearer case. Pass --last-m 10 to "
-                        "restore LAST's original behavior.")
+                   help=_LAST_M_HELP)
     w.add_argument("--last-output-format", choices=["tab", "maf"], default="tab",
                    help="'tab' (blasttab via maf-convert, default) or 'maf' (raw MAF — preserves qseq/sseq for damage detection).")
     w.add_argument("--acc2taxid", help="Optional accession-to-taxid map, required/recommended for LAST.")
@@ -1062,12 +1076,21 @@ def build_parser() -> argparse.ArgumentParser:
                     help="TSV/CSV of pre-calibrated ¹⁴C dates to overlay as error bars. "
                          "Columns: name, depth_cm, median_BP, lo68, hi68, lo95, hi95.")
 
-    sv = sub.add_parser("serve-viewer", help="Serve a SQLite-backed Fillet viewer locally in your browser.")
+    sv = sub.add_parser(
+        "serve-viewer", help="Serve a SQLite-backed Fillet viewer locally in your browser.",
+        description="Serve a .fillet database as a web page, for use where the Qt GUI cannot run. "
+                    "Listens on this computer only unless --host is changed.",
+    )
     sv.add_argument("--db", required=True, help="Fillet .fillet database from classify/metagenome/batch.")
-    sv.add_argument("--host", default="127.0.0.1")
-    sv.add_argument("--port", type=int, default=8765)
+    sv.add_argument("--host", default="127.0.0.1", help="Address to listen on (default: 127.0.0.1, this computer only).")
+    sv.add_argument("--port", type=int, default=8765, help="TCP port to listen on (default: 8765).")
 
-    g = sub.add_parser("gui", help="Launch the Fillet interactive GUI viewer (requires PyQt6).")
+    g = sub.add_parser(
+        "gui", help="Launch the Fillet interactive GUI viewer (requires PyQt6).",
+        description="Open the interactive Fillet browser (taxonomy tree, authenticity spider chart, damage, "
+                    "coverage and community panels). Optionally open a .fillet database on startup. "
+                    "New analyses are prepared from File > New analysis (launch wizard), or with 'fillet wizard'.",
+    )
     g.add_argument("db", nargs="?", help="Optional .fillet database to open on startup.")
 
     # ── build-db ──────────────────────────────────────────────────────────────
@@ -1125,6 +1148,7 @@ Example:
     )
     bd.add_argument(
         "--verbose", "-v", action="store_true", default=True,
+        help="Print progress details (on by default; accepted for compatibility).",
     )
 
     # ── metagenome ────────────────────────────────────────────────────────────
@@ -1448,17 +1472,7 @@ Example:
                                 "damaged alignments that fall below LAST's auto threshold. "
                                 "Recommended for ancient DNA: 150–180. Default: LAST automatic.")
     met_align.add_argument("--last-m", type=int, default=1000, metavar="N", dest="last_m",
-                           help="Max initial seed matches per query position (-m). LAST's own "
-                                "default is 10; Fillet defaults to 1000 (as of the Phase13 "
-                                "--last-m investigation) since LAST's default silently excludes "
-                                "a read's own correct-species candidate at conserved loci shared "
-                                "by many congeners before it ever reaches classification — "
-                                "confirmed on real Phase13 data to cut region-wide false-positive "
-                                "burden by roughly 70 to 85 percent, with no TAS/recall cost in "
-                                "the clearer case. Pass --last-m 10 to restore LAST's original "
-                                "behavior. Raising further (10000+) for genuinely small reference "
-                                "sets (e.g. organelles-only) may help more; not validated for "
-                                "larger DBs.")
+                           help=_LAST_M_HELP)
     met_align.add_argument("--last-threads", type=int, metavar="N",
                            help="Threads for lastal (default: --threads).")
     met_align.add_argument("--evalue", default="1e-5", help=_PIPELINE_EVALUE_HELP)
@@ -1662,12 +1676,7 @@ Example:
                       help="LAST training file (last-train output). Default: bundled nt_adna.train.")
     _add_last_whole_read_arg(bmet)
     bmet.add_argument("--last-m", type=int, default=1000, metavar="N", dest="last_m",
-                      help="Max initial matches per query position in LAST (-m). LAST's own "
-                           "default is 10; Fillet defaults to 1000 (confirmed on real Phase13 "
-                           "data to cut region-wide false-positive burden by roughly 70 to 85 "
-                           "percent, see 'fillet metagenome --help' for the full rationale). "
-                           "Pass 10 to restore LAST's original behavior; 10000 may help small "
-                           "organelle-only DBs further.")
+                      help=_LAST_M_HELP)
     bmet.add_argument("--last-min-score", type=int, default=None, metavar="N", dest="last_min_score",
                       help="Minimum gapped alignment score for LAST (-e). "
                            "Use 150 with --damage-mode ancient to tighten specificity.")
@@ -1833,7 +1842,8 @@ Example:
         help="Original query reads (FASTA/FASTQ). Optional — mini-DB re-alignment uses "
              "read sequences stored in read_assignments.tsv (read_sequence field).",
     )
-    dcv.add_argument("--threads", type=int, default=_DEFAULT_THREADS)
+    dcv.add_argument("--threads", type=int, default=_DEFAULT_THREADS,
+                     help=f"Threads for the mini-DB build and alignment (default: {_DEFAULT_THREADS} = 80%% of available CPUs).")
     dcv.add_argument(
         "--max-clade-seqs", type=int, default=5000, dest="max_clade_seqs_per_taxon", metavar="N",
         help="Max reference sequences per taxon in mini DBs (default: 5000).",
@@ -1887,6 +1897,8 @@ Example:
     mg = sub.add_parser(
         "merge",
         help="Merge two or more Fillet databases (.fillet) into one.",
+        description="Merge several per-sample .fillet databases into one database so that they can be "
+                    "browsed together (for example as a stratigraphic series) in the GUI.",
     )
     mg.add_argument(
         "--input", "-i",
@@ -1979,6 +1991,8 @@ Example:
     bs = sub.add_parser(
         "batch-status",
         help="Show batch progress summary without re-running.",
+        description="Print a per-sample progress table for a running or finished 'fillet batch' "
+                    "(read from batch_progress.json in the output directory). Changes nothing.",
     )
     bs.add_argument("--outdir", "-o", required=True, help="Batch output directory (contains batch_progress.json).")
 
@@ -2271,7 +2285,8 @@ Example:
     be.add_argument("--no-keep-fasta", action="store_true", default=False, dest="no_keep_fasta",
                      help="Skip writing the round-trip keep-tier FASTA.")
     _add_severity_escalate_arg(be)
-    be.add_argument("--verbose", "-v", action="store_true", default=False)
+    be.add_argument("--verbose", "-v", action="store_true", default=False,
+                    help="Print progress details.")
 
     # ── bait-eval-rescore ─────────────────────────────────────────────────────
     br = sub.add_parser(
@@ -2635,6 +2650,8 @@ Examples:
     vr = sub.add_parser(
         "versions",
         help="Show versions of Fillet and all dependencies.",
+        description="Show the versions of Fillet and the external tools and Python packages it uses "
+                    "(useful for methods sections and bug reports).",
     )
     vr.add_argument("--export", "-o", metavar="FILE", default=None,
                     help="Write versions table to a TSV file.")
@@ -2814,7 +2831,8 @@ Examples:
     )
     _add_evidence_args(plaus)
     _add_never_implausible_args(plaus)
-    plaus.add_argument("--verbose", "-v", action="store_true", default=False)
+    plaus.add_argument("--verbose", "-v", action="store_true", default=False,
+                       help="Print progress details.")
 
     # ── build-nt-index ────────────────────────────────────────────────────────
     bni = sub.add_parser(
@@ -3304,12 +3322,7 @@ Example run:
     bt_align.add_argument("--last-train-file", metavar="FILE",
                           help="LAST training file. Default: bundled nt_adna.train.")
     bt_align.add_argument("--last-m", type=int, default=1000, metavar="N", dest="last_m",
-                          help="Max initial matches per query position in LAST (-m). LAST's own "
-                               "default is 10; Fillet defaults to 1000 (confirmed on real Phase13 "
-                               "data to cut region-wide false-positive burden by roughly 70 to 85 "
-                               "percent, see 'fillet metagenome --help' for the full rationale). "
-                               "Pass 10 to restore LAST's original behavior; 10000 may help small "
-                               "organelle-only DBs further.")
+                          help=_LAST_M_HELP)
     bt_align.add_argument("--last-min-score", type=int, default=None, metavar="N", dest="last_min_score",
                           help="Minimum gapped alignment score for LAST (-e). "
                                "Use 150 with --damage-mode ancient to tighten specificity.")
@@ -3455,6 +3468,11 @@ Example run:
         "--log-file", dest="log_file", default=None, metavar="PATH",
         help="Write a clean (no ANSI codes) copy of all batch output to this file.",
     )
+
+    from .wizard.cli_args import add_parsers as _add_wizard_parsers
+    _add_wizard_parsers(sub)
+    from .dbcli import add_parser as _add_db_parser
+    _add_db_parser(sub)
 
     return p
 
@@ -3902,6 +3920,13 @@ def _gate_params_for_display(cfg) -> Optional[Dict[str, str]]:
 
 
 def cmd_classify(args: argparse.Namespace) -> int:
+    from .preflight_guards import classify_guard_errors
+    _guard_errors, _guard_warnings = classify_guard_errors(args)
+    if _guard_errors:
+        print(f"Error: {_guard_errors[0]}", file=sys.stderr)
+        return 1
+    for _guard_warning in _guard_warnings:
+        print(f"Warning: {_guard_warning}", file=sys.stderr)
     # Direct `fillet classify` only: batch/metagenome callers (which set
     # analyses_outdir) already ran the preflight once at their own start.
     if not getattr(args, "analyses_outdir", None):
@@ -4929,6 +4954,7 @@ def cmd_build_db(args: argparse.Namespace) -> int:
         f"LAST DB: {result['output_prefix']}",
         file=sys.stderr,
     )
+    _register_built_databases([("last", str(result["output_prefix"]))])
     return 0
 
 
@@ -5039,73 +5065,18 @@ def cmd_batch(args: argparse.Namespace) -> int:
         print(f"    fillet batch --metadata {path} --outdir /results/mybatch ...")
         return 0
 
-    if not getattr(args, "metadata", None):
-        print("Error: --metadata is required", file=sys.stderr)
+    # Argument guards (required options, plausibility inputs, shared-DB-only flags under
+    # --no-shared-db, the --threads-per-sample warning) live in preflight_guards so the launch
+    # wizard runs the same checks. The first error is the one that has always been reported.
+    from .preflight_guards import batch_guard_errors
+    _guard_errors, _guard_warnings = batch_guard_errors(args)
+    if _guard_errors:
+        print(f"Error: {_guard_errors[0]}", file=sys.stderr)
         return 1
-    if not getattr(args, "outdir", None):
-        print("Error: --outdir is required", file=sys.stderr)
-        return 1
-    if not getattr(args, "nodes", None):
-        print("Error: --nodes (NCBI nodes.dmp) is required", file=sys.stderr)
-        return 1
-    if (err := _validate_plausibility_inputs(args)) is not None:
-        print(f"Error: {err}", file=sys.stderr)
-        return 1
+    for _guard_warning in _guard_warnings:
+        print(f"Warning: {_guard_warning}", file=sys.stderr)
     if _simulation_preflight(args):
         return 1
-
-    # These four are consumed only by _build_shared_db() in batch.py; the
-    # --no-shared-db per-sample path never reaches it, so they would be
-    # silently ignored -- same hard-error treatment as cmd_metagenome.
-    if not getattr(args, "use_shared_db", True):
-        _shared_db_only = [
-            flag for flag, dest in (
-                ("--anchor-pull", "anchor_pull"),
-                ("--organelle-cap", "organelle_cap_override"),
-                ("--organelle-diversity-n", "organelle_diversity_n_override"),
-                ("--barcode-per-locus-cap", "barcode_per_locus_cap_override"),
-            )
-            if getattr(args, dest, None) not in (None, False)
-        ]
-        if _shared_db_only:
-            print(
-                f"Error: {', '.join(_shared_db_only)} only "
-                f"{'works' if len(_shared_db_only) == 1 else 'work'} when 'fillet batch' "
-                f"builds a shared LAST DB; with --no-shared-db "
-                f"{'it' if len(_shared_db_only) == 1 else 'they'} would be silently "
-                f"ignored. Drop --no-shared-db or remove "
-                f"{'this flag' if len(_shared_db_only) == 1 else 'these flags'}.",
-                file=sys.stderr,
-            )
-            return 1
-
-    # 2026-10 audit finding: --threads-per-sample is accepted (with detailed
-    # help text promising real per-sample concurrency, matching the sibling
-    # `batch-metagenome` subcommand) but run_batch_pipeline()/batch.py has NO
-    # concurrency machinery at all -- every sample runs strictly
-    # sequentially, always using the FULL --threads count. A user relying on
-    # the documented behavior (e.g. --threads 128 --threads-per-sample 16
-    # expecting 8 samples x 16 threads) would silently get 128 threads on
-    # ONE sample at a time instead -- an operationally dangerous silent
-    # mismatch given this project's own past host-load-crisis history.
-    # Surfaced as a loud warning (prints even under -y/--yes, the exact
-    # non-interactive case most likely to hide this) rather than fixing it
-    # silently, since implementing real concurrency here is a feature build,
-    # not a one-line fix -- see `batch-metagenome`'s own real implementation
-    # if that's what's actually wanted.
-    # Defaults to None so the warning only fires for a flag the user actually
-    # typed, never on a plain default run.
-    _tps = getattr(args, "threads_per_sample", None)
-    if _tps is not None and _tps > 0 and args.threads // _tps > 1:
-        print(
-            f"Warning: --threads-per-sample {_tps} implies "
-            f"{args.threads // _tps} parallel samples, but 'fillet batch' has no "
-            f"concurrency support -- every sample runs sequentially using the "
-            f"full --threads {args.threads}. --threads-per-sample has NO effect "
-            f"here. Use 'fillet batch-metagenome' for real per-sample "
-            f"concurrency.",
-            file=sys.stderr,
-        )
 
     if not getattr(args, "yes", False):
         from .batchmeta import load_batch_metadata
@@ -5258,74 +5229,23 @@ def cmd_batch(args: argparse.Namespace) -> int:
 def cmd_metagenome(args: argparse.Namespace) -> int:
     """Stage-by-stage metagenomics pipeline with nice progress display."""
     from .batch import run_pipeline
-    from .batchmeta import is_two_color_platform, sample_id_errors
+    from .batchmeta import is_two_color_platform
 
-    for _err in sample_id_errors([args.sample_id], "--sample-id"):
-        print(f"Error: {_err}", file=sys.stderr)
+    # Argument guards (sample id, exactly one input, flags that only work on the shared-DB
+    # build path) live in preflight_guards so the launch wizard runs the same checks. The first
+    # error is the one that has always been reported.
+    from .preflight_guards import metagenome_guard_errors
+    _guard_errors, _guard_warnings = metagenome_guard_errors(args)
+    if _guard_errors:
+        print(f"Error: {_guard_errors[0]}", file=sys.stderr)
         return 1
+    for _guard_warning in _guard_warnings:
+        print(f"Warning: {_guard_warning}", file=sys.stderr)
     if _simulation_preflight(args):
         return 1
 
-    # Validate input: need exactly one of --query, --fastq-r1, or --bam
-    # (unless --from-stage is used, in which case --query may be auto-discovered)
-    has_query = bool(getattr(args, "query", None))
     has_fastq = bool(getattr(args, "fastq_r1", None))
     has_bam = bool(getattr(args, "bam", None))
-    has_from_stage = bool(getattr(args, "from_stage", None))
-    if sum([has_query, has_fastq, has_bam]) == 0 and not has_from_stage:
-        print("Error: provide one of --query, --fastq-r1, or --bam", file=sys.stderr)
-        return 1
-    if sum([has_query, has_fastq, has_bam]) > 1:
-        print("Error: --query, --fastq-r1, and --bam are mutually exclusive", file=sys.stderr)
-        return 1
-
-    # H4: --anchor-pull is a real, tested feature, but its implementation
-    # lives entirely inside run_pipeline()'s `if use_shared_db:` branch in
-    # batch.py (_build_shared_db()'s BFS-expansion step) -- `fillet metagenome`
-    # always calls run_pipeline() with use_shared_db=False (single sample, no
-    # group-DB concept applies), which routes to the single-sample pipeline
-    # entry point instead, and that entry point has no anchor_pull parameter
-    # anywhere. Passing --anchor-pull here would otherwise be accepted,
-    # forwarded as a kwarg that never reaches any code that acts on it, and
-    # silently do nothing -- fail loudly instead. Use `fillet batch` or
-    # `fillet batch-metagenome` (which both build a shared DB) for
-    # anchor-pull today.
-    if bool(getattr(args, "anchor_pull", False)):
-        print(
-            "Error: --anchor-pull is not supported by 'fillet metagenome' -- it only "
-            "works on the shared-DB build path used by 'fillet batch'. Passing it "
-            "here would be silently ignored (no anchor-pull would run), so this is "
-            "a hard error instead. Use 'fillet batch' if you need anchor-pull -- "
-            "'fillet batch-metagenome' does not support it either.",
-            file=sys.stderr,
-        )
-        return 1
-
-    # Same root cause and same fix pattern as the --anchor-pull guard just
-    # above: --organelle-cap/--organelle-diversity-n/--barcode-per-locus-cap
-    # are only consumed inside _build_shared_db()'s `if use_shared_db:`
-    # branch in batch.py -- `fillet metagenome` always calls run_pipeline()
-    # with use_shared_db=False, so these would otherwise be silently ignored
-    # rather than doing what their help text promises.
-    _shared_db_only_flags = [
-        ("--organelle-cap", "organelle_cap_override"),
-        ("--organelle-diversity-n", "organelle_diversity_n_override"),
-        ("--barcode-per-locus-cap", "barcode_per_locus_cap_override"),
-    ]
-    _passed_shared_db_only = [
-        flag for flag, dest in _shared_db_only_flags
-        if getattr(args, dest, None) is not None
-    ]
-    if _passed_shared_db_only:
-        print(
-            f"Error: {', '.join(_passed_shared_db_only)} {'is' if len(_passed_shared_db_only) == 1 else 'are'} "
-            f"not supported by 'fillet metagenome' -- {'it' if len(_passed_shared_db_only) == 1 else 'they'} only "
-            f"work on the shared-DB build path used by 'fillet batch'. Passing "
-            f"{'it' if len(_passed_shared_db_only) == 1 else 'them'} here would be silently ignored, so this is "
-            f"a hard error instead. Use 'fillet batch' if you need this.",
-            file=sys.stderr,
-        )
-        return 1
 
     # Resolve poly-G trim: explicit flag OR auto-detected from platform
     poly_g = getattr(args, "poly_g_trim", False)
@@ -5719,6 +5639,7 @@ def cmd_update_taxonomy(args: argparse.Namespace) -> int:
     )
     nodes, names = result["nodes_path"], result["names_path"]
     print(f"\n  Use with:  --nodes {nodes} --names {names}")
+    _register_built_databases([("taxonomy", os.path.dirname(str(nodes)))])
     return 0
 
 
@@ -6735,7 +6656,25 @@ def cmd_download_nt(args: argparse.Namespace) -> int:
     healthcheck = result.get("healthcheck")
     if healthcheck and not healthcheck.get("passed", True) and not healthcheck.get("error"):
         return 1
+    try:
+        built = [("nt_blast", str(result.get("outdir") or args.outdir))]
+        tax = result.get("taxonomy")
+        if isinstance(tax, dict) and tax.get("nodes_path"):
+            built.append(("taxonomy", os.path.dirname(str(tax["nodes_path"]))))
+    except Exception:  # noqa: BLE001 - registering is optional
+        built = []
+    if built:
+        _register_built_databases(built)
     return 0
+
+
+def _register_built_databases(items) -> None:
+    """After a successful build: record the new database(s) in the local registry (never fails the command)."""
+    try:
+        from .dbregistry import register_built
+        register_built(items)
+    except Exception as exc:  # noqa: BLE001 - the registry must never fail a finished build
+        print(f"note: could not record the new database in the Fillet database registry ({exc})", file=sys.stderr)
 
 
 def cmd_build_kraken_db(args: argparse.Namespace) -> int:
@@ -6751,7 +6690,7 @@ def cmd_build_kraken_db(args: argparse.Namespace) -> int:
     from .dbfetch import build_kraken_db, InsufficientDiskSpaceError
 
     try:
-        build_kraken_db(
+        _kraken_result = build_kraken_db(
             args.db_dir,
             args.blast_db_dir,
             args.nodes_path,
@@ -6768,6 +6707,12 @@ def cmd_build_kraken_db(args: argparse.Namespace) -> int:
     except (InsufficientDiskSpaceError, RuntimeError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
+    try:
+        _kraken_dir = _kraken_result["db_dir"]
+    except Exception:  # noqa: BLE001 - registering is optional
+        _kraken_dir = None
+    if _kraken_dir:
+        _register_built_databases([("kraken", str(_kraken_dir))])
     return 0
 
 
@@ -6792,7 +6737,7 @@ def cmd_build_palaeo_db(args: argparse.Namespace) -> int:
     )
 
     try:
-        build_palaeo_db(
+        _palaeo_result = build_palaeo_db(
             args.output,
             work_dir=args.work_dir,
             sources=sources,
@@ -6812,6 +6757,12 @@ def cmd_build_palaeo_db(args: argparse.Namespace) -> int:
     except RuntimeError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
+    try:
+        _palaeo_out = _palaeo_result["output"]
+    except Exception:  # noqa: BLE001 - registering is optional
+        _palaeo_out = None
+    if _palaeo_out:
+        _register_built_databases([("palaeo", str(_palaeo_out))])
     return 0
 
 
@@ -7875,6 +7826,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         return cmd_versions(args)
     if args.cmd == "migrate-output":
         return cmd_migrate_output(args)
+    if args.cmd == "run":
+        from .wizard.runner import run_main
+        return run_main(args)
+    if args.cmd == "wizard":
+        from .wizard.runner import wizard_main
+        return wizard_main(args)
+    if args.cmd == "db":
+        from .dbcli import run_db
+        return run_db(args)
     if args.cmd == "merge":
         from .viewer_sqlite import merge_viewer_dbs
         if len(args.input) < 2:

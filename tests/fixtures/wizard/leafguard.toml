@@ -1,0 +1,35 @@
+# Real-run validation, 2026-10-14: Cluster 6 "Mechanism A" + last-survivor/leaf guard +
+# no-orphan guard (Tyler's decision: go with Opus's T_int=0.50 recommendation). Fixes
+# the real family/order-level clade-loss problem found in the dual review of the
+# plain T=0.50 design (Drimys winteri/Winteraceae, Bacillus amyloliquefaciens/
+# Bacillaceae, Artemisia annua/Asteraceae lineage, Fraxinus excelsior/Oleeae all
+# survive under this design per two independent offline design passes, confirmed by a
+# follow-up fine-grained threshold sweep: TP_exact and net real-clade loss are both
+# exactly 0 at this config). min_composite_authenticity_v2 (0.50) governs INTERNAL
+# above-genus nodes (nodes that still have a live descendant); the new
+# min_composite_authenticity_v2_leaf (0.35) governs LEAF above-genus nodes (nodes with
+# no live descendant, where deletion would make a whole real clade unreportable). The
+# no-orphan guard (never delete a node with no surviving ancestor row) is always-on
+# whenever this composite_version is active, no separate config key needed.
+
+[summary]
+windows_rank_promote_threshold = 1.2
+composite_version = "hybrid_above_genus"
+min_composite_authenticity = 0.20
+min_composite_authenticity_v2 = 0.50
+min_composite_authenticity_v2_leaf = 0.35
+
+[weights]
+barcode_locus_weight = 0.05
+genus_evidence_alpha = 0.25
+genus_evidence_tie_fraction = 0.03
+genus_evidence_kingdoms = ["animals"]
+isolated_penalty_mode = "quality"
+isolated_penalty_quality_fraction = 0.90
+ref_taxid_mode = "max"
+
+[assignment]
+entropy_pool_by_species = true
+entropy_pullup_enabled = true
+unranked_threshold_lookdown_enabled = true
+em_lineage_prior_rank_ceiling = "genus"

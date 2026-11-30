@@ -1,0 +1,36 @@
+# Fillet run profile. Open it with `fillet wizard <this file>` or run it with `fillet run --profile <this file>`.
+# Only settings that differ from Fillet's defaults are listed. Comments added by hand are not kept when the wizard saves; use `description` for notes.
+
+[profile]
+spec_version = "1.0"
+name = "sampleA"
+workflow = "metagenome"
+created = 2026-11-11T12:00:00
+modified = 2026-11-11T12:00:00
+
+[inputs]
+fastq-r1 = "/work/fillet_runs/reads/sampleA_R1.fastq.gz"
+fastq-r2 = "/work/fillet_runs/reads/sampleA_R2.fastq.gz"
+sample-id = "sampleA"
+
+[databases]
+blast-db-dir = "/work/fillet_runs/nt"
+kraken-db = "/work/fillet_runs/kraken"
+names = "/work/fillet_runs/tax/names.dmp"
+nodes = "/work/fillet_runs/tax/nodes.dmp"
+
+[outputs]
+outdir = "/work/fillet_runs/sampleA"
+
+[compute]
+threads = "60%"
+
+[options]
+min-kraken-unique-kmers = 75
+uniqweight = false
+
+[config.weights]
+habitat_prior = 0.2
+
+[launch]
+python = "/opt/fillet/bin/python"

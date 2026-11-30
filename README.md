@@ -82,7 +82,7 @@ scoring well on easier, lower-complexity scenarios.
 
 ![Fate of all simulated reads, up+bac+euk+damage scenario](docs/assets/simulated_read_fate_phase14.png)
 
-_Benchmark note: Results from gargammel-simulated aDNA datasets. Simulation design and ground-truth taxa are derived from scenarios used in Murchie et al. (2026; Nature Communications, 17, 4868). These are Fillet-specific benchmarks conducted independently of that study. All 6 rows (table and figure) are computed by the same methodology (`V0.9-Phase13/Yukon/comparison/taxonomic_accuracy_score.py`, `classifier_tas_summary.csv`). Fillet's row is its own Phase 14 final-gated rerun (2026-08-29, current code)._
+_Benchmark note: Results from gargammel-simulated aDNA datasets. Simulation design and ground-truth taxa are derived from scenarios used in Murchie et al. (2026; Nature Communications, 17, 4868). These are Fillet-specific benchmarks conducted independently of that study. All 6 rows (table and figure) are computed by the same methodology (the Taxonomic Accuracy Score). Fillet's row is a final-gated rerun of the current code._
 
 ---
 
@@ -132,6 +132,8 @@ fillet metagenome \
 fillet gui results/MySample/Libraries/MySample.fillet
 ```
 
+Prefer a guided setup? `fillet wizard` (or `fillet wizard --text` in a terminal) is the recommended way to start. It explains the three databases Fillet needs (NCBI nt, NCBI taxonomy, KrakenUniq screening database) and the ecological plausibility table, helps you set them up, loads your sample sheet, asks ten key decisions with recommended answers, checks everything (`fillet run --check` runs the same checks without a window), and saves a run profile (`.fillet_run.toml`), a launch script and a README, then optionally starts the run in `screen`/`nohup` so it survives logout. Follow a run later with `fillet wizard --monitor`. Settings you do not change keep Fillet's defaults. See [docs/WIZARD.md](docs/WIZARD.md) for the full walkthrough.
+
 See [docs/GETTING_STARTED.md](docs/GETTING_STARTED.md) for a practical how-to guide (installation → single sample → batch → GUI → all post-classification tools), [FILLET_MANUAL.md](FILLET_MANUAL.md) for the full technical reference, and [docs/INSTALLATION.md](docs/INSTALLATION.md) for dependency setup.
 
 ---
@@ -176,7 +178,7 @@ Full dependency details: [docs/INSTALLATION.md](docs/INSTALLATION.md)
 
 | Database | Source | Notes |
 |---|---|---|
-| NCBI NT (BLAST format) | `fillet download-nt` (wraps NCBI's `update_blastdb.pl`) | ~700 GB; used by `blastdbcmd` to extract sequences |
+| NCBI NT (BLAST format) | `fillet download-nt` (wraps NCBI's `update_blastdb.pl`) | Several hundred gigabytes (about 700 GB for a current snapshot); used by `blastdbcmd` to extract sequences |
 | NCBI Taxonomy | `fillet update-taxonomy`, or automatically as part of `fillet download-nt` | `nodes.dmp` + `names.dmp`; a **separate** download from NT, not derived from it |
 | KrakenUniq / Kraken2 NT DB | `fillet build-kraken-db` (wraps `krakenuniq-build`), or a prebuilt DB from SciLifeLab [1] | Used for fast first-pass screening |
 | NT accession index | `fillet download-nt` (built automatically), or standalone via `fillet build-nt-index` | `nt_accession_index.tsv.gz`; enables RefKing per-kingdom filtering |
@@ -191,9 +193,7 @@ exactly which flags each command needs from the others.
 Before running `fillet metagenome` / `fillet batch`, you need an NT BLAST database and a
 KrakenUniq screening database built from it. Fillet ships two commands that handle both,
 wrapping NCBI's own `update_blastdb.pl` and KrakenUniq's own `krakenuniq-build` rather than
-reimplementing either. Both commands (plus `build-nt-index` and `check-db`) show a live progress
-display for the long, previously-silent steps involved — real percentages where the underlying
-tool reports them, honest elapsed-time-only where it genuinely can't.
+reimplementing either. Both commands (plus `build-nt-index` and `check-db`) show their progress as they run.
 
 **Workflow A — fully Fillet-managed, one command for everything `build-kraken-db` needs.**
 
@@ -204,17 +204,10 @@ tool reports them, honest elapsed-time-only where it genuinely can't.
 # --outdir/taxonomy/ -- everything build-kraken-db needs, from one command. Also writes a
 # fillet_manifest.json, then prints a ready-to-run `fillet build-kraken-db` command with
 # every path already filled in.
-fillet download-nt --outdir /data/ncbi-nt/2026-09-07
+fillet download-nt --outdir /data/ncbi-nt
 ```
 
-**Don't assume the date you start the download on is the snapshot's real date.** The
-`2026-09-07` above is illustrative, not authoritative — NCBI's underlying NT snapshot metadata
-can lag the calendar date by several days (see the confirmed `2026-07-27`-vs-`Jul 20, 2026` case
-in Workflow B below). `download-nt` already resolves the real snapshot date from the BLAST DB's
-own metadata (never from `--outdir`'s name or from today's date) and prints it clearly when it
-finishes — e.g. `Real NT snapshot date (from BLAST DB metadata): 2026-08-31` — plus a WARNING if
-`--outdir`'s own basename looks date-shaped but doesn't match. Use the printed real date, not
-today's, if you want a self-documenting directory name.
+The folder name and the download date are not reliable; Fillet reads the snapshot date from the database itself and prints it. `download-nt` resolves the snapshot date from the BLAST DB's own metadata (never from `--outdir`'s name or from today's date) and prints it when it finishes, plus a WARNING if `--outdir`'s own basename looks date-shaped but does not match. Use the printed date if you want a self-documenting directory name.
 
 Already maintain a separate, shared taxonomy directory reused across multiple NT downloads
 instead of a fresh copy each time? Pass `--skip-taxonomy` (and run `fillet update-taxonomy`
@@ -238,9 +231,9 @@ guess for you), or construct it yourself:
 ```bash
 fillet build-kraken-db \
   --db-dir /data/kraken_dbs \
-  --blast-db-dir /data/ncbi-nt/2026-09-07 \
-  --nodes /data/ncbi-nt/2026-09-07/taxonomy/nodes.dmp \
-  --accession-index /data/ncbi-nt/2026-09-07/nt_accession_index.tsv.gz \
+  --blast-db-dir /data/ncbi-nt \
+  --nodes /data/ncbi-nt/taxonomy/nodes.dmp \
+  --accession-index /data/ncbi-nt/nt_accession_index.tsv.gz \
   --auto-name-db-dir \
   --build-tier server
 ```
@@ -264,14 +257,12 @@ fillet build-kraken-db \
 lab-shared copy, a mirror)? Just point `--blast-db-dir` at it and skip step 1 — this is still
 safe, because the NT snapshot date Fillet uses for naming/manifests is read from the BLAST DB's
 own metadata (`blastdbcmd -db nt -info`), never trusted from your directory's name or from
-today's date. That distinction is real, not theoretical: a directory literally named
-`2026-07-27` was confirmed, via `blastdbcmd -info`, to actually contain a snapshot NCBI dated
-`Jul 20, 2026` — a full week earlier.
+today's date: the folder name and the download date are not reliable.
 
 ```bash
 EXISTING_NT=/path/to/your/existing/nt   # already downloaded some other way -- no download-nt needed
 
-# If your existing copy doesn't already have an accession index, build one first (~2-4 hours):
+# If your existing copy doesn't already have an accession index, build one first (several hours):
 fillet build-nt-index --blast-db-dir "$EXISTING_NT"
 # writes $EXISTING_NT/nt_accession_index.tsv.gz by default; pass --output to put it elsewhere
 
@@ -282,7 +273,7 @@ fillet update-taxonomy --outdir /data/taxonomy/
 fillet build-kraken-db \
   --db-dir /data/kraken_dbs \
   --blast-db-dir "$EXISTING_NT" \
-  --nodes /data/taxonomy/2026-09-07/nodes.dmp \
+  --nodes /data/taxonomy/YYYY-MM-DD/nodes.dmp \
   --accession-index "$EXISTING_NT/nt_accession_index.tsv.gz" \
   --auto-name-db-dir --build-tier server
 ```
@@ -307,8 +298,7 @@ build-kraken-db` builds a screening database covering complete bacterial/archaea
 organelle genomes (mitochondrial/chloroplast) for eukaryotes, and taxonomic marker/barcode genes
 (16S, ITS, CO1, rbcL, matK, etc.) — but **excludes eukaryote nuclear (chromosomal) genomes**,
 predicted/computational sequences, and synthetic constructs. **If you need nuclear-genome-level
-resolution for eukaryotes, Fillet (as of v1) does not support that** in its default screening
-database — eukaryote nuclear genomes make up ~76% of NCBI NT's total size, and including them
+resolution for eukaryotes, Fillet's default screening database does not include eukaryote nuclear genomes** — eukaryote nuclear genomes make up ~76% of NCBI NT's total size, and including them
 would require a database an order of magnitude larger (tens of TB at build time), worse
 cross-species false-positive behavior at the screening stage, and impractical per-sample
 screening time. See
@@ -333,9 +323,14 @@ reach for which, and the full background.
 
 ## CLI Reference
 
-The full subcommand list (`fillet --help`), grouped by role — 32 subcommands total:
+The full subcommand list (`fillet --help`), grouped by role — 38 subcommands total:
 
 ```
+# Guided setup (launch wizard) and local database registry
+fillet wizard                Open the launch wizard (window; --text for a terminal version; --monitor follows a run; --resume reopens)
+fillet run                   Check (--check), print (--print-command), write (--emit) or run saved wizard profiles (.fillet_run.toml)
+fillet db                    List, register, forget or scan the local database registry (NT, taxonomy, Kraken, LAST databases)
+
 # Primary pipeline
 fillet metagenome            Full pipeline: FASTQ → screen → build DB → align → classify
 fillet batch                 Run the full pipeline on all samples from a metadata spreadsheet
@@ -363,7 +358,7 @@ fillet bait-eval             Evaluate a FlyForge bait panel's on/off-target hybr
 fillet bait-eval-rescore     Recompute bait-eval lineage severity for an existing bait_eval.tsv (no re-alignment)
 fillet plausibility          Build an ecological plausibility TSV from GBIF and palaeo databases (FlyGuide integration)
 fillet merge                 Merge multiple .fillet databases into a .fltcomp comparison file
-fillet migrate-output        Migrate pre-v0.9 output directory layout to v0.9 structure
+fillet migrate-output        Migrate a flat output directory layout to the structured layout
 fillet compress              Compress a .fillet or .fltcomp database for sharing or archiving
 fillet decompress            Decompress a .fillet.zip or .fillet.zst archive back to a SQLite database
 fillet versions              Print software versions for methods-section reproducibility
@@ -374,7 +369,10 @@ fillet update-taxonomy       Download NCBI's taxdump and extract nodes.dmp/names
 fillet build-nt-index        Build nt_accession_index.tsv.gz for a BLAST DB directory
 fillet check-db              Verify BLAST DB accession integrity (detects corrupted NT volumes)
 fillet build-kraken-db       Build a KrakenUniq screening DB from an NT BLAST DB (see "Getting Fillet Ready" above)
+fillet build-palaeo-db       (Re)build Fillet's bundled offline Quaternary palaeo-database used by plausibility
 ```
+
+Every command documents its options with `fillet COMMAND -h`; `fillet -h` ends with a quick-start list.
 
 ### Key `fillet metagenome` / `fillet batch` options
 
@@ -385,7 +383,7 @@ sample's classification pass.
 
 | Option | Default | Description |
 |---|---|---|
-| `--ref-mode` | `organelles-prokaryotes` | Reference selection strategy. `organelles-prokaryotes` (default): organelle + capped prokaryote whole-genome sequences (recommended for sedaDNA, and for mixed bacteria+eukaryote aDNA batches). `full`: all NT sequences for screened taxids. `organelles-only`: organelle sequences only. `organelles-markers`: organelles + marker genes. `organelles-prokaryotes-no-plant-mito` exists but is **not recommended** — validated to increase plant-taxon false positives even in chloroplast-only samples (plant mito references act as an ambiguity dampener via cross-hitting related species' embedded chloroplast-derived sequence; see the manual's §"Key Parameter Decisions Explained"). Plant mitochondrial references are included by default everywhere else. |
+| `--ref-mode` | `organelles-prokaryotes` | Reference preset. `organelles-prokaryotes` (default): organelle genomes and barcode markers for eukaryotes plus capped prokaryote whole-genome sequences (recommended for sedaDNA, and for mixed bacteria+eukaryote aDNA batches). The per-kingdom caps (manual section 6.3) apply to every taxon whose kingdom can be read from the taxonomy whichever preset is chosen, so `full`, `organelles-only` and `organelles-markers` differ from the default only for taxa of undetermined kingdom. `organelles-prokaryotes-no-plant-mito` exists but is **not recommended** — validated to increase plant-taxon false positives even in chloroplast-only samples (plant mito references act as an ambiguity dampener via cross-hitting related species' embedded chloroplast-derived sequence; see the manual's §"Key Parameter Decisions Explained"). Plant mitochondrial references are included by default everywhere else. |
 | `--organelle-cap` / `--organelle-diversity-n` | unset (kingdom defaults, e.g. 15/8 for animals) | Override the diversity-selected organelle reference fetch-pool/keep-target caps (see the manual's §6.3.1 for the full per-kingdom cap table). `--organelle-cap 30 --organelle-diversity-n 10-15` is a reasonable increase to try if a species-of-interest is losing reference accessions to length-based tie-breaks — measured at only ~1.5–3.5 extra minutes of `lastdb` build time on a real production DB. Won't rescue every species (some, like moose/*Alces alces*, have reference depositions deep enough to need a much higher cap). |
 | `--mode` | `auto` | Classification parameter set. `auto` (default): no profile, uses TOML config/explicit CLI flags only. `mixed` (recommended for most aDNA work): multi-kingdom noise-node suppression. Also: `bacteria-genome`, `animal-mito`, `plant-chloroplast`, `fungi-its`. |
 | `--damage-mode` | `auto` | `ancient`: apply the bundled damage-aware substitution matrix. `modern`: standard matrix. `auto`: detect from damage statistics. |
@@ -491,8 +489,8 @@ assigned to family or order — the true LCA.
 
 ### Stage 6 — EM refinement (Expectation-Maximization)
 
-After an initial classification pass, three rounds of EM refinement re-weight all read
-assignments using within-sample abundance estimates as Bayesian priors:
+After an initial classification pass, an EM refinement pass (`--em-iterations`, default 1) re-weights
+ambiguous read assignments (posterior below 0.80) using within-sample abundance estimates as priors:
 
 - **E-step**: given current taxon abundance estimates, compute the posterior probability
   that each read belongs to each taxon it has hits to
@@ -770,9 +768,9 @@ rules ensure each kingdom is represented by its most informative reference seque
   taxon; length cap: real genomes typically ≤ 10 Mb, hard ceiling enforced at 15 Mb (safety
   margin above typical genome size); short amplicons (≤ 1,500 bp) excluded. Complete genomes
   are preferred because they provide full-genome breadth evidence, enabling stacking detection.
-- **Eukaryotes (animals)**: mitochondrial genomes only (`--ref-mode organelles-only`) or
-  mitochondria + nuclear chromosomes up to a length ceiling (`--ref-mode organelles-prokaryotes`).
-  Mitochondria are always included as they provide the richest ancient DNA signal for animals.
+- **Eukaryotes (animals)**: mitochondrial genomes (up to 15 fetched, the 8 most diverse kept) plus
+  barcode markers; nuclear chromosomes are never included. Mitochondria provide the richest
+  ancient DNA signal for animals.
 - **Plants**: chloroplast genomes only (`nuclear_chrom_cap=0`). Plant nuclear chromosomes
   are excluded because conserved nuclear loci (rbcL, matK, intergenic tRNAs) are shared
   across entire plant families, making classification to species or genus impossible and
@@ -792,7 +790,7 @@ against this shared LAST DB. This is the recommended approach because:
 - Memory usage is reduced: the shared LAST DB is loaded into OS page cache once and reused
   by every sample's alignment (including the concurrent samples of `batch-metagenome`).
 
-The shared DB is stored in `RunData/shared_last_db/` under the batch output directory and is
+The shared DB is stored in `shared_last_db/` directly under the batch output directory and is
 reused on `--resume` restarts.
 
 ### Per-sample DB (single-sample mode)
@@ -826,7 +824,7 @@ at zero false-negative cost in all validated benchmark scenarios.
 
 ## Output files
 
-v0.9 output uses a structured folder layout under `{outdir}`:
+Output uses a structured folder layout under `{outdir}`:
 
 | Path | Description |
 |---|---|
@@ -834,7 +832,7 @@ v0.9 output uses a structured folder layout under `{outdir}`:
 | `Libraries/{merged_group}.fltmerge` | Pre-LCA merged replicate database (MAF-merged across libraries) |
 | `Libraries/Batched-Compare/batch.fltcomp` | Multi-sample comparison database (all samples merged) |
 | `Libraries/Merged-Replicates/` | Merged-replicate working files (pre-LCA MAF merges) |
-| `RunData/{prefix}/` | Per-sample working files: screening, alignment chunks, subset DB |
+| `RunData/{prefix}/` | Per-sample working files: screening, alignment chunks, RefKing DB |
 | `Analyses/{prefix}/` | Per-sample outputs: TSVs below, plus damage/FLD plots, deconvolution results |
 | `Analyses/{prefix}/{prefix}.taxon_summary.tsv` | Per-taxon TSV: reads, damage, breadth, posterior, blank fraction, composite authenticity, RPM, quality flags |
 | `Analyses/{prefix}/{prefix}.read_assignments.tsv` | Per-read TSV: assigned taxid, posterior, entropy, damage scores, EM refinement flag |
@@ -854,7 +852,7 @@ same folder and replicate-group pseudo-samples (whose rows sit alongside their
 member libraries). A sample that is renamed or dropped keeps appearing until its
 `Analyses/<sample>/` folder (or its `fillet_exports.samples` file) is removed. A
 replicate-group merge that fails removes its own sidecar so it is not folded in.
-Rows written by older versions for samples without a per-sample folder are kept.
+Rows for samples without a per-sample folder are kept.
 Sample IDs are used as folder names, so IDs that are empty, contain `/` or `\`,
 start with `.`, or contain control characters are rejected up front.
 A plain `fillet classify -o DIR` keeps writing the five files directly into

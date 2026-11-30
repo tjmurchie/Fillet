@@ -12,8 +12,8 @@
 |---|---|---|
 | Python | 3.10 | 3.11 tested and recommended |
 | conda / mamba | any | mamba is significantly faster for env solving |
-| RAM | 16 GB | 64 GB+ recommended if using Kraken2 standard (222 GB hash) |
-| Disk | 500 GB+ | NT BLAST DB (~80 GB) + Kraken2 standard (~222 GB) + outputs |
+| RAM | 16 GB | 64 GB+ recommended if using Kraken2 standard (222 GB hash); the KrakenUniq screening-database build needs from a few hundred GB to about 1 TB or more, depending on the build size you choose |
+| Disk | 1 TB+ for a Kraken2 setup; several TB for the full set | NT BLAST DB (several hundred gigabytes; about 700 GB for a current snapshot) + screening database (about 400 to 1,500 GB during the build, depending on the build size) or Kraken2 standard (~222 GB) + outputs |
 
 External tools required at runtime (installable via conda — see below):
 
@@ -158,7 +158,7 @@ Requires BLAST+ (`update_blastdb.pl` must be on PATH):
 ```bash
 mkdir -p /data/blast/nt
 cd /data/blast/nt
-# Download and decompress all NT volumes (~80 GB, may take several hours)
+# Download and decompress all NT volumes (several hundred gigabytes, many hours)
 update_blastdb.pl --decompress nt
 ```
 
@@ -186,7 +186,7 @@ fillet update-taxonomy --outdir /data/taxonomy/
 Pass the dated directory to classify:
 
 ```bash
-fillet classify --taxonomy /data/taxonomy/2026-03-31/ ...
+fillet classify --taxonomy /data/taxonomy/YYYY-MM-DD/ ...
 ```
 
 ### Kraken2 Standard Database
@@ -221,10 +221,10 @@ kraken2-build --standard --db /data/kraken2-standard --threads 32
 > excludes **eukaryote nuclear (chromosomal) genomes** — bacteria, archaea, and viruses keep
 > their nuclear/complete genomes, since that's their primary identifying sequence.
 >
-> **If you need eukaryote nuclear-genome-level resolution, Fillet (as of v1) does not support
-> that** via this default database. This isn't an oversight — it's a deliberate tradeoff:
-> eukaryote nuclear genomes are ~76% of NCBI NT's total size (confirmed by a full pass over the
-> NT accession index, 2026-09-03), they carry long cross-species-conserved regions that produce
+> **If you need eukaryote nuclear-genome-level resolution, Fillet's default screening database
+> does not include eukaryote nuclear genomes.** This isn't an oversight — it's a deliberate tradeoff:
+> eukaryote nuclear genomes are ~76% of NCBI NT's total size (measured by a full pass over the
+> NT accession index), they carry long cross-species-conserved regions that produce
 > real false positives at the screening stage, and every read of every sample gets screened
 > against this database, so its size drives both build time and per-sample runtime directly.
 > Including full nuclear genomes would need a database an order of magnitude larger — tens of TB
@@ -232,32 +232,28 @@ kraken2-build --standard --db /data/kraken2-standard --threads 32
 > [FILLET_MANUAL.md §6.10](../FILLET_MANUAL.md#610-the-krakenuniq-screening-database-fillet-build-kraken-db)
 > for the full rationale.
 
-**Option A (recommended): build with Fillet's own tools.** Each step below shows a live progress
-display (real percentages where the underlying tool reports them, honest elapsed-time-only where
-it doesn't) instead of running silently for hours.
+**Option A (recommended): build with Fillet's own tools.** Each step below shows its progress as it runs.
 
 ```bash
-# 1. Download NT (resumable; auto-verifies integrity + builds the accession index). As of
-#    2026-09-11 this ALSO downloads NCBI's taxonomy dump automatically (into
-#    /data/blast/nt/taxonomy/, unless --skip-taxonomy or --taxonomy-outdir DIR says
-#    otherwise) -- step 2 below is now only needed if you deliberately skipped that or
-#    want a taxonomy refresh independent of this particular NT download. Either way,
-#    build-kraken-db in step 3 still needs --nodes/--accession-index passed explicitly;
-#    it never looks inside --blast-db-dir for them on its own.
+# 1. Download NT (resumable; auto-verifies integrity + builds the accession index). This ALSO
+#    downloads NCBI's taxonomy dump automatically (into /data/blast/nt/taxonomy/, unless
+#    --skip-taxonomy or --taxonomy-outdir DIR says otherwise) -- step 2 below is only needed
+#    if you deliberately skipped that or want a taxonomy refresh independent of this
+#    particular NT download. Either way, build-kraken-db in step 3 still needs
+#    --nodes/--accession-index passed explicitly; it never looks inside --blast-db-dir for
+#    them on its own.
 fillet download-nt --outdir /data/blast/nt
 #    Finishes by printing a ready-to-run `fillet build-kraken-db` command with every path
 #    already filled in -- copy that instead of retyping step 3's paths by hand. It also
-#    prints the REAL NT snapshot date, resolved from the BLAST DB's own metadata -- never
-#    trust today's calendar date or a directory name for this; NCBI's snapshot metadata can
-#    lag by several days (a confirmed real case: a directory named 2026-07-27 actually held
-#    a Jul 20, 2026 snapshot). If you want a self-documenting --outdir name, rename it to the
-#    date download-nt prints, not the date you started the download on.
+#    prints the NT snapshot date, resolved from the BLAST DB's own metadata. The folder name
+#    and the download date are not reliable; Fillet reads the snapshot date from the
+#    database itself and prints it.
 
 # 2. OPTIONAL -- only if you skipped taxonomy above, or want a separate/shared taxonomy
 #    directory reused across multiple NT downloads instead of a fresh copy each time.
 fillet update-taxonomy --outdir /data/taxonomy/
 #    Creates /data/taxonomy/YYYY-MM-DD/nodes.dmp -- match that real dated subfolder in
-#    --nodes below, not the literal "2026-03-31" placeholder shown here.
+#    --nodes below.
 
 # 3. Build the KrakenUniq screening database. --db-dir/--blast-db-dir/--nodes/
 #    --accession-index are all required; --build-tier controls how hard to shrink the
@@ -270,12 +266,11 @@ fillet build-kraken-db \
   --build-tier server
 ```
 
-> **Note (2026-09-05):** `--build-tier` size boundaries (`workstation`/`server`/`hpc`) are now
-> grounded in one real build (`kraken_mediumscale_test_v2`, ~1/72nd of full-NT scale) that
-> measured peak RAM at ~1.01x the final k-mer database size and peak disk at ~3.2x -- not yet
-> independently validated at each tier's own scale, so treat these as a starting recommendation,
-> not a final answer. `server` is a reasonable starting point for a typical lab server; run
-> `fillet build-kraken-db --help` for current definitions.
+> **Note:** `--build-tier` size boundaries (`workstation`/`server`/`hpc`) are starting
+> recommendations: peak RAM is about 1.0 times the final k-mer database size, and the disk
+> estimates come from a full-scale build (see FILLET_MANUAL.md section 6.10.5). `server` is a
+> reasonable starting point for a typical lab server; run `fillet build-kraken-db --help` for
+> current definitions.
 >
 > **`--auto-name-db-dir` / `--db-name-prefix` / `--db-name-suffix`** (not shown above, all
 > optional): with `--auto-name-db-dir`, `--db-dir` is instead treated as a *parent* directory and
@@ -395,8 +390,8 @@ fillet metagenome \
     --screener kraken2 \
     --kraken-db /data/kraken2-standard \
     --blast-db-dir /data/blast/nt \
-    --nodes /data/taxonomy/2026-03-31/nodes.dmp \
-    --names /data/taxonomy/2026-03-31/names.dmp \
+    --nodes /data/taxonomy/YYYY-MM-DD/nodes.dmp \
+    --names /data/taxonomy/YYYY-MM-DD/names.dmp \
     --threads 16 \
     --min-length 35 \
     --em-iterations 10

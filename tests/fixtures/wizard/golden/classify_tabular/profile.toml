@@ -1,0 +1,24 @@
+# Fillet run profile. Open it with `fillet wizard <this file>` or run it with `fillet run --profile <this file>`.
+# Only settings that differ from Fillet's defaults are listed. Comments added by hand are not kept when the wizard saves; use `description` for notes.
+
+[profile]
+spec_version = "1.0"
+name = "tab"
+workflow = "classify"
+created = 2026-11-11T12:00:00
+modified = 2026-11-11T12:00:00
+
+[inputs]
+input = ["/work/fillet_runs/aligned/s1.tsv", "/work/fillet_runs/aligned/s2.tsv"]
+sample-id = "s1"
+
+[databases]
+names = "/work/fillet_runs/tax/names.dmp"
+nodes = "/work/fillet_runs/tax/nodes.dmp"
+
+[outputs]
+outdir = "/work/fillet_runs/tab/out"
+
+[launch]
+python = "/opt/fillet/bin/python"
+method = "foreground"

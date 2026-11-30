@@ -1,0 +1,13 @@
+env \
+  PYTHONPATH=/work/fillet_runs/pinned/src \
+  /opt/fillet/bin/python \
+  -m fillet.cli metagenome \
+  --from-stage classify \
+  --maf /work/fillet_runs/sampleA/sampleA.maf.gz \
+  --sample-id sampleA \
+  --blast-db-dir /work/fillet_runs/nt \
+  --names /work/fillet_runs/tax/names.dmp \
+  --nodes /work/fillet_runs/tax/nodes.dmp \
+  --threads 16 \
+  --yes \
+  --outdir /work/fillet_runs/sampleA

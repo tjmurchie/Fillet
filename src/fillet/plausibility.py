@@ -61,6 +61,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
@@ -69,6 +70,43 @@ from . import palaeo_geo
 from .palaeo_geo import GBIF_OBSERVATION_BASIS
 
 log = logging.getLogger(__name__)
+
+# ---------------------------------------------------------------------------
+# Optional structured progress (off by default)
+# ---------------------------------------------------------------------------
+
+#: Set to a non-empty value other than "0" to print one ``@@fillet-progress {json}`` line per build event to
+#: stderr. Nothing is printed otherwise.
+PROGRESS_ENV = "FILLET_PROGRESS_EVENTS"
+PROGRESS_PREFIX = "@@fillet-progress "
+_progress_sink: Optional[Any] = None
+
+
+def set_progress_sink(sink: Optional[Any]) -> None:
+    """Install (or, with None, remove) an in-process callback ``sink(event: dict)`` that receives every build event.
+
+    An exception raised by the sink propagates out of the build (a caller can use that to cancel between queries)."""
+    global _progress_sink
+    _progress_sink = sink
+
+
+def progress_enabled() -> bool:
+    return _progress_sink is not None or os.environ.get(PROGRESS_ENV, "").strip() not in ("", "0")
+
+
+def emit_progress(event: str, **fields: Any) -> None:
+    """Report one build event to the installed sink and, when :data:`PROGRESS_ENV` is set, to stderr as a JSON line."""
+    if not progress_enabled():
+        return
+    payload: Dict[str, Any] = {"event": event, **fields}
+    if _progress_sink is not None:
+        _progress_sink(payload)
+    if os.environ.get(PROGRESS_ENV, "").strip() not in ("", "0"):
+        try:
+            sys.stderr.write(PROGRESS_PREFIX + json.dumps(payload, default=str, sort_keys=True) + "\n")
+            sys.stderr.flush()
+        except (OSError, ValueError):
+            pass
 
 # ---------------------------------------------------------------------------
 # Age → scale factor and period name
@@ -1197,10 +1235,38 @@ def collect_gbif_layer(
     guard = _OfflineGuard() if offline else None
     env = guard.__enter__() if guard is not None else None
 
-    def _query(taxon: str, bbox_t: Tuple[float, float, float, float], out_csv: Path) -> bool:
-        if env is None:  # the online call keeps its historical signature
-            return _run_gbif_query(fg_dir, taxon, bbox_t, out_csv, cache_dir, cfg.gbif_basis_of_record)
-        return _run_gbif_query(fg_dir, taxon, bbox_t, out_csv, cache_dir, cfg.gbif_basis_of_record, env=env)
+    tracking = progress_enabled()
+    counter = {"n": 0}
+    total_queries = 0
+    if tracking:
+        distinct = len(dict.fromkeys(tier_bboxes))
+        fine = ([g for g in _ECO_DENSITY_BREAKDOWN_GROUPS
+                 if g not in {x.lower() for x in taxa_groups}] if "animals" in {x.lower() for x in taxa_groups} else [])
+        total_queries = distinct * len(taxa_groups) + len(fine)
+        emit_progress("stage", stage="gbif", state="start", total=total_queries)
+
+    def _query(taxon: str, bbox_t: Tuple[float, float, float, float], out_csv: Path, tier: int = 0) -> bool:
+        if tracking:
+            counter["n"] += 1
+            emit_progress("query", state="start", source="GBIF", group=taxon, tier=tier, n=counter["n"],
+                          total=total_queries)
+            started = time.monotonic()
+        try:
+            if env is None:  # the online call keeps its historical signature
+                ok = _run_gbif_query(fg_dir, taxon, bbox_t, out_csv, cache_dir, cfg.gbif_basis_of_record)
+            else:
+                ok = _run_gbif_query(fg_dir, taxon, bbox_t, out_csv, cache_dir, cfg.gbif_basis_of_record, env=env)
+        except Exception:
+            if tracking:
+                emit_progress("query", state="done", source="GBIF", group=taxon, tier=tier, n=counter["n"],
+                              total=total_queries, ok=False, seconds=round(time.monotonic() - started, 2))
+            raise
+        if tracking:
+            info = _count_gbif_species_and_occurrences(out_csv) if ok and out_csv.exists() else {}
+            emit_progress("query", state="done", source="GBIF", group=taxon, tier=tier, n=counter["n"],
+                          total=total_queries, ok=bool(ok), seconds=round(time.monotonic() - started, 2),
+                          species=int(info.get("n_species", 0)), records=int(info.get("total_occurrence_count", 0)))
+        return ok
 
     try:
         with tempfile.TemporaryDirectory(prefix="fillet_plaus_") as tmpdir:
@@ -1215,7 +1281,7 @@ def collect_gbif_layer(
                 seen_bboxes.append(bbox_t)
                 for group in taxa_groups:
                     out_csv = tmp / f"gbif_{group}_t{tier_i}.csv"
-                    ok = _query(group, bbox_t, out_csv)
+                    ok = _query(group, bbox_t, out_csv, tier_i)
                     if ok:
                         rows = _load_gbif_csv(out_csv)
                         if tier_i == 0:
@@ -1233,7 +1299,7 @@ def collect_gbif_layer(
                     if fine_group in taxa_groups_lower or fine_group in group_density:
                         continue
                     out_csv = tmp / f"gbif_density_{fine_group}_t0.csv"
-                    ok = _query(fine_group, tier_bboxes[0], out_csv)
+                    ok = _query(fine_group, tier_bboxes[0], out_csv, 0)
                     if ok:
                         group_density[fine_group] = _count_gbif_species_and_occurrences(out_csv)
                     elif offline:
@@ -1241,6 +1307,8 @@ def collect_gbif_layer(
     finally:
         if guard is not None:
             guard.__exit__(None, None, None)
+    if tracking:
+        emit_progress("stage", stage="gbif", state="done", total=total_queries)
     return gbif_rows, group_density
 
 
@@ -1296,6 +1364,12 @@ def generate_plausibility(
         )
 
     fg_dir = _find_flyguide_dir(cfg)
+    if progress_enabled():
+        emit_progress("plan", age_years=cfg.age_years, period=period_label, bbox=list(tier_bboxes[0]),
+                      groups=list(cfg.taxa_groups or ["animals", "plants"]), gbif=bool(fg_dir is not None and cfg.include_gbif),
+                      palaeo=bool(palaeo_on), flyguide=fg_dir is not None, output=str(output_path))
+        if fg_dir is None and cfg.include_gbif:
+            emit_progress("warning", message="FlyGuide was not found, so no modern GBIF records are queried.")
     if fg_dir is None:
         if palaeo_on:
             log.warning(
@@ -1345,6 +1419,7 @@ def generate_plausibility(
     palaeo_result = None
     pool = None
     if palaeo_on:
+        emit_progress("stage", stage="palaeo", state="start")
         pool = palaeo_geo.EvidencePool(resolver)
         if cfg.include_builtin_db:
             for rec in palaeo_geo.builtin_raw_records(_find_builtin_db_path(cfg)):
@@ -1356,6 +1431,8 @@ def generate_plausibility(
             gated_source_prefixes=cfg.palaeo_gated_sources,
             gbif_layer_loaded=gbif_layer_loaded,
         )
+        emit_progress("stage", stage="palaeo", state="done", records=int(pool.n_input), points=len(pool),
+                      sources=dict(sorted(pool.source_counts.items())))
         if index is None:
             log.warning(
                 "Plausibility: no NCBI taxonomy given (taxonomy_nodes/taxonomy_names) -- "
@@ -1363,6 +1440,7 @@ def generate_plausibility(
                 "are issued."
             )
 
+    emit_progress("stage", stage="merge", state="start")
     gbif = palaeo_geo.gbif_entries_from_rows(gbif_rows, resolver if index is not None else None,
                                              tier_region_names)
     merge_diag: Dict[str, Any] = {}
@@ -1372,6 +1450,8 @@ def generate_plausibility(
         period_label=period_label, diagnostics=merge_diag,
         taxon_class=ctx.merge_classifier(cfg.age_years),
     )
+    emit_progress("stage", stage="merge", state="done", rows=len(rows))
+    emit_progress("stage", stage="write", state="start")
     palaeo_geo.write_table(output_path, rows)
     if palaeo_result is not None and group_density:
         # Informational only: relic_lca looks coverage up by GBIF group names, so these
@@ -1415,6 +1495,9 @@ def generate_plausibility(
         "Plausibility: %d rows (%s) → %s", len(rows),
         ", ".join(f"{k}={v}" for k, v in sorted(census.items())), output_path,
     )
+    emit_progress("stage", stage="write", state="done")
+    emit_progress("result", rows=len(rows), taxa=len(weights), census=dict(sorted(census.items())),
+                  output=str(output_path))
     return weights
 
 
@@ -1537,6 +1620,7 @@ def build_sample_plausibility(
     if out_path.exists():
         log.info("Per-sample plausibility: reusing cached table for (%.3f, %.3f) → %s",
                   lat, lon, out_path)
+        emit_progress("cached", output=str(out_path))
         return out_path
 
     generate_plausibility(cfg, output_path=out_path, verbose=verbose)

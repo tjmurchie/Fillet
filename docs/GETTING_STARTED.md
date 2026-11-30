@@ -1,4 +1,4 @@
-# Fillet v1.0 — Getting Started Guide
+# Fillet: Getting Started Guide
 
 **For**: new users  
 **Goal**: get you from raw FASTQ to classified results and a working GUI session  
@@ -105,7 +105,7 @@ samtools --version
 |------|-----------------|---------|
 | fastp | 0.23 | Adapter trimming, paired-end merging, quality filtering, dedup |
 | LAST (lastal / lastdb) | 1454 | aDNA-aware alignment |
-| BLAST+ (blastdbcmd) | 2.16 | NT sequence extraction for subset DB |
+| BLAST+ (blastdbcmd) | 2.16 | NT sequence extraction for the RefKing database |
 | KrakenUniq | 1.0 | Taxonomic pre-screening (preferred) |
 | Kraken2 | 2.1+ | Screening alternative (less precise unique-kmer counts) |
 | samtools | 1.18+ | BAM input handling |
@@ -121,37 +121,73 @@ fillet --version          # should print: Fillet 1.1.0
 fillet gui --help         # should not raise ImportError
 ```
 
+### The quickest way: the launch wizard
+
+Once Fillet is installed with the GUI packages, the launch wizard sets up and starts a run for you: it asks for
+the samples, databases and a few key decisions, checks everything, and saves a run profile and a launch script.
+
+```bash
+fillet wizard                        # opens the wizard window
+fillet wizard my_run.fillet_run.toml # opens it on a saved profile
+fillet wizard --text                 # terminal version; needs no GUI packages
+```
+
+From the main Fillet window, use **File > New analysis (launch wizard)...** (Ctrl+Shift+N) or the **Run...** button.
+If the GUI packages are missing, `fillet wizard` says so in one line and points to `fillet wizard --text`.
+
+A saved profile can be checked and run without the window: `fillet run --profile my_run.fillet_run.toml --check`.
+The full guide, including the profile format, is in [WIZARD.md](WIZARD.md), and every option with its default and the
+reason for it is in [OPTIONS_REFERENCE.md](OPTIONS_REFERENCE.md). The sections below describe the same steps on the
+command line.
+
+**Wizard walkthrough in brief.**
+
+1. **Pre-setup and Welcome.** Read what Fillet needs (NCBI nt, NCBI taxonomy, a KrakenUniq screening database and an
+   optional plausibility table) and see which tools were found on this computer. Skip the introduction with
+   `--skip-presetup` (terminal version) once you know it.
+2. **Mode.** Name the run and choose: batch (a sample sheet), single sample, reclassify existing alignments, set up
+   databases, or set up a site (plausibility table only).
+3. **Databases.** Choose the three databases, or pick a matching set from the local registry. The wizard shows snapshot
+   dates and warns when the screening database was not built from the NT snapshot and taxonomy you chose.
+4. **Samples** (and optionally **Fossil**). Point to the sample sheet and check it as a table; add blank controls,
+   platform and UDG treatment for every library. Fossil lists organisms already known from the site.
+5. **Plausibility.** Choose none, one curated regional table (recommended when you have one), or per-sample tables built
+   from each site's location and age.
+6. **Key decisions.** Ten cards, each with a recommended answer. Leaving every card alone keeps Fillet's v1 defaults.
+7. **Advanced and Compute.** Every other option (filter box on top; Ctrl+K searches all settings) and the thread count
+   and output folder.
+8. **Review.** Shows the settings that differ from the defaults and why, the readiness checks (missing programs, memory,
+   disk) and previews of the files that will be written. Errors block saving.
+9. **Save and launch.** Saves `<name>.fillet_run.toml`, `launch_<name>.sh` and a README, then starts the run in a screen
+   session (recommended), in the background with nohup, in a terminal window, in the wizard window, or not at all. Follow
+   it later with `fillet batch-status --outdir DIR` or `fillet wizard --monitor`, and open the finished `.fillet`
+   database with `fillet gui` (section 7).
+
 ---
 
 ## 2. Database Setup
 
-Three databases are required for the full pipeline. See [INSTALLATION.md](INSTALLATION.md) for
-download details. This section covers what each is used for and how to tell Fillet where to find it.
+Fillet needs the NCBI taxonomy and NCBI nt; a KrakenUniq screening database is strongly recommended. Fillet downloads and builds all of them with its own commands; the Set up databases step of the launch wizard runs them for you. This section covers what each is used for and how to tell Fillet where to find it.
 
 ### NCBI NT BLAST database
 
-Used by `blastdbcmd` to extract sequences for the per-sample subset reference database.
+Used by `blastdbcmd` to extract the sequences RefKing puts into the reference database.
 
 ```bash
-# Download (requires ~300 GB disk; use update_blastdb.pl from BLAST+):
-mkdir -p /data/NCBI_NT && cd /data/NCBI_NT
-update_blastdb.pl --decompress nt
+# Download (several hundred gigabytes of disk; about 700 GB for a current snapshot):
+fillet download-nt --outdir /data/ncbi-nt
 
 # Point Fillet to it (one of two ways):
-export BLASTDB=/data/NCBI_NT      # environment variable (persistent if added to .bashrc)
+export BLASTDB=/data/ncbi-nt      # environment variable (persistent if added to .bashrc)
 # OR pass per-run:
---blast-db-dir /data/NCBI_NT
+--blast-db-dir /data/ncbi-nt
 ```
-
-The Fillet team maintains a dedicated aDNA-optimised NT build (`ncbi-nt-aDNA`) that excludes
-adapter-contaminated sequences. If you have access to this, use it instead.
 
 ### NCBI Taxonomy
 
-`fillet download-nt` (below) already fetches this automatically as one of its own steps, so you
-don't need to run this separately in the common case -- it's shown here standalone for when you
-want a taxonomy refresh independent of any particular NT download (e.g. one shared taxonomy
-directory reused across several NT snapshots over time).
+`fillet download-nt` already fetches the taxonomy as one of its steps; run `fillet update-taxonomy`
+only when you want a taxonomy folder of its own (for example one shared taxonomy directory reused
+across several NT snapshots over time).
 
 ```bash
 # Built-in downloader. --outdir is the only required flag; a dated subdirectory
@@ -161,8 +197,8 @@ fillet update-taxonomy --outdir /data/taxonomy
 # Creates /data/taxonomy/YYYY-MM-DD/nodes.dmp and names.dmp
 
 # Pass per-run (match the actual dated subfolder the download above created):
---nodes /data/taxonomy/2026-06-11/nodes.dmp \
---names /data/taxonomy/2026-06-11/names.dmp
+--nodes /data/taxonomy/YYYY-MM-DD/nodes.dmp \
+--names /data/taxonomy/YYYY-MM-DD/names.dmp
 ```
 
 ### Screening database (KrakenUniq or Kraken2)
@@ -174,15 +210,14 @@ of genuine presence vs. spurious hits from conserved sequences.
 > first-pass screening in Fillet (narrowing candidates before real reference-building and
 > alignment), so `fillet build-kraken-db`'s default database includes complete
 > bacterial/archaeal/viral genomes, eukaryote organelle genomes (mitochondrial/chloroplast), and
-> marker/barcode genes (16S, ITS, CO1, rbcL, matK, etc.) — but **excludes eukaryote nuclear
-> (chromosomal) genomes**, predicted sequences, and synthetic constructs. **If you need
-> nuclear-genome-level resolution for eukaryotes, Fillet (as of v1) does not support that** by
-> default — nuclear genomes are ~76% of NCBI NT's total size, and including them would need a
-> database an order of magnitude larger with worse screening-stage false positives. Full
+> marker/barcode genes (16S, ITS, CO1, rbcL, matK, etc.) but excludes eukaryote nuclear
+> genomes, predicted sequences and synthetic constructs. Nuclear genomes make up about three
+> quarters of nt; including them would make the database about ten times larger and add
+> screening false positives. Fillet identifies organisms from organelle and marker DNA, so it
+> does not need them. Full
 > rationale: [FILLET_MANUAL.md §6.10](FILLET_MANUAL.md#610-the-krakenuniq-screening-database-fillet-build-kraken-db).
 
-Both commands show a live progress display (real percentages where the underlying tool reports
-them, honest elapsed-time-only where it doesn't) instead of running silently for hours.
+Both commands show their progress as they run.
 
 ```bash
 # Build with Fillet's own tools (recommended). download-nt handles NT AND taxonomy in one
@@ -191,24 +226,21 @@ them, honest elapsed-time-only where it doesn't) instead of running silently for
 # redirect it with --taxonomy-outdir DIR if you keep a separate shared taxonomy directory).
 # It finishes by printing a ready-to-run `fillet build-kraken-db` command with every path
 # already filled in -- copy that instead of retyping the paths below by hand.
-# It also prints the REAL NT snapshot date, resolved from the BLAST DB's own metadata --
-# never trust today's calendar date or a directory name for this; NCBI's snapshot metadata
-# can lag by several days (a confirmed real case: a directory named 2026-07-27 actually held
-# a Jul 20, 2026 snapshot -- see README.md's Workflow B for the full incident). If you want a
-# self-documenting --outdir name, rename it to the date download-nt prints, not the date you
-# started the download on.
-fillet download-nt --outdir /data/blast/nt
+# It also prints the NT snapshot date, resolved from the BLAST DB's own metadata. The folder
+# name and the download date are not reliable; Fillet reads the snapshot date from the database
+# itself and prints it.
+fillet download-nt --outdir /data/ncbi-nt
 
 # --db-dir: where to build the DB.  --blast-db-dir: from the download above.
-# --nodes: written automatically by download-nt above, into /data/blast/nt/taxonomy/nodes.dmp
+# --nodes: written automatically by download-nt above, into /data/ncbi-nt/taxonomy/nodes.dmp
 # -- still must be passed explicitly, build-kraken-db never looks for it on its own.
 # --accession-index: also auto-written by download-nt, also still must be passed explicitly.
 # --build-tier: workstation/server/hpc -- see FILLET_MANUAL.md §6.10.1 for sizing.
 fillet build-kraken-db \
     --db-dir /data/krakenuniq-nt \
-    --blast-db-dir /data/blast/nt \
-    --nodes /data/blast/nt/taxonomy/nodes.dmp \
-    --accession-index /data/blast/nt/nt_accession_index.tsv.gz \
+    --blast-db-dir /data/ncbi-nt \
+    --nodes /data/ncbi-nt/taxonomy/nodes.dmp \
+    --accession-index /data/ncbi-nt/nt_accession_index.tsv.gz \
     --build-tier server
 
 # OR use a prebuilt, UNFILTERED (full-NT, ~2.6 TB) KrakenUniq NT database:
@@ -226,27 +258,38 @@ kraken2-build --standard --db /data/kraken2-standard --threads 32
 > **NFS and Kraken2**: loading the 222 GB hash over NFS can take 15–60 minutes the first time.
 > The process will appear hung (D-state) — this is normal. Do not kill it.
 
-### Optional: NT accession metadata index
+### NT accession index
 
-`fillet build-nt-index` builds `nt_accession_index.tsv.gz`, a plain-gzip accession-to-genome-size
-lookup that speeds up repeated DB builds against the same NT version. **This is a different file
-from UniqWeight's own uniqueness index** (`<last_db_prefix>.uniqueness.db`, a SQLite file) —
-passing this one to `--uniqueness-index` will not enable UniqWeight; see the note under `fillet
-batch`'s `--uniqweight` flag below. UniqWeight itself needs no separate build step: it is enabled
-by default and its index is auto-built alongside the LAST DB during `fillet batch`/`fillet
-metagenome`'s normal build stage.
+`fillet download-nt` also builds an index of NT accessions that RefKing and the screening-database build use; `fillet build-nt-index --blast-db-dir DIR` builds it for an NT copy you already have (several hours; about 2 GB).
 
 ```bash
-# Build once (~6 hours; index is ~1.8 GB compressed; shows a live progress bar).
 # --blast-db-dir is the only required flag; --output defaults to
 # {blast-db-dir}/nt_accession_index.tsv.gz if omitted (shown here explicitly for clarity).
 fillet build-nt-index \
-    --blast-db-dir /data/NCBI_NT \
-    --output /data/NCBI_NT/nt_accession_index.tsv.gz
+    --blast-db-dir /data/ncbi-nt \
+    --output /data/ncbi-nt/nt_accession_index.tsv.gz
 
 # Pass per-run:
---nt-index /data/NCBI_NT/nt_accession_index.tsv.gz
+--nt-index /data/ncbi-nt/nt_accession_index.tsv.gz
 ```
+
+### The local database registry
+
+Fillet keeps a small registry of the databases on your computer (default
+`~/.config/fillet/databases.json`; set `FILLET_DB_REGISTRY` to use another file). It records each database's path
+and snapshot dates so the launch wizard can offer consistent choices (a screening database together with the NT
+snapshot and taxonomy it was built from) and warn about date differences. The registry never changes a database.
+
+```bash
+fillet db scan /data/ncbi-nt /data/kraken_dbs --register   # find existing databases and add them
+fillet db list                                             # show what is registered, with dates
+fillet db register /data/ncbi-nt/nt_current --kind nt_blast  # add one by hand
+fillet db forget ID                                        # drop an entry (the files stay)
+```
+
+`fillet download-nt`, `fillet update-taxonomy`, `fillet build-kraken-db`, `fillet build-palaeo-db` and
+`fillet build-db` register what they build automatically. See the "Local database registry" section of
+[WIZARD.md](WIZARD.md) for how the wizard uses the registry and what date skew means.
 
 ---
 
@@ -260,8 +303,8 @@ fillet metagenome \
     --outdir      results/MySample \
     --fastq-r1    /data/MySample_R1.fastq.gz \
     --fastq-r2    /data/MySample_R2.fastq.gz \
-    --nodes       /data/taxonomy/2026-06-11/nodes.dmp \
-    --names       /data/taxonomy/2026-06-11/names.dmp \
+    --nodes       /data/taxonomy/YYYY-MM-DD/nodes.dmp \
+    --names       /data/taxonomy/YYYY-MM-DD/names.dmp \
     --kraken-db   /data/krakenuniq-nt/ \
     --blast-db-dir /data/NCBI_NT \
     --threads     32 \
@@ -292,14 +335,17 @@ Fillet auto-enables `--poly-g-trim` for these platforms.
 
 ### Reference mode — the most important choice
 
-`--ref-mode` controls what kind of reference sequences are used in the subset database:
+`--ref-mode` selects a reference preset for the RefKing database. In the shipped code, RefKing applies its
+per-kingdom caps (see the manual, section 6.3) to every taxon whose kingdom it can read from the
+taxonomy, whichever preset is chosen; the preset only changes the taxa whose kingdom cannot be
+determined.
 
 | Mode | What goes in the DB | Use when |
 |------|---------------------|----------|
-| `organelles-prokaryotes` | Organelle genomes + capped nuclear chromosomes (max 15 Mb per taxid); admits complete bacterial/archaeal genomes | Mixed community with bacteria + eukaryotes (**recommended for most sedaDNA/aDNA work — default**) |
-| `organelles-only` | Organelle sequences only (all kingdoms) | Samples dominated by eukaryotes; faster DB build |
-| `organelles-markers` | Organelle sequences + marker genes (16S, ITS, COI, rbcL) | Shallow community profiling or marker-enriched libraries |
-| `full` | All NT sequences for screened taxids | Maximum sensitivity; slower DB build |
+| `organelles-prokaryotes` | Organelle genomes and barcode markers for eukaryotes plus up to three complete genomes per bacterial, archaeal or viral taxon (no eukaryote nuclear chromosomes) | **Recommended for most sedaDNA/aDNA work; the default** |
+| `organelles-only`, `organelles-markers`, `full` | The same per-kingdom selection for taxa of known kingdom; they differ only for taxa of undetermined kingdom | Rarely needed |
+
+To add nuclear sequences, supply them as a custom reference.
 
 ```bash
 --ref-mode organelles-prokaryotes    # recommended for most aDNA work (and the default)
@@ -388,8 +434,8 @@ fillet metagenome \
     --query       results/MySample/RunData/MySample/preprocessing/MySample.dedup.fasta \
     --maf         results/MySample/RunData/MySample/alignment/MySample.last.maf \
     --from-stage  classify \
-    --nodes /data/taxonomy/2026-06-11/nodes.dmp \
-    --names /data/taxonomy/2026-06-11/names.dmp \
+    --nodes /data/taxonomy/YYYY-MM-DD/nodes.dmp \
+    --names /data/taxonomy/YYYY-MM-DD/names.dmp \
     --min-composite-authenticity 0.25 \
     --yes
 ```
@@ -429,14 +475,18 @@ A ready-to-use example is in `examples/batch_metadata.tsv` in the Fillet directo
 | `material_category` | No | `discrete` / `mixed` / `environmental` | Auto-derived from `material_type` if blank |
 | `is_control` | Rec. | `TRUE` / `FALSE` | Mark all negative/positive controls `TRUE` |
 | `control_type` | Rec. if is_control | `field_negative`, `lab_negative_extraction`, `lab_negative_library`, `lab_positive` | Required when `is_control=TRUE`; Fillet calculates `blank_fraction` from these |
+| `udg_treatment` | No | `none` / `full` / `partial` / `unknown` | UDG (uracil-DNA glycosylase) treatment of the library preparation (default `none`); `unknown` is scored like `none` |
 | `sample_type` | No | `sample`, `extraction_blank`, `library_blank`, `field_blank`, `positive_ctrl`, or a specific material type (`coprolite`, `sediment`, `peat`, `dental_calculus`, `bone`, `permafrost` — treated as `sample`) | Auto-derived from `is_control`+`control_type` if blank |
 | `merged_sample` | No | any string | If two libraries should be merged before classification, give both the same non-empty `merged_sample` value |
-| `age_BP` | No | integer | Estimated age in years before present — used by `fillet plausibility` |
+| `age_BP` | No | integer | Estimated age in years before present — used by `fillet plausibility` (`age_years_bp` is accepted as the same column) |
 | `age_uncertainty` | No | integer | ± years uncertainty on `age_BP` |
 | `site_name` | No | any string | Site or locality |
 | `context` | No | any string | Stratigraphic / sampling context (e.g. `Layer 3A`) |
 | `latitude` | No | decimal degrees | WGS84 — used by `fillet plausibility` |
 | `longitude` | No | decimal degrees | WGS84 |
+| `eco_precision` | No | `precise` / `site` / `local` / `region` | How well the coordinates are known; sets the plausibility search radius (default `site`) |
+| `eco_radius_km` | No | number | An exact plausibility search radius in km; overrides `eco_precision` |
+| `eco_taxa` | No | comma-separated groups | Organism groups to check for plausibility (default `animals,plants`) |
 | `country` | No | any string | |
 | `region` | No | any string | Province / state |
 | `group` | No | any string | Analysis group label — affects how samples cluster in community analysis and merged outputs |
@@ -492,8 +542,8 @@ Fillet computes per-taxon `blank_fraction` (contamination fraction) across the b
 fillet batch \
     --metadata    batch_metadata.xlsx \
     --outdir      results/batch1 \
-    --nodes       /data/taxonomy/2026-06-11/nodes.dmp \
-    --names       /data/taxonomy/2026-06-11/names.dmp \
+    --nodes       /data/taxonomy/YYYY-MM-DD/nodes.dmp \
+    --names       /data/taxonomy/YYYY-MM-DD/names.dmp \
     --kraken-db   /data/krakenuniq-nt/ \
     --blast-db-dir /data/NCBI_NT \
     --threads     64 \
@@ -552,9 +602,7 @@ classification pass. Run `fillet batch --help` for the full current list.
 # LAST DB at <last_db_prefix>.uniqueness.db, no flag needed):
 --no-uniqweight                 # disable it for this run
 # Only pass --uniqueness-index PATH directly if you built one separately
-# with tools/build_uniweight_index.py -- do NOT point it at
-# nt_accession_index.tsv.gz, that is a different file (accession-to-genome-
-# size lookup) and silently will NOT enable UniqWeight.
+# with tools/build_uniweight_index.py.
 
 # Quick RELIC-LCA overrides (same flags as `fillet metagenome`/`fillet classify`):
 --min-composite-authenticity 0.20   # applied by default on every `fillet batch` run;
@@ -585,8 +633,9 @@ fillet batch \
 ## 5. Monitoring Progress
 
 ```bash
-# Live log tail:
-tail -f results/MySample/RunData/MySample/pipeline.log
+# Live log tail (runs started from the wizard write everything they print here):
+tail -f results/MySample/fillet_launch_console.log
+# Per-stage logs are in results/MySample/RunData/MySample/logs/
 
 # For a batch — overall status table:
 fillet batch-status \
@@ -599,7 +648,7 @@ fillet batch ...
 # Ctrl+A D to detach; screen -r myjob to reconnect
 ```
 
-Stage timings (rough guidelines for 16M 60bp reads, 32 threads, NFS databases):
+Stage timings (rough guidelines for 16M 60bp reads, 32 threads, databases on network storage):
 
 | Stage | Typical duration |
 |-------|-----------------|
@@ -617,7 +666,7 @@ are detected and skipped automatically.
 
 ## 6. Output Files
 
-### v0.9 directory layout
+### Output directory layout
 
 ```
 results/MySample/
@@ -634,7 +683,7 @@ results/MySample/
 │       ├── pipeline_runtime.json         ← stage timing
 │       ├── preprocessing/                ← fastp stats, trimmed FASTA
 │       ├── screening/                    ← KrakenUniq report + taxid list
-│       └── alignment/                    ← subset DB + chunk MAFs
+│       └── alignment/                    ← RefKing DB + chunk MAFs
 ├── Analyses/                             ← deconvolution outputs, plots
 ├── Comparisons/                          ← .fltcomp multi-sample files
 └── Metadata/                             ← sample sheet, pipeline params
@@ -925,8 +974,8 @@ programmatically (useful for publication-ready figure refinement).
 site's geographic region and time period. Taxa confirmed by this database get an
 `eco_support = TRUE` flag and a green leaf badge in the GUI.
 
-The prior works by assigning a slightly higher posterior weight (default 1.25×) to reads
-that align to ecologically plausible taxa, making RELIC-LCA mildly prefer them over
+The prior works by scaling each hit's score by a plausibility weight (native 1.25, nearby
+0.875, broad 0.55, raised to the power 0.5), so RELIC-LCA mildly prefers plausible taxa over
 implausible alternatives when evidence is ambiguous. It does **not** remove taxa from the
 output — it is a soft nudge, not a hard filter.
 
@@ -1080,8 +1129,8 @@ To run it after the fact:
 ```bash
 fillet deconvolve \
     --sample-dir results/MySample \
-    --nodes /data/taxonomy/2026-06-11/nodes.dmp \
-    --names /data/taxonomy/2026-06-11/names.dmp \
+    --nodes /data/taxonomy/YYYY-MM-DD/nodes.dmp \
+    --names /data/taxonomy/YYYY-MM-DD/names.dmp \
     --db /data/NCBI_NT \
     --threads 32
 ```
@@ -1095,8 +1144,8 @@ fillet deconvolve \
     --sample-dir results/MySample \
     --clades "Bison" "Ursus" \
     --sensitivity thorough \
-    --nodes /data/taxonomy/2026-06-11/nodes.dmp \
-    --names /data/taxonomy/2026-06-11/names.dmp \
+    --nodes /data/taxonomy/YYYY-MM-DD/nodes.dmp \
+    --names /data/taxonomy/YYYY-MM-DD/names.dmp \
     --db /data/NCBI_NT \
     --threads 32
 ```
@@ -1218,8 +1267,8 @@ NOVEL / UNKNOWN (aligned but unclassified):             793,000          7.9%
 ```
 
 > **Note**: preprocessing drop counts (dedup/adapter/length) are available only for samples
-> run with Fillet v0.9.0 or later (requires `pipeline_summary.json` in `RunData/<sample>/`).
-> Older samples show classification-stage counts only. The real CLI output is a boxed
+> that have a `pipeline_summary.json` in `RunData/<sample>/`.
+> Other samples show classification-stage counts only. The real CLI output is a boxed
 > table (`fillet read-fate --format table`, the default); TSV/JSON are also available
 > via `--format tsv`/`--format json`.
 
@@ -1292,7 +1341,7 @@ fillet versions
 
 # Generate a ready-to-paste methods paragraph:
 fillet versions --methods \
-    --nodes /data/taxonomy/2026-06-11/nodes.dmp \
+    --nodes /data/taxonomy/YYYY-MM-DD/nodes.dmp \
     --blast-db-dir /data/NCBI_NT \
     --kraken-db /data/krakenuniq-nt
 
@@ -1302,7 +1351,7 @@ fillet versions --export versions.tsv
 
 ### Migrate old outputs
 
-If you have outputs from a pre-v0.9 run (`.viewer.sqlite` files, flat directory layout):
+If you have outputs in the flat directory layout (`.viewer.sqlite` files):
 
 ```bash
 fillet migrate-output results/old_batch/
@@ -1455,8 +1504,8 @@ fillet metagenome \
 |-------------|-------------------|
 | Sediment (Holocene–Pleistocene, mixed community) | `--ref-mode organelles-prokaryotes --mode mixed` |
 | Bone or tooth (high endogenous, species ID needed) | `--ref-mode organelles-prokaryotes --mode mixed` + `fillet deconvolve` |
-| Environmental water or modern soil | `--ref-mode full --mode bacteria-genome` |
-| Organelle-only enriched library | `--ref-mode organelles-only --mode mixed` |
+| Environmental water or modern soil | `--mode bacteria-genome` (leave the reference scope at its default) |
+| Organelle-enriched library | `--mode mixed` (leave the reference scope at its default) |
 
 ### Composite authenticity threshold
 
@@ -1477,17 +1526,16 @@ A default of `--min-composite-authenticity 0.20` is applied automatically on eve
 that classifies reads (`classify`, `metagenome`, `batch`, `batch-metagenome`) — you don't need
 to pass it unless you want a different threshold. Override at classification time:
 
-```bash
---min-composite-authenticity 0.25    # removes ~50% of FPs in benchmark at zero TP cost
---min-composite-authenticity 0       # disable the filter entirely
-```
+The default 0.20 (first score) plus the 0.50 / 0.35 second score for ranks above genus is the validated gate; raising the threshold removes more low-support taxa; 0 switches off only the first score.
 
-For environmental samples with little damage (modern DNA, very fresh sediment), set
-`--composite-damage-weight-fungi 0` and consider omitting the damage component.
+```bash
+--min-composite-authenticity 0.25    # stricter than the default
+--min-composite-authenticity 0       # switches off the first score only
+```
 
 ### Default scoring settings and opt-in switches
 
-The shipped defaults (Package B assignment rules on, windows-capped composite gate on,
+The shipped defaults (the assignment rule package of posterior ladder and single-genus rules on, windows-capped composite gate on,
 cross-domain-tie demotion on) were derived on four simulated regions with ground truth;
 see FILLET_MANUAL.md section 15.6 ("How the Default Scoring Settings Were Derived") and
 its table "Opt-in and non-default settings" for what each opt-in does, what was measured
@@ -1522,7 +1570,7 @@ A value near 1.0 indicates stacking (false positive from conserved region).
 
 ### KrakenUniq thresholds
 
-These control which taxa pass the screening step and enter the subset database:
+These control which taxa pass the screening step and enter the RefKing database:
 
 ```bash
 --min-kraken-reads 5              # default; lower to 2 for rare taxa, raise to 10 for speed
@@ -1554,7 +1602,7 @@ df -h /path/to/outdir
 
 ---
 
-### Very large subset DB (> 30 GB)
+### Very large RefKing database
 
 **Symptom**: `blastdbcmd` extracts hundreds of thousands of sequences; lastdb runs out of RAM.
 
@@ -1591,7 +1639,7 @@ database (can happen if BLAST DB and taxonomy are from different dates).
 **Fixes**:
 - Lower score threshold: `--last-min-score 50` (if you set 150 explicitly, try lowering it; if unset, LAST uses its automatic threshold)
 - Check read length: very short reads (< 25 bp) may not align
-- Check that the subset DB was built successfully (look for `.suf`/`.bck` files in
+- Check that the RefKing database was built successfully (look for `.suf`/`.bck` files in
   `subset_last_db/` — not `.prj`, which LAST's `lastdb` writes at the *start* of indexing
   and does not indicate a completed build)
 

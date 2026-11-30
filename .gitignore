@@ -95,6 +95,11 @@ docs/PAPER_SUPPLEMENT.md
 # Internal-only, not for public repo
 CLAUDE.md
 
+# Per-user settings (database locations on this machine); never shared or shipped
+fillet_user_paths.local.toml
+*.local.toml
+*.dismissed.json
+
 # Generated at build time by tools/write_build_info.py (records the release commit); never commit
 src/fillet/_build_info.json
 

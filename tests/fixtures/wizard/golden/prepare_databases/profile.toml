@@ -1,0 +1,21 @@
+# Fillet run profile. Open it with `fillet wizard <this file>` or run it with `fillet run --profile <this file>`.
+# Only settings that differ from Fillet's defaults are listed. Comments added by hand are not kept when the wizard saves; use `description` for notes.
+
+[profile]
+spec_version = "1.0"
+name = "dbs"
+workflow = "prepare-databases"
+created = 2026-11-11T12:00:00
+modified = 2026-11-11T12:00:00
+
+[prepare]
+auto-name-db-dir = true
+build-tier = "workstation"
+db-dir = "/work/fillet_runs/db/kraken"
+outdir = "/work/fillet_runs/db/blastdb/2026-11-01"
+skip-healthcheck = true
+taxonomy-outdir = "/work/fillet_runs/db/taxdb"
+threads = "50%"
+
+[launch]
+python = "/opt/fillet/bin/python"

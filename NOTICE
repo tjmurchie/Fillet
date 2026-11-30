@@ -1,0 +1,29 @@
+Fillet - third-party data notices
+=================================
+
+Fillet itself is distributed under the licence in LICENSE. The launch wizard's site map bundles the following
+third-party data files (src/fillet/data/map/). Nothing is downloaded at run time.
+
+1. Natural Earth (ne_110m_land.geojson, ne_110m_countries.geojson)
+   Natural Earth 1:110m physical and cultural vectors. Public domain; no attribution required.
+   https://www.naturalearthdata.com/about/terms-of-use/
+   The country file is a slimmed copy (unused properties dropped, coordinates rounded).
+
+2. NOAA ETOPO1 (etopo1_025deg.npz)
+   ETOPO1 1 Arc-Minute Global Relief Model, "ice surface", subsampled to 0.25 degree. A US government work
+   (NOAA NGDC); public domain. Citation requested: Amante, C. and Eakins, B. W. (2009) ETOPO1 1 Arc-Minute Global
+   Relief Model: Procedures, Data Sources and Analysis. NOAA Technical Memorandum NESDIS NGDC-24,
+   doi:10.7289/V5C8276M.
+
+3. RESOLVE Ecoregions 2017 (wwf_ecoregions_30n.geojson)
+   Dinerstein, E. et al. (2017) An ecoregion-based approach to protecting half the terrestrial realm.
+   BioScience 67(6):534-545, doi:10.1093/biosci/bix014. Licensed under the Creative Commons Attribution 4.0
+   International licence (CC BY 4.0), https://creativecommons.org/licenses/by/4.0/ . Source:
+   https://ecoregions.appspot.com/ . The file here is a MODIFIED copy: clipped to land north of about 30 degrees N
+   (plus the Antarctic "Rock and Ice" region), geometry simplified to about 0.1 degree, properties reduced to
+   name, realm and biome. The ecoregion system derives from Olson, D. M. et al. (2001) Terrestrial ecoregions of
+   the world: a new map of life on Earth, BioScience 51:933-938 (the original WWF release has been listed by third
+   parties under more restrictive terms; only the 2017 release is shipped).
+
+4. places.csv
+   Capitals and major cities written for this project from well-known public coordinates; public domain.

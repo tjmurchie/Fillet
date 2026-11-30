@@ -1,0 +1,20 @@
+/opt/fillet/bin/python \
+  -m fillet.cli batch \
+  --metadata /work/fillet_runs/FinalV1/inputs/Patagonia/batch_metadata.tsv \
+  --blast-db-dir /work/fillet_runs/nt/2026-07-20 \
+  --kraken-db /work/fillet_runs/kraken/KrakenUniq-RefKingKeep_NT2026-07-20 \
+  --names /work/fillet_runs/tax/names.dmp \
+  --nodes /work/fillet_runs/tax/nodes.dmp \
+  --fossil-table /work/fillet_runs/FinalV1/inputs/Patagonia/fossil_table.tsv \
+  --no-per-sample-plausibility \
+  --regional-taxa /work/fillet_runs/FinalV1/inputs/Patagonia/regional_taxa_v3final10.tsv \
+  --track-dropped-reads \
+  --stop-on-error \
+  --threads 48 \
+  --yes \
+  --log-file /work/fillet_runs/FinalV1/runs/Patagonia/fillet_batch.log \
+  --outdir /work/fillet_runs/FinalV1/runs/Patagonia \
+  --benchmark \
+  --simulation \
+  --simulation-ground-truth-manifest /work/fillet_runs/FinalV1/inputs/Patagonia/ground_truth_manifest.csv \
+  --simulation-nt-index /work/fillet_runs/nt/2026-07-20/nt_accession_index.tsv.gz

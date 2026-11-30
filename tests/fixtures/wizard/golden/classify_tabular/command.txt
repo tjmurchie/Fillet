@@ -1,0 +1,7 @@
+/opt/fillet/bin/python \
+  -m fillet.cli classify \
+  --input /work/fillet_runs/aligned/s1.tsv /work/fillet_runs/aligned/s2.tsv \
+  --sample-id s1 \
+  --names /work/fillet_runs/tax/names.dmp \
+  --nodes /work/fillet_runs/tax/nodes.dmp \
+  --outdir /work/fillet_runs/tab/out

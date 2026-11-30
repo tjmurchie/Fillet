@@ -1,0 +1,28 @@
+# Step 1: download the NCBI taxonomy
+/opt/fillet/bin/python \
+  -m fillet.cli update-taxonomy \
+  --outdir /work/fillet_runs/db/taxdb
+
+# Step 2: download the NT BLAST database
+/opt/fillet/bin/python \
+  -m fillet.cli download-nt \
+  --outdir /work/fillet_runs/db/blastdb/2026-11-01 \
+  --skip-taxonomy \
+  --skip-index \
+  --skip-healthcheck
+
+# Step 3: build the NT accession index
+/opt/fillet/bin/python \
+  -m fillet.cli build-nt-index \
+  --blast-db-dir /work/fillet_runs/db/blastdb/2026-11-01
+
+# Step 5: build the KrakenUniq screening database
+/opt/fillet/bin/python \
+  -m fillet.cli build-kraken-db \
+  --db-dir /work/fillet_runs/db/kraken \
+  --blast-db-dir /work/fillet_runs/db/blastdb/2026-11-01 \
+  --nodes "${FILLET_NODES}" \
+  --accession-index /work/fillet_runs/db/blastdb/2026-11-01/nt_accession_index.tsv.gz \
+  --build-tier workstation \
+  --auto-name-db-dir \
+  --threads "${FILLET_THREADS}"

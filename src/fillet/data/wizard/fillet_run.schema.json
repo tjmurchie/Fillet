@@ -1,0 +1,1902 @@
+{
+  "$id": "https://fillet.invalid/schema/fillet_run-1.0.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": true,
+  "description": "Generated from the wizard option catalogue; do not edit by hand.",
+  "properties": {
+    "compute": {
+      "additionalProperties": true,
+      "description": "Threads and run control.",
+      "properties": {
+        "chunk-size": {
+          "description": "How many reads are aligned in each chunk.",
+          "type": "integer"
+        },
+        "chunk-timeout": {
+          "description": "How many seconds Fillet waits for rank selection in a chunked build before choosing automatically.",
+          "type": "integer"
+        },
+        "last-threads": {
+          "description": "Threads for lastal (default: --threads).",
+          "type": "integer"
+        },
+        "parallel-chunks": {
+          "description": "How many chunk databases are built and aligned at the same time.",
+          "type": "integer"
+        },
+        "resume": {
+          "description": "Skips work that is already complete when a run is started again: finished samples in a batch, finished alignment chunks in a metagenome run.",
+          "type": "boolean"
+        },
+        "stop-on-error": {
+          "description": "Halts the batch when any sample fails.",
+          "type": "boolean"
+        },
+        "threads": {
+          "description": "Sets how many CPU threads each sample uses; the default is 80 percent of the processors of the computer that runs the job, with a minimum of 4.",
+          "oneOf": [
+            {
+              "const": "auto"
+            },
+            {
+              "pattern": "^([1-9][0-9]?|100)%$",
+              "type": "string"
+            },
+            {
+              "minimum": 1,
+              "type": "integer"
+            }
+          ]
+        },
+        "threads-per-sample": {
+          "description": "Has no effect for 'fillet batch' (default: unset): samples always run sequentially with the full --threads. Accepted for command-line compatibility with 'fillet batch-metagenome', where it sets the per-sample thread count for concurrent samples; a warning is printed if it is g...",
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
+    "config": {
+      "additionalProperties": true,
+      "description": "TOML-only scoring keys that differ from default_config.toml.",
+      "properties": {
+        "annotations": {
+          "additionalProperties": true,
+          "description": "Scoring settings that differ from default_config.toml (annotations).",
+          "properties": {
+            "api_key_env": {
+              "description": "The name of the environment variable that holds an NCBI API key for the annotation pre-fetch.",
+              "type": "string"
+            },
+            "local_dirs": {
+              "description": "Local GenBank sources searched before the network: folders of accession.gb, .gbk or .gbff files (gzip allowed), or multi-record GBFF files.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "max_record_bp": {
+              "description": "References longer than this many bases (such as nuclear chromosomes) are not fetched for annotation.",
+              "type": "integer"
+            },
+            "max_records": {
+              "description": "The most reference records fetched per run, most important taxa first.",
+              "type": "integer"
+            },
+            "max_seconds": {
+              "description": "Stops fetching annotations after this many seconds, so the run is not delayed further.",
+              "type": "integer"
+            },
+            "per_taxon": {
+              "description": "For each taxon, fetch annotations for its busiest N reference accessions.",
+              "type": "integer"
+            },
+            "prefetch": {
+              "description": "Fetches GenBank gene annotations for the viewer's gene track and per-gene table after the run, sending only accession numbers to NCBI.",
+              "type": "string"
+            }
+          },
+          "type": "object"
+        },
+        "assignment": {
+          "additionalProperties": true,
+          "description": "Scoring settings that differ from default_config.toml (assignment).",
+          "properties": {
+            "allow_unresolved": {
+              "type": "boolean"
+            },
+            "assignment_package_b": {
+              "description": "Switches on a group of assignment rules: the posterior-threshold ladder, the single-genus pull-up skip and its named-rank restriction.",
+              "type": "boolean"
+            },
+            "containment_guard": {
+              "description": "Raises a call to the nearest ancestor that contains a top-scoring hit taxon when the call contains none of them.",
+              "type": "string"
+            },
+            "containment_guard_score_margin": {
+              "description": "Defines the read's top-hit set for the containment guard: hits within this many bitscore units of the best hit.",
+              "type": "number"
+            },
+            "cross_clade_tie_broad_unclassified": {
+              "description": "Reports a read as unclassified when an exact cross-clade tie puts its call at the root, a top-level container or a domain.",
+              "type": "boolean"
+            },
+            "em_lineage_prior_rank_ceiling": {
+              "description": "Limits how far up the tree the EM lineage prior looks for support, so the prior only matters where a read's candidates fall in different genera.",
+              "type": "string"
+            },
+            "em_reclass_posterior_threshold": {
+              "description": "EM pass: only re-classify reads whose initial posterior is below this threshold (or that are flagged conflicted). Set to 1.0 to re-classify everything.",
+              "type": "number"
+            },
+            "entropy_ceiling_ladder_cap_at_order": {
+              "description": "Stops a pull-up that began only because of the entropy-ceiling ladder at order, so it never climbs into an unranked clade or above order.",
+              "type": "boolean"
+            },
+            "entropy_pullup_cap_at_lca": {
+              "description": "Never lets the entropy pull-up climb above the candidates' own common ancestor.",
+              "type": "boolean"
+            },
+            "entropy_pullup_enabled": {
+              "description": "Pulls a call up to its parent rank when its candidate entropy is above the ceiling for that rank.",
+              "type": "boolean"
+            },
+            "entropy_pullup_skip_single_genus": {
+              "description": "Skips the entropy pull-up when every candidate taxon shares one genus, because the spread is then within the genus rather than true ambiguity between genera.",
+              "type": "boolean"
+            },
+            "entropy_pullup_skip_single_genus_named_only": {
+              "description": "(c') Restriction of (c), implied by assignment_package_b: only skip the pullup when the walk stopped on a NAMED rank; a call on an unranked clade is still pulled up. Patagonia 1/8 slice: the skip's extra lineage divergence is almost entirely reads left on unranked clades (post...",
+              "type": "boolean"
+            },
+            "max_entropy_for_family": {
+              "type": "number"
+            },
+            "max_entropy_for_genus": {
+              "type": "number"
+            },
+            "max_entropy_for_order": {
+              "type": "number"
+            },
+            "max_entropy_for_species": {
+              "type": "number"
+            },
+            "outside_best_hit_floor": {
+              "description": "Raises a call to the shared ancestor when the strongest single alignment lies outside the called lineage.",
+              "type": "boolean"
+            },
+            "outside_best_hit_floor_above_genus_min_score_margin": {
+              "description": "The outside-best-hit margin used for calls above genus; -1 uses the species and genus margin for every rank.",
+              "type": "number"
+            },
+            "outside_best_hit_floor_min_score_margin": {
+              "description": "The bitscore margin by which an outside hit must beat the best inside hit for the floor to apply.",
+              "type": "number"
+            },
+            "placeholder_lift": {
+              "description": "Relabels a read called on an NCBI placeholder node (such as 'Camelidae sp. PDM-2021') to its nearest non-placeholder ancestor.",
+              "type": "string"
+            },
+            "prefer_stable_ancestor": {
+              "type": "boolean"
+            },
+            "short_read_max_resolution_rank": {
+              "description": "The finest rank a short read may be assigned to (any NCBI rank name, such as genus, family or order).",
+              "type": "string"
+            },
+            "short_read_rank_ceiling_bp": {
+              "description": "Reads shorter than this many bases may not be assigned finer than the short-read finest rank; 0 turns the ceiling off.",
+              "type": "integer"
+            },
+            "unconfigured_rank_entropy_ceiling": {
+              "description": "Lets a named rank at or below order that has no entropy ceiling of its own take the nearest coarser ceiling, so the pull-up can climb from it.",
+              "type": "boolean"
+            },
+            "unconfigured_rank_threshold_ladder": {
+              "description": "Lets a named rank between species and order that has no posterior floor of its own take the floor of the nearest finer rank.",
+              "type": "boolean"
+            },
+            "unranked_threshold_lookdown_enabled": {
+              "description": "Gives an unranked clade the posterior floor and entropy ceiling of the nearest ranked node below it on the best-supported path.",
+              "type": "boolean"
+            },
+            "unranked_threshold_lookdown_max_pullup_rescues": {
+              "description": "Limits how many unranked ranks one entropy pull-up may resolve a ceiling for, counted over the whole walk, before it stops.",
+              "type": "integer"
+            },
+            "walk_posterior_tolerance": {
+              "description": "Treats a posterior within rounding error of a threshold as meeting it.",
+              "type": "number"
+            }
+          },
+          "type": "object"
+        },
+        "authenticity": {
+          "additionalProperties": true,
+          "description": "Scoring settings that differ from default_config.toml (authenticity).",
+          "properties": {
+            "c5_cap_below_library": {
+              "description": "The best evidence tier a taxon can reach when its damage is clearly below the library's damage level.",
+              "type": "integer"
+            },
+            "c5_cap_inconclusive": {
+              "description": "The best evidence tier a taxon can reach when its damage is inconclusive, mixed or unmeasurable in a damaged library.",
+              "type": "integer"
+            },
+            "c5_cap_undamaged_library": {
+              "description": "The best evidence tier any taxon can reach when the library is not damaged or is UDG-treated, so damage is not judged.",
+              "type": "integer"
+            },
+            "c5_max_blank_fraction": {
+              "description": "The highest blank fraction at which the blank-control line of the evidence tier counts as met.",
+              "type": "number"
+            },
+            "c5_min_coverage": {
+              "description": "The Coverage value (0 to 1) a taxon needs for the coverage line of the evidence tier to count as met.",
+              "type": "number"
+            },
+            "c5_min_direct_reads": {
+              "description": "The number of directly assigned reads a taxon needs for the reads line of the evidence tier to count as met.",
+              "type": "integer"
+            },
+            "c5_min_lines_for_t1": {
+              "description": "The number of assessable evidence lines a taxon needs for tier 1 under the c5 tier scheme.",
+              "type": "integer"
+            },
+            "c5_min_posterior": {
+              "description": "The mean read posterior a taxon needs for the posterior line of the evidence tier to count as met.",
+              "type": "number"
+            },
+            "c6_even_factor_min": {
+              "description": "The lowest factor the depth-evenness term can multiply the displayed Coverage value by (reached when the Gini value is at or above its upper bound).",
+              "type": "number"
+            },
+            "c6_even_gini_hi": {
+              "description": "The Gini coefficient of read depth (over covered 50 bp bins) at or above which the full evenness reduction applies.",
+              "type": "number"
+            },
+            "c6_even_gini_lo": {
+              "description": "The Gini coefficient of read depth at or below which the evenness term leaves Coverage unchanged.",
+              "type": "number"
+            },
+            "c6_even_penalty": {
+              "description": "Multiplies the displayed Coverage value by a factor that falls as read depth becomes less even; 1 applies it, 0 turns it off.",
+              "type": "integer"
+            },
+            "c6_min_identity": {
+              "description": "The Identity spoke value (0 to 1) needed for the identity line of the evidence tier; used at species rank and below only.",
+              "type": "number"
+            },
+            "c6_min_lines_for_t1": {
+              "description": "The number of assessable evidence lines a taxon needs, all of them met, for tier 1 under the default c6 scheme.",
+              "type": "integer"
+            },
+            "c6_min_robustness": {
+              "description": "The Robustness spoke value (0 to 1) needed for the robustness line of the evidence tier.",
+              "type": "number"
+            },
+            "c6_stack_above_species_t2": {
+              "description": "Lets a taxon above species rank reach tier 2 when a stacking warning is its only unmet line; 1 allows it, 0 never does.",
+              "type": "integer"
+            },
+            "c6_stack_cov_factor_max": {
+              "description": "The Coverage multiplier applied when a stacking warning has just fired (severity 0).",
+              "type": "number"
+            },
+            "c6_stack_cov_factor_min": {
+              "description": "The Coverage multiplier applied at the highest stacking severity (severity 1).",
+              "type": "number"
+            },
+            "c6_stack_cov_penalty": {
+              "description": "Lowers the displayed Coverage value of a taxon with a stacking warning in proportion to how severe the stacking is; 1 applies it, 0 turns it off.",
+              "type": "integer"
+            },
+            "c6_stack_ses_above_species": {
+              "description": "When above 0, a high-SES stacking warning on a taxon above species rank counts only if its stack excess score exceeds this value.",
+              "type": "integer"
+            },
+            "c6_stack_sev_low_windows": {
+              "description": "A taxon covering fewer distinct windows per reference than this has the highest stacking severity.",
+              "type": "integer"
+            },
+            "c6_stack_sev_ses_lo": {
+              "description": "The stack excess score at which the stacking severity is 0; it is also the level of the high-SES warning.",
+              "type": "integer"
+            },
+            "c6_stack_sev_ses_span": {
+              "description": "The ratio above the starting stack excess score at which the stacking severity reaches 1.",
+              "type": "integer"
+            },
+            "c6_t2_min_coverage": {
+              "description": "Tier 2 tolerates one unmet line only if it is Coverage and the Coverage value is still at least this.",
+              "type": "number"
+            },
+            "damage_tier1": {
+              "description": "The mean per-read damage score for tier 1 under the original tier scheme.",
+              "type": "number"
+            },
+            "damage_tier2": {
+              "description": "The mean per-read damage score for tier 2 under the original tier scheme.",
+              "type": "number"
+            },
+            "max_blank_fraction": {
+              "description": "The highest blank fraction accepted by the blank line of the original tier scheme.",
+              "type": "number"
+            },
+            "min_breadth": {
+              "description": "The reference breadth a taxon needs for the breadth line of the original tier scheme.",
+              "type": "number"
+            },
+            "min_posterior": {
+              "description": "The mean posterior a taxon needs for the posterior line of the original tier scheme.",
+              "type": "number"
+            },
+            "tier_scheme": {
+              "description": "Chooses how the evidence tier (the 1 to 6 badge on each taxon) is computed: c6, c5 or the original scheme.",
+              "type": "string"
+            }
+          },
+          "type": "object"
+        },
+        "damage": {
+          "additionalProperties": true,
+          "description": "Scoring settings that differ from default_config.toml (damage).",
+          "properties": {
+            "ancient_damage_threshold": {
+              "description": "The mean damage score above which damage mode auto treats a sample as ancient.",
+              "type": "number"
+            },
+            "antiquity_probe_reads": {
+              "description": "Number of reads classified first to decide whether the sample is ancient, when damage mode is auto.",
+              "type": "integer"
+            },
+            "antiquity_probe_stride": {
+              "description": "Scans a wider window of reads and uses every Nth read to decide whether the sample is ancient.",
+              "type": "integer"
+            },
+            "composite_damage_weight_udg_full": {
+              "description": "Scale the damage component of composite_authenticity for full-UDG-treated samples -- same down-weight-and-shift-to-breadth mechanism as composite_damage_weight_fungi above. PROVISIONAL -- left commented out (unset) pending real SC-14/PHP-1 matched-pair validation data (feature..."
+            },
+            "composite_damage_weight_udg_partial": {
+              "description": "Scale the damage component of composite_authenticity for partial-UDG-treated samples. PROVISIONAL -- same status as composite_damage_weight_udg_full immediately above: left commented out (unset/None) pending real validation data, do NOT uncomment with a guessed number."
+            },
+            "damage_adjusted_quality_factor": {
+              "description": "For ancient samples, uses the damage-adjusted bitscore in the quality-factor lookup instead of the raw bitscore.",
+              "type": "boolean"
+            },
+            "n_terminal_bases": {
+              "description": "Number of terminal bases examined for C to T changes at the 5' end and G to A changes at the 3' end.",
+              "type": "integer"
+            },
+            "recovery": {
+              "additionalProperties": true,
+              "description": "Scoring settings that differ from default_config.toml (damage.recovery).",
+              "properties": {
+                "batch_size": {
+                  "description": "Flank requests per batched blastdbcmd -entry_batch call, and the read-batch size the classifier's streaming loops use when a recoverer is configured (bounds subprocess I/O and memory regardless of sample size).",
+                  "type": "integer"
+                },
+                "blastdb_dir": {
+                  "description": "Directory containing the real NT BLAST+ database (sets BLASTDB env for blastdbcmd) -- NOT the Fillet-built subset LAST db directory used elsewhere for sidecar-index discovery. Unset (default) = feature disabled entirely.",
+                  "type": "string"
+                },
+                "blastdbcmd_timeout_sec": {
+                  "description": "Per-call blastdbcmd timeout in seconds. A batch that times out is treated exactly like a batch that returned nothing -- silent fallback to aligned-only for every request in it, never a hard failure of classification.",
+                  "type": "number"
+                },
+                "db_name": {
+                  "description": "BLAST+ database name to query (matches builddb.py's own default).",
+                  "type": "string"
+                },
+                "max_clip_recover": {
+                  "description": "Maximum soft-clip length eligible for recovery, per side. A clip within this length is recovered in FULL; a clip exceeding it is not recovered AT ALL (a binary per-side decision, not a partial window) -- real-data measurement found clips of 1-3bp are 2-4x damage-enriched (real...",
+                  "type": "integer"
+                },
+                "max_other_mismatches": {
+                  "description": "Maximum non-damage-explained mismatches tolerated in a recovered flank before it is rejected as an implausible splice (falls back to aligned-only for that side/read). \"Damage-explained\" = ref-C/query-T at the 5' end, ref-G/query-A at the 3' end -- any OTHER substitution counts...",
+                  "type": "integer"
+                }
+              },
+              "type": "object"
+            },
+            "taxon_damage_max_log_lr": {
+              "description": "Symmetric clamp on the per-hit log-likelihood-ratio, so this term can only ever act as a bounded nudge, never dominate the other scoring factors.",
+              "type": "number"
+            },
+            "taxon_damage_min_posterior": {
+              "description": "Minimum posterior of an assignment for it to count toward a taxon's own estimated damage rate.",
+              "type": "number"
+            },
+            "taxon_damage_min_reads": {
+              "description": "Minimum number of confident (posterior >= taxon_damage_min_posterior) assignments a taxon needs before it gets its own estimated damage rate.",
+              "type": "integer"
+            },
+            "taxon_damage_modern_rate": {
+              "description": "Null-hypothesis (modern/background) 5' C→T rate used in the likelihood ratio.",
+              "type": "number"
+            },
+            "udg_partial_terminal_bases": {
+              "description": "UDG (uracil-DNA glycosylase) treatment awareness (feature_udg_treatment_plan_2026-09-17.md). udg_treatment (\"none\"/\"full\"/\"partial\"/\"unknown\") is per-sample metadata sourced from batch_metadata.tsv, NOT auto-detected from damage-curve shape -- these keys only take effect for a...",
+              "type": "integer"
+            }
+          },
+          "type": "object"
+        },
+        "export": {
+          "additionalProperties": true,
+          "description": "Scoring settings that differ from default_config.toml (export).",
+          "properties": {
+            "auth_overview_pdf": {
+              "description": "Writes an editable vector PDF at the end of the run with all taxa on kingdom-organised scatter plots coloured by evidence tier.",
+              "type": "boolean"
+            },
+            "gui_cache_assembly": {
+              "description": "Precomputes the Assembly tab's per-taxon and per-reference coverage table inside the .fillet file at export.",
+              "type": "boolean"
+            },
+            "gui_cache_coverage": {
+              "description": "Stores exact depth bins and read intervals per sample, taxon and reference so the Coverage tab uses all reads of a node.",
+              "type": "boolean"
+            },
+            "gui_cache_damage": {
+              "description": "Stores terminal substitution counts at positions 1 to 25 and a fragment-length histogram per sample and taxon for the Damage tab.",
+              "type": "boolean"
+            },
+            "gui_cache_topn": {
+              "description": "Stores the row IDs of the 500 best reads by posterior for each sample and taxon so the Alignment tab fetches only those.",
+              "type": "boolean"
+            }
+          },
+          "type": "object"
+        },
+        "summary": {
+          "additionalProperties": true,
+          "description": "Scoring settings that differ from default_config.toml (summary).",
+          "properties": {
+            "blank_rate_ratio_min_blank_reads": {
+              "description": "The ratio rule above only applies when the taxon's pooled weighted reads in the negative controls are >= this, so chance single-read enrichment in a tiny blank cannot reject a taxon. 0 disables the guard.",
+              "type": "number"
+            },
+            "blank_rate_ratio_reject": {
+              "description": "Tier-0 rejection when a taxon's per-library-read rate in the pooled negative controls is at least this multiple of its rate in the sample (blank_rate_ratio). Catches a shallow, heavily-enriched blank that the count-based blank_fraction (> 0.5) misses. A conservative heuristic,...",
+              "type": "number"
+            },
+            "composite_high_rank_min_lca_above_fraction": {
+              "description": "The share of a row's direct reads whose candidate LCA lies above the row at which the stricter high-rank composite bar applies.",
+              "type": "number"
+            },
+            "composite_v2_damage_anchor": {
+              "description": "The pooled terminal damage rate at which the second authenticity score's damage term reaches its maximum, for local alignment.",
+              "type": "number"
+            },
+            "composite_v2_damage_anchor_whole_read": {
+              "description": "The pooled terminal damage rate at which the second authenticity score's damage term reaches its maximum, for whole-read alignment.",
+              "type": "number"
+            },
+            "eco_support_min_tier": {
+              "description": "Coarsest regional-taxa (plausibility table) tier that still gives a taxon eco_support: \"native\" (extant_in_region / fossil_native only), \"nearby\" (also extant_nearby_region / fossil_nearby; the built-in default) or \"broad\" (also extant_broad_region / fossil_broad, the behaviou...",
+              "type": "string"
+            },
+            "evidence_filters_min_direct_reads": {
+              "description": "The stack, SES and coverage evidence filters judge a row only if it has at least this many direct reads; 0 turns this off.",
+              "type": "integer"
+            },
+            "evidence_filters_skip_zero_direct_rows": {
+              "description": "Makes the evidence filters skip every row whose direct reads are 0: pure aggregates and rows whose direct reads were zeroed by the windows rank cap.",
+              "type": "boolean"
+            },
+            "include_zero_regional_taxa": {
+              "type": "boolean"
+            },
+            "incongruent_with_dominant_dominant_factor": {
+              "description": "Flag low-count taxa whose family is absent from the sample's dominant clades. A taxon is \"dominant\" if it has >= factor × min_cumulative_reads_for_confident_call reads. E.g. default factor=10 → 30 reads needed to be dominant. Set to 0 to disable.",
+              "type": "integer"
+            },
+            "min_composite_authenticity_v2_high_rank": {
+              "description": "A stricter second-score bar for internal rows above order rank that mostly collect plurality calls; 0 turns it off.",
+              "type": "number"
+            },
+            "min_hard_reads_report": {
+              "type": "integer"
+            },
+            "min_weighted_reads_report": {
+              "type": "number"
+            },
+            "plurality_collector_min_best_hit_outside_fraction": {
+              "description": "The share of a row's direct reads whose single best alignment lies outside the row, for the plurality-collector removal rule.",
+              "type": "number"
+            },
+            "plurality_collector_min_direct_reads": {
+              "description": "Removes an above-genus row that has at least this many direct reads and also meets the two share limits; 0 turns the rule off.",
+              "type": "integer"
+            },
+            "plurality_collector_min_lca_above_fraction": {
+              "description": "The share of a row's direct reads whose candidate LCA lies above the row, for the plurality-collector removal rule.",
+              "type": "number"
+            },
+            "rollup_to_direct_evidence_only": {
+              "description": "When a row is removed, its reads roll up to the nearest surviving ancestor that has direct reads, and rows without direct reads on the way are removed.",
+              "type": "boolean"
+            },
+            "suppress_unclassified_nodes": {
+              "description": "(A species-level 'shadow row' clause was tested in the same engagement and rejected: it never fired on its one target, 'Camelidae sp. PDM-2021', and deleted true subspecies rows such as Castor fiber subsp. birulai. Species/genus rows remain v1-only.) Remove NCBI taxonomy bucke...",
+              "type": "boolean"
+            },
+            "windows_capped_composite_gate": {
+              "description": "Composite-gate eligibility of windows-capped rows (ON by default; set false to restore the previous output). A row whose direct reads were zeroed by windows_rank_promote_threshold above is today exempt from min_composite_authenticity (only rows with direct reads are judged). O...",
+              "type": "boolean"
+            },
+            "windows_capped_composite_min_support_fraction": {
+              "type": "number"
+            },
+            "windows_capped_composite_unranked": {
+              "type": "boolean"
+            }
+          },
+          "type": "object"
+        },
+        "viewer": {
+          "additionalProperties": true,
+          "description": "Scoring settings that differ from default_config.toml (viewer).",
+          "properties": {
+            "default_top_rank": {
+              "description": "Default display: top taxa starts at family and lower in the HTML; users can change this interactively.",
+              "type": "string"
+            },
+            "max_alignment_hits_per_read": {
+              "description": "Maximum retained alignment rows per read in the HTML/JSON evidence panel.",
+              "type": "integer"
+            }
+          },
+          "type": "object"
+        },
+        "weights": {
+          "additionalProperties": true,
+          "description": "Scoring settings that differ from default_config.toml (weights).",
+          "properties": {
+            "alignment_length": {
+              "description": "Exponent of the alignment-length factor in each hit's score.",
+              "type": "number"
+            },
+            "barcode_locus_weight": {
+              "description": "Down-weight floor for hits to short barcode-locus references; only acts when a barcode index is supplied. Same value as the classifier's built-in fallback, listed because it is part of the benchmark configuration.",
+              "type": "number"
+            },
+            "bitscore": {
+              "description": "Exponent of the bitscore factor (a hit's bitscore relative to the read's best) in each hit's score.",
+              "type": "number"
+            },
+            "control_penalty": {
+              "type": "number"
+            },
+            "cross_clade_hit_penalty": {
+              "description": "Used only when graduated cross-clade suppression is switched off.",
+              "type": "number"
+            },
+            "cross_clade_rank_threshold": {
+              "description": "Used only when graduated cross-clade suppression is switched off.",
+              "type": "integer"
+            },
+            "cross_clade_tie_symmetric": {
+              "description": "Stops tied top candidates from suppressing each other, so an exact tie between clades resolves to their common ancestor.",
+              "type": "boolean"
+            },
+            "database_weight": {
+              "description": "Only applied through a reference-metadata table (per-reference weights), which no CLI/pipeline entry point currently supplies -- so this has no effect in practice.",
+              "type": "number"
+            },
+            "em_support": {
+              "description": "Boosts hits to taxa already supported by other reads in the same sample.",
+              "type": "number"
+            },
+            "genus_evidence_alpha": {
+              "description": "Down-weights hits of extra taxa inside a genus so a genus with many near-duplicate references cannot out-vote a better-matching sister genus.",
+              "type": "number"
+            },
+            "genus_evidence_kingdoms": {
+              "description": "Lists the kingdoms to which the within-genus compression and the quality isolated-hit test apply.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "genus_evidence_tie_fraction": {
+              "type": "number"
+            },
+            "habitat_prior": {
+              "description": "habitat_prior and control_penalty are not read by any code (no effect).",
+              "type": "number"
+            },
+            "hit_diversity_alpha": {
+              "description": "Raises the posterior thresholds of the tree walk when a read's candidate hits fall in many classes.",
+              "type": "number"
+            },
+            "hit_diversity_alpha_family": {
+              "description": "Same boost as the class boost, driven by the number of distinct families among a read's candidate hits.",
+              "type": "number"
+            },
+            "hit_diversity_alpha_genus": {
+              "description": "Same boost as the class boost, driven by the number of distinct genera among a read's candidate hits.",
+              "type": "number"
+            },
+            "hit_diversity_alpha_order": {
+              "description": "Same boost as the class boost, driven by the number of distinct orders among a read's candidate hits.",
+              "type": "number"
+            },
+            "hit_diversity_min_classes": {
+              "type": "integer"
+            },
+            "hit_diversity_min_families": {
+              "type": "integer"
+            },
+            "hit_diversity_min_genera": {
+              "type": "integer"
+            },
+            "hit_diversity_min_orders": {
+              "type": "integer"
+            },
+            "identity": {
+              "description": "Exponent of the identity factor (percent identity divided by 100) in each hit's score.",
+              "type": "number"
+            },
+            "isolated_hit_penalty": {
+              "description": "Factor that down-weights a hit that stands alone under its parent node.",
+              "type": "number"
+            },
+            "isolated_penalty_mode": {
+              "description": "Chooses how a hit is judged isolated: by quality (nothing under its parent scores close to the best hit) or by volume (share of the read's summed support).",
+              "type": "string"
+            },
+            "isolated_penalty_quality_fraction": {
+              "type": "number"
+            },
+            "query_coverage": {
+              "description": "Exponent of the query-coverage factor (the fraction of the read that aligns) in each hit's score.",
+              "type": "number"
+            },
+            "read_length": {
+              "description": "Multiplies every hit of a read by the same factor, so it cancels out and does not change which node a read is assigned to.",
+              "type": "number"
+            },
+            "ref_taxid_mode": {
+              "description": "Chooses the reference taxon for cross-clade suppression: the candidate with the single best hit (max) or the largest summed hit score (sum).",
+              "type": "string"
+            },
+            "taxonomic_coherence": {
+              "description": "Matters only when a read's candidates span more than one top-level lineage, for example bacteria and eukaryotes.",
+              "type": "number"
+            }
+          },
+          "type": "object"
+        }
+      },
+      "type": "object"
+    },
+    "databases": {
+      "additionalProperties": true,
+      "description": "Taxonomy, BLAST and Kraken databases.",
+      "properties": {
+        "acc2taxid": {
+          "description": "Optional accession-to-taxid map for inputs lacking staxids, e.g. LAST blasttab.",
+          "type": "string"
+        },
+        "blast-db-dir": {
+          "description": "The folder that holds the NCBI NT BLAST database; reference sequences are extracted from it.",
+          "type": "string"
+        },
+        "config": {
+          "description": "An optional TOML file that overrides the shipped scoring settings.",
+          "type": "string"
+        },
+        "custom-ref-fasta": {
+          "description": "One or more FASTA files of your own references that are merged into the alignment database.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "custom-ref-taxid-map": {
+          "description": "A list of taxon IDs in your own reference FASTA that should not also be extracted from NT.",
+          "type": "string"
+        },
+        "kraken-db": {
+          "description": "The KrakenUniq screening database used for the first screening of the reads.",
+          "type": "string"
+        },
+        "last-db-prefix": {
+          "description": "The prefix of the LAST alignment database for this run; several samples can point to the same one to share it.",
+          "type": "string"
+        },
+        "last-db-prefix-base": {
+          "description": "The folder that holds the batch's LAST database: batch_shared.* for the shared database (default), or one sub-folder per library with --no-shared-db.",
+          "type": "string"
+        },
+        "names": {
+          "description": "The NCBI names.dmp file that goes with nodes.dmp.",
+          "type": "string"
+        },
+        "nodes": {
+          "description": "The NCBI taxonomy nodes.dmp file that defines the taxonomic tree.",
+          "type": "string"
+        },
+        "nt-index": {
+          "description": "An optional pre-built index of NT accession information that speeds up repeated database builds.",
+          "type": "string"
+        },
+        "root-taxid": {
+          "description": "Taxid to treat as the root of the taxonomy tree (default: 1, the real NCBI root). Rarely changed.",
+          "type": "string"
+        },
+        "shared-db": {
+          "description": "Builds one alignment database for the whole batch from the union of every library's screening hits, instead of one per library.",
+          "type": "boolean"
+        },
+        "skip-build-db": {
+          "description": "Skips building the alignment database when one already exists at the expected prefix.",
+          "type": "boolean"
+        },
+        "skip-db-healthcheck": {
+          "description": "Skip the automatic BLAST DB integrity pre-flight check (default: check runs). By default this stratified-samples a few accessions from EVERY physical volume of --blast-db-dir (not just an overall flat sample) and confirms blastdbcmd returns the correct record for each -- detec...",
+          "type": "boolean"
+        },
+        "taxid-file": {
+          "description": "A pre-computed list of taxon IDs, one per line; supplying it skips the screening step.",
+          "type": "string"
+        },
+        "taxonomy-tsv": {
+          "description": "An optional curated taxonomy table that is read alongside the nodes and names files.",
+          "type": "string"
+        },
+        "uniqueness-index": {
+          "description": "A prebuilt uniqueness index for UniqWeight; found automatically next to the alignment database.",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "inputs": {
+      "additionalProperties": true,
+      "description": "Samples and other inputs.",
+      "properties": {
+        "bam": {
+          "description": "Extracts the reads from an existing BAM file (for example from nf-core/eager or BWA) with samtools and classifies them.",
+          "type": "string"
+        },
+        "columns": {
+          "description": "Column names for tabular input. Default expects Fillet BLAST fields; standard 12-col BLAST also works.",
+          "type": "string"
+        },
+        "depth-file": {
+          "description": "TSV with columns sample_id and total_reads for RPM normalization. If omitted, total reads are inferred from the alignment input.",
+          "type": "string"
+        },
+        "fastq-r1": {
+          "description": "Raw forward-read FASTQ file, gzip allowed; supplying it starts the run at read preprocessing.",
+          "type": "string"
+        },
+        "fastq-r2": {
+          "description": "Raw reverse-read FASTQ file that pairs with the forward reads; leave it empty for single-end or pre-merged reads.",
+          "type": "string"
+        },
+        "from-stage": {
+          "description": "Start pipeline at STAGE, skipping earlier stages (prerequisite files must exist). classify — re-run RELIC-LCA only; needs --query + existing MAF; fastest option for iterating on LCA parameters. align — re-run LAST alignment + classification; needs --query + existing LAST DB. b...",
+          "enum": [
+            "screen",
+            "build-db",
+            "align",
+            "classify"
+          ],
+          "type": "string"
+        },
+        "generate-template": {
+          "description": "Write an empty metadata template to FILE and exit.",
+          "type": "string"
+        },
+        "input": {
+          "description": "One or more BLAST tabular or LAST tabular alignment files to classify without running the earlier stages.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "maf": {
+          "description": "Explicit MAF alignment file path for --from-stage classify. Defaults to {outdir}/{sample-id}.last.maf if omitted.",
+          "type": "string"
+        },
+        "metadata": {
+          "description": "A spreadsheet (xlsx, TSV or CSV) with one row per library listing its files, platform, controls, coordinates and age.",
+          "type": "string"
+        },
+        "metadata_sha256": {
+          "description": "SHA-256 of the batch metadata sheet when saved.",
+          "type": "string"
+        },
+        "query": {
+          "description": "A FASTA file of reads that are already trimmed and merged; supplying it skips read preprocessing.",
+          "type": "string"
+        },
+        "query-fasta": {
+          "description": "Optional FASTA files matching --input; enables read length, query coverage, and embedded sequence inspection.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "reroute-taxid": {
+          "description": "After classification, reassign all reads at SRC taxid to DST taxid (or SRC's parent if DST omitted). Can be specified multiple times.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "sample-id": {
+          "description": "The name used in output file names for a single-sample run.",
+          "type": "string"
+        },
+        "sample-sheet": {
+          "description": "An optional sheet that assigns roles and groups to samples; by default the roles come from the batch sample sheet.",
+          "type": "string"
+        },
+        "simulation": {
+          "description": "Grades the run's calls against simulated ground truth recovered from read names.",
+          "type": "boolean"
+        },
+        "simulation-ground-truth-manifest": {
+          "description": "A table that maps simulated read names to taxa, used instead of the NT accession index for grading.",
+          "type": "string"
+        },
+        "simulation-metadata": {
+          "description": "Optional descriptive information about a simulated run, stored with its grading output.",
+          "type": "string"
+        },
+        "simulation-min-resolution-fraction": {
+          "description": "The least fraction of read names that must resolve to a taxon before grading proceeds.",
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "type": "number"
+        },
+        "simulation-nt-index": {
+          "description": "The NT accession index used to find the true taxon of each simulated read.",
+          "type": "string"
+        },
+        "simulation-strict": {
+          "description": "Stops the run, instead of warning, if any reference accession or species in the ground truth cannot be resolved to a taxon.",
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "launch": {
+      "additionalProperties": true,
+      "description": "How the run is started.",
+      "properties": {
+        "after": {
+          "description": "What the wizard window does after starting a detached run.",
+          "enum": [
+            "close",
+            "keep"
+          ]
+        },
+        "env": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        },
+        "method": {
+          "enum": [
+            "screen",
+            "nohup",
+            "terminal",
+            "foreground",
+            "none"
+          ]
+        },
+        "pin": {
+          "description": "Option ids written even when equal to the default.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "python": {
+          "type": "string"
+        },
+        "session": {
+          "type": "string"
+        },
+        "yes": {
+          "description": "Starts the run without asking for confirmation.",
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "options": {
+      "additionalProperties": true,
+      "description": "Options that differ from the effective default.",
+      "properties": {
+        "adapter-check": {
+          "description": "A second filter that removes reads carrying a near-match to an adapter after trimming.",
+          "type": "boolean"
+        },
+        "anchor-pull": {
+          "description": "Pull back a small, bounded anchor reference set for seeds --max-seed-rank drops entirely (default: off). Real spot-check validation (2026-09-04) recovered 54.1% of previously-orphaned reads to the correct clade with 12.1% cross-clade contamination at the default settings below...",
+          "type": "boolean"
+        },
+        "anchor-pull-max-descendants": {
+          "description": "Skip anchor-pull for a dropped seed whose subtree exceeds N descendants (default: 100,000).",
+          "type": "integer"
+        },
+        "anchor-pull-max-per-seed": {
+          "description": "Max anchor sequences pulled per dropped seed (default: 8).",
+          "type": "integer"
+        },
+        "barcode-per-locus-cap": {
+          "description": "Override the barcode per-distinct-locus cap for plants/fungi specifically (other kingdoms unaffected). Default: unset, keeps today's flat barcode_cap total-across-loci behavior. See 'fillet metagenome --help' for the full rationale.",
+          "type": "integer"
+        },
+        "benchmark-output": {
+          "description": "Path for the --benchmark CSV (default: {outdir}/Benchmarks/benchmark.csv).",
+          "type": "string"
+        },
+        "benchmark-subfolder": {
+          "description": "RESERVED (post-v1, no effect yet): would move simulation_* files into a benchmark/ subfolder; documented only because the scoring harness reads the flat names.",
+          "type": "boolean"
+        },
+        "chunked-db": {
+          "description": "Disable hierarchical chunked DB; use single monolithic LAST DB.",
+          "type": "boolean"
+        },
+        "chunked-db-rank": {
+          "description": "Force partition rank for chunked DB (e.g. family, order, class).",
+          "type": "string"
+        },
+        "composite-damage-weight-fungi": {
+          "description": "Weight of the damage term within composite_authenticity for the fungi/eukaryota bucket (includes protists) (library default: 1.0, same full weight as other kingdoms). Lowering it RAISES the composite for such taxa and makes them pass the gate more easily (FP-permissive); not v...",
+          "type": "number"
+        },
+        "composite-version": {
+          "description": "Chooses which authenticity formula gates the output; by default groups above genus are also judged by a second score.",
+          "enum": [
+            "1",
+            "hybrid",
+            "hybrid_above_genus"
+          ],
+          "type": "string"
+        },
+        "contaminants-file": {
+          "description": "Optional list of contaminant taxids/names (one per line or TSV with taxid column). Matching taxa get a 'user_contaminant' quality flag in all outputs.",
+          "type": "string"
+        },
+        "cross-clade-graduated": {
+          "description": "Disable graduated cross-clade penalty and revert to the original binary threshold + flat factor (cross_clade_hit_penalty).",
+          "type": "boolean"
+        },
+        "curate-refs": {
+          "description": "Disable reference curation (length, N-content, deduplication) [default: enabled]",
+          "type": "boolean"
+        },
+        "damage-mode": {
+          "description": "Decides whether terminal C-to-T and G-to-A damage is allowed for when scoring alignments: detected per sample, always on, or always off.",
+          "type": "string"
+        },
+        "damage-weight": {
+          "description": "[Experimental] Damage likelihood weight (default: 0.0 = off). Requires LAST output.",
+          "type": "number"
+        },
+        "deconvolve": {
+          "description": "Skip within-clade Bayesian deconvolution step.",
+          "type": "boolean"
+        },
+        "dedup": {
+          "description": "Removes reads whose sequences are exactly identical.",
+          "type": "boolean"
+        },
+        "dedup-similarity": {
+          "description": "Sourmash Jaccard similarity threshold for removing near-duplicate reference sequences within each taxid (0–1, default 0.90). Only active with --ref-mode. Set to 1.0 to disable.",
+          "type": "number"
+        },
+        "dirichlet-alpha": {
+          "description": "[Experimental] Dirichlet pseudocount for EM shrinkage (default: 0.0 = off).",
+          "type": "number"
+        },
+        "em-coherence-max-lca-level": {
+          "description": "Maximum tree depth the --min-em-coherence-fraction sample-coherence lift is allowed to walk up (library default: 20).",
+          "type": "integer"
+        },
+        "em-iterations": {
+          "description": "How many passes redistribute ambiguous reads toward taxa already supported by other reads in the sample.",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "evalue": {
+          "description": "BLASTN e-value threshold (default: 1e-5). This pipeline always aligns with LAST, so the value has no effect on alignment; it is only recorded in the run's parameters. Use --last-min-score to tighten LAST alignments.",
+          "type": "string"
+        },
+        "incongruent-dominant-fraction": {
+          "description": "Minimum fraction of a sample's direct reads a family/order must hold to count as 'dominant' when flagging phylogenetically-incongruent low-count taxa (library default: 0.01).",
+          "type": "number"
+        },
+        "keep-chunk-mafs": {
+          "description": "Delete per-chunk MAF files after merging.",
+          "type": "boolean"
+        },
+        "last-m": {
+          "description": "How many initial matches LAST extends per query position.",
+          "type": "integer"
+        },
+        "last-min-score": {
+          "description": "Minimum gapped alignment score for LAST (-e). Use 150 with --damage-mode ancient to tighten specificity.",
+          "type": "integer"
+        },
+        "last-train-file": {
+          "description": "The LAST training file that defines the alignment scoring matrix.",
+          "type": "string"
+        },
+        "last-whole-read": {
+          "description": "Scores the whole read with LAST (lastal -T 1) instead of letting local alignment clip the read ends.",
+          "type": "boolean"
+        },
+        "max-assignment-rank-level": {
+          "description": "Demote assignments shallower than (above) this rank level to unclassified; 0 = disabled (library default: 0).",
+          "type": "integer"
+        },
+        "max-clade-db-mb": {
+          "description": "Max FASTA size (MB) per mini-DB before diversity subsampling [default: 50]",
+          "type": "number"
+        },
+        "max-clade-seqs": {
+          "description": "Max sequences/taxon for deconvolution mini-DBs (default: 5000).",
+          "type": "integer"
+        },
+        "max-eukaryote-stacking-windows": {
+          "description": "Companion mean-windows-per-ref threshold for --max-stack-concentration-filter-eukaryotes (library default: 3.0).",
+          "type": "number"
+        },
+        "max-evalue": {
+          "description": "Maximum e-value for a hit to be kept (library/code default: effectively unlimited, ~1e99 = no filter, but default_config.toml sets 1e-5, a strict filter, so real-world behavior is always 1e-5 unless explicitly overridden).",
+          "type": "string"
+        },
+        "max-hits-per-family": {
+          "description": "Hard cap on hits per read kept per family; 0 = disabled (library default: 0, opt-in).",
+          "type": "integer"
+        },
+        "max-hits-per-genus": {
+          "description": "Hard cap on hits per read kept per genus; 0 = disabled (library default: 1).",
+          "type": "integer"
+        },
+        "max-hits-per-read": {
+          "description": "Maximum number of candidate hits kept per read after filtering (library default: 5000).",
+          "type": "integer"
+        },
+        "max-hits-per-taxon": {
+          "description": "Maximum hits per read kept per taxid, applied before the genus/family caps below; 0 = disabled (library default: 0, per default_config.toml -- the classifier's own internal fallback if this key were omitted entirely is 1, but the shipped config always sets it, so real-world be...",
+          "type": "integer"
+        },
+        "max-kraken-dup-rate": {
+          "description": "Rejects screened taxa whose k-mers are highly repetitive (KrakenUniq only).",
+          "type": "number"
+        },
+        "max-parallel-mini-dbs": {
+          "description": "Mini-DBs to build in parallel [default: 1]",
+          "type": "integer"
+        },
+        "max-per-ref-ses-filter": {
+          "description": "Hard filter: per-accession stack-excess-score cap, catching stacking that a global SES check would dilute across clean accessions (library default: 0.0 = disabled).",
+          "type": "number"
+        },
+        "max-read-len": {
+          "description": "Maximum read length (bp) for a read to be classified; 0 = no limit (library default: 0).",
+          "type": "integer"
+        },
+        "max-ref-n-fraction": {
+          "description": "Maximum fraction of N/ambiguous bases in a reference sequence [default: 0.5]",
+          "type": "number"
+        },
+        "max-seed-rank": {
+          "description": "Maximum rank allowed as a DB expansion seed (default: family). Seeds above this rank are dropped before BFS expansion.",
+          "type": "string"
+        },
+        "max-seqs-per-taxon": {
+          "description": "Caps how many reference sequences are taken from NT for each taxon.",
+          "type": "integer"
+        },
+        "max-stack-concentration-filter": {
+          "description": "Hard filter: remove taxa whose stack_concentration (peak read depth ÷ evidence reads) is at or above this value -- the fingerprint of conserved-locus stacking FPs (library default: 1.01 = disabled).",
+          "type": "number"
+        },
+        "max-stack-concentration-filter-eukaryotes": {
+          "description": "Hard filter for eukaryote-kingdom taxa: remove those with stack_concentration at or above this value AND low window coverage (see --max-eukaryote-stacking-windows); library default: 0.93 (on by default). 0 = disabled.",
+          "type": "number"
+        },
+        "max-target-seqs": {
+          "description": "Maximum alignments kept per read (default: 2000). This pipeline keeps LAST's MAF output, so the cap does not limit lastal itself: it applies only when the per-chunk MAFs of a chunked LAST DB are merged (top N per read by score). With a single, non-chunked LAST DB (e.g. --no-ch...",
+          "type": "integer"
+        },
+        "max-top-locus-fraction": {
+          "description": "Stack-concentration threshold above which a taxon is flagged 'stacked_locus_warning' (soft warning only); library default: 0.80.",
+          "type": "number"
+        },
+        "min-aln-len": {
+          "description": "Minimum alignment length (bp) for a hit to be kept (library/code default: 0 = no filter, but default_config.toml sets 24, so real-world behavior is always the 24bp floor unless explicitly overridden).",
+          "type": "integer"
+        },
+        "min-best-reference-breadth": {
+          "description": "Best-reference genome-breadth floor below which a taxon is flagged 'low_reference_breadth' (soft warning only, not a hard filter); library default: 0.0 = disabled.",
+          "type": "number"
+        },
+        "min-bitscore": {
+          "description": "Minimum LAST/BLAST bitscore for a hit to be kept before RELIC-LCA classification (library/code default: 0 = no filter, but default_config.toml sets 40.0, so real-world behavior is always the 40.0 floor unless explicitly overridden).",
+          "type": "number"
+        },
+        "min-composite-authenticity": {
+          "description": "Removes a taxon whose composite authenticity score is below this value; the default of 0.20 belongs to the validated, false-positive-first settings.",
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "type": "number"
+        },
+        "min-composite-authenticity-v2": {
+          "description": "v2 threshold for 'hybrid'/'hybrid_above_genus' --composite-version modes only (ignored for '1' and for an unrecognized value); default 0.50 (default_config.toml and library fallback). Under 'hybrid_above_genus' it governs INTERNAL above-genus nodes (those with a live descendan...",
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "type": "number"
+        },
+        "min-composite-authenticity-v2-leaf": {
+          "description": "'hybrid_above_genus' --composite-version mode only (ignored otherwise): v2 threshold for a last-surviving ('leaf') above-genus node, one with no live descendant, where removal would make its whole clade unreportable rather than merely coarsening that node's own reads. Default...",
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "type": "number"
+        },
+        "min-confident-read-fraction": {
+          "description": "Hard filter at genus/species rank only: remove taxa where fewer than this fraction of direct reads are free of the conflicted_cross_clade flag (library default: 1.0 = disabled; suggested 0.15).",
+          "type": "number"
+        },
+        "min-cumulative-reads": {
+          "description": "Minimum cumulative (self + descendant) reads for a taxon to count as confidently supported by several soft warnings/filters below (library default: 3).",
+          "type": "integer"
+        },
+        "min-direct-reads": {
+          "description": "Hides taxa called by fewer than this many of their own reads; ancestor rows without reads of their own are not judged by this filter.",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "min-em-coherence-fraction": {
+          "description": "After EM, lift reads assigned to taxa with sample support below this fraction of the dominant clade toward their common ancestor (library default: 0.0 = disabled).",
+          "type": "number"
+        },
+        "min-kraken-reads": {
+          "description": "The least number of reads a taxon needs in screening to enter the database.",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "min-kraken-unique-kmers": {
+          "description": "Sets how many unique k-mers a taxon needs in the screening step (KrakenUniq only; not applied with Kraken2) before its references are added to the alignment database.",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "min-length": {
+          "description": "The shortest read, in bases, that is kept after trimming.",
+          "type": "integer"
+        },
+        "min-mean-windows-per-ref": {
+          "description": "Hard filter: remove taxa whose reads cover fewer than this many distinct 50bp genomic windows per reference accession on average (library default: 0.0 = disabled).",
+          "type": "number"
+        },
+        "min-node-posterior": {
+          "description": "The least posterior probability a taxonomy node needs before a read is placed on it.",
+          "type": "number"
+        },
+        "min-pident": {
+          "description": "Minimum percent identity for a hit to be kept (library/code default: 0 = no filter, but default_config.toml sets 80.0, so real-world behavior is always the 80.0 floor unless explicitly overridden).",
+          "type": "number"
+        },
+        "min-posterior-family": {
+          "description": "Override --min-node-posterior specifically for family-rank calls (library/code default: unset, falls back to --min-node-posterior, but default_config.toml sets 0.66, so real-world behavior is always the 0.66 floor unless explicitly overridden).",
+          "type": "number"
+        },
+        "min-posterior-genus": {
+          "description": "Override --min-node-posterior specifically for genus-rank calls (library/code default: unset, falls back to --min-node-posterior, but default_config.toml sets 0.72, so real-world behavior is always the 0.72 floor unless explicitly overridden).",
+          "type": "number"
+        },
+        "min-posterior-margin": {
+          "description": "Minimum posterior margin between the best and next-best candidate node for a confident call (library default: 0.10).",
+          "type": "number"
+        },
+        "min-posterior-species": {
+          "description": "Override --min-node-posterior specifically for species-rank calls (library/code default: unset, falls back to --min-node-posterior, but default_config.toml sets 0.78, so real-world behavior is always the 0.78 floor unless explicitly overridden).",
+          "type": "number"
+        },
+        "min-qcov": {
+          "description": "Minimum query coverage (fraction of read length aligned) for a hit to be kept (library default: 0.0 = no filter).",
+          "type": "number"
+        },
+        "min-read-len": {
+          "description": "Minimum read length (bp) for a read to be classified (library/code default: 0 = no filter, but default_config.toml sets 24, so real-world behavior is always the 24bp floor unless explicitly overridden).",
+          "type": "integer"
+        },
+        "min-reads-fungi": {
+          "description": "Minimum cumulative reads for fungi/protist (short-reference) kingdom taxa, which lack the stacking/SES secondary quality gates (library default: falls back to --min-cumulative-reads).",
+          "type": "integer"
+        },
+        "min-ref-length": {
+          "description": "Minimum reference sequence length in bp; sequences shorter than this are excluded during extraction and curation (default: 300; prevents 107 bp predicted ncRNA from consuming alignment DB slots ahead of mitochondrial genomes and mRNA)",
+          "type": "integer"
+        },
+        "min-unique-references-for-species": {
+          "description": "Hard filter: demote species/subspecies-rank calls backed by fewer than this many distinct reference accessions to their parent (library default: 0 = disabled; recommended: 2).",
+          "type": "integer"
+        },
+        "mini-db": {
+          "description": "Enable per-clade mini-DB enrichment during deconvolution. Recommended for bone samples with high endogenous content. Default: off. Use 'fillet deconvolve' for after-action deconvolution.",
+          "type": "boolean"
+        },
+        "mini-db-timeout-min": {
+          "description": "Max minutes for mini-DB lastdb build; 0=no limit [default: 30]",
+          "type": "number"
+        },
+        "mode": {
+          "description": "Applies a classification profile suited to the expected community; auto applies no profile at all.",
+          "enum": [
+            "auto",
+            "bacteria-genome",
+            "animal-mito",
+            "plant-chloroplast",
+            "fungi-its",
+            "mixed"
+          ],
+          "type": "string"
+        },
+        "organelle-cap": {
+          "description": "Override the organelle fetch-pool cap for kingdoms with diversity-selection active (default 15/animals). 30 is a reasonable increase. See 'fillet metagenome --help' for the full rationale.",
+          "type": "integer"
+        },
+        "organelle-diversity-n": {
+          "description": "Override the organelle diversity-select keep target paired with --organelle-cap (default 8/animals). 10-15 is a reasonable increase alongside --organelle-cap 30.",
+          "type": "integer"
+        },
+        "platform": {
+          "description": "The sequencer model for a single-sample run; two-colour platforms switch poly-G trimming on automatically.",
+          "type": "string"
+        },
+        "poly-g-trim": {
+          "description": "Forces trimming of poly-G tails, an artefact of two-colour sequencers.",
+          "type": "boolean"
+        },
+        "preprocess-tool": {
+          "description": "The tool that trims and merges reads: fastp or AdapterRemoval.",
+          "enum": [
+            "auto",
+            "fastp",
+            "AdapterRemoval"
+          ],
+          "type": "string"
+        },
+        "ref-mode": {
+          "description": "The reference preset for the alignment database built from NT. Per-kingdom caps apply to every taxon of known kingdom whichever preset is chosen; the preset only changes taxa of undetermined kingdom.",
+          "enum": [
+            "full",
+            "organelles-markers",
+            "organelles-only",
+            "organelles-prokaryotes",
+            "organelles-prokaryotes-no-plant-mito"
+          ],
+          "type": "string"
+        },
+        "ref-scope": {
+          "description": "A second filter that keeps only organelle or marker sequences after extraction; the reference scope choice makes it unnecessary.",
+          "enum": [
+            "all",
+            "organelle",
+            "markers",
+            "organelle+markers"
+          ],
+          "type": "string"
+        },
+        "screener": {
+          "description": "The tool used for the first screening: KrakenUniq or Kraken2.",
+          "enum": [
+            "auto",
+            "krakenuniq",
+            "kraken2"
+          ],
+          "type": "string"
+        },
+        "ses-combined-filter": {
+          "description": "Hard filter for bacteria-only datasets: remove taxa with stack_excess_score above this AND mean_windows_per_ref below --ses-combined-max-windows (library default: 0.0 = disabled). UNSAFE for datasets expecting large-genome eukaryote targets -- see relic_lca.py.",
+          "type": "number"
+        },
+        "ses-combined-max-windows": {
+          "description": "Companion mean-windows-per-ref threshold for --ses-combined-filter (library default: 5.0).",
+          "type": "number"
+        },
+        "ses-filter": {
+          "description": "Hard filter: remove taxa with a global stack_excess_score above this value (library default: 0.0 = disabled; suggested 2000 for bacteria-heavy scenarios).",
+          "type": "number"
+        },
+        "suppress-unclassified-nodes": {
+          "description": "Remove NCBI taxonomy bucket nodes from output: 'X (in: Y)', 'uncultured X', 'environmental samples', 'unclassified sequences'. These are never informative target taxa.",
+          "type": "boolean"
+        },
+        "taxon-damage-weight": {
+          "description": "Weight applied to the per-taxon damage-likelihood-ratio term during scoring (library default: 0.0 = disabled).",
+          "type": "number"
+        },
+        "top-bitscore-fraction": {
+          "description": "Keep only hits within this fraction of each read's best bitscore (library default: 0.80).",
+          "type": "number"
+        },
+        "uniqweight": {
+          "description": "Down-weights alignments to conserved positions using a uniqueness index.",
+          "type": "boolean"
+        },
+        "windows-rank-promote-threshold": {
+          "description": "Soft rank-promotion threshold: zero the direct reads of taxa below this mean-windows-per-ref so they float up to the nearest surviving ancestor instead of being hard-removed (library default: 1.2). Pass 0 to disable.",
+          "type": "number"
+        }
+      },
+      "type": "object"
+    },
+    "outputs": {
+      "additionalProperties": true,
+      "description": "Output location and logging.",
+      "properties": {
+        "benchmark": {
+          "description": "Records CPU, memory, disk and time use for each step in a table.",
+          "type": "boolean"
+        },
+        "comparison-name": {
+          "description": "The base name of the batch comparison file.",
+          "type": "string"
+        },
+        "damage-plot-pages": {
+          "description": "Also writes one PNG image per damage-plot page.",
+          "type": "boolean"
+        },
+        "damage-plots": {
+          "description": "Writes damage plots for each sample.",
+          "type": "boolean"
+        },
+        "damage-plots-max-tier": {
+          "description": "Only plot taxa with authenticity_tier <= TIER (default: 3).",
+          "type": "integer"
+        },
+        "damage-plots-top-n": {
+          "description": "Number of top taxa to plot per sample (default: 20).",
+          "type": "integer"
+        },
+        "emit-unaligned-reads": {
+          "description": "Emit a read_assignments.tsv row (status unclassified:no_alignment) for every --query-fasta read that never appears in the alignment input at all, instead of silently omitting it. Closes a real gap: on real aDNA samples this invisible population has measured at 10-22% of all pr...",
+          "type": "boolean"
+        },
+        "export-theme": {
+          "description": "The background of exported figures: light is a white page with dark ink, dark is a navy page with light ink.",
+          "enum": [
+            "light",
+            "dark"
+          ],
+          "type": "string"
+        },
+        "legacy-final-classifications": {
+          "description": "Stops Fillet from also writing the copy of the final read classifications table that uses the old file name.",
+          "type": "boolean"
+        },
+        "log-file": {
+          "description": "Writes a clean copy of the run's messages to a file.",
+          "type": "string"
+        },
+        "max-viewer-reads": {
+          "description": "The most read examples stored in each sample's standalone HTML viewer.",
+          "type": "integer"
+        },
+        "merge": {
+          "description": "Builds the batch comparison file and the merged-replicate databases when all samples finish.",
+          "type": "boolean"
+        },
+        "outdir": {
+          "description": "The folder where all results of the run are written.",
+          "type": "string"
+        },
+        "prefix": {
+          "description": "Output filename prefix.",
+          "type": "string"
+        },
+        "read-ledger": {
+          "description": "Writes one row per input read tracing what happened to it at each stage.",
+          "enum": [
+            "off",
+            "compact",
+            "full"
+          ],
+          "type": "string"
+        },
+        "read-ledger-format": {
+          "description": "Ledger file format/compression (default: csv.gz).",
+          "enum": [
+            "csv.gz",
+            "tsv.gz",
+            "csv",
+            "tsv"
+          ],
+          "type": "string"
+        },
+        "read-ledger-in-db": {
+          "description": "Also write the full ledger into the .fillet SQLite database (random-access GUI drill-down), not just the manifest. Off by default -- .fillet is the shareable/GUI artifact; a multi-GB ledger inside it is hostile to 'fillet compress' and collaborators.",
+          "type": "boolean"
+        },
+        "sqlite-viewer": {
+          "description": "Writes the single-file database that the Fillet viewer opens.",
+          "type": "boolean"
+        },
+        "supplementary-report": {
+          "description": "Writes a supplementary report table for each sample.",
+          "type": "boolean"
+        },
+        "track-dropped-reads": {
+          "description": "Writes files listing which reads were removed by de-duplication and screening.",
+          "type": "boolean"
+        },
+        "verbose": {
+          "description": "Print per-stage progress and summary tables (default: on).",
+          "type": "boolean"
+        },
+        "viewer": {
+          "description": "Writes a standalone HTML viewer for each sample.",
+          "type": "boolean"
+        },
+        "viewer-json": {
+          "description": "Also writes the viewer.json payload as a separate file.",
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "plausibility": {
+      "additionalProperties": true,
+      "description": "Ecological plausibility inputs.",
+      "properties": {
+        "captive-prone": {
+          "description": "Replaces the built-in list of zoo, ornamental and widely planted taxa whose modern records alone give no support.",
+          "type": "string"
+        },
+        "eco-cache-dir": {
+          "description": "Where per-sample-generated plausibility tables are cached (default: ~/.cache/fillet/plausibility/per_sample/). Reusing an existing cache directory across batch runs avoids re-querying GBIF/palaeo for sites already seen before.",
+          "type": "string"
+        },
+        "fossil-table": {
+          "description": "A table of fossil occurrences applied to every sample in the batch; matched taxa gain fossil support.",
+          "type": "string"
+        },
+        "gbif-min-observations": {
+          "description": "Observations a GBIF species needs inside the native or nearby window to be supported there, or to neutralise a far-fossil verdict (default 3); with fewer it falls back to the next qualifying wider tier or gets a neutral row. Single records of strays, escapes and zoo animals th...",
+          "type": "integer"
+        },
+        "gbif-min-observations-groups": {
+          "description": "Per-group overrides of --gbif-min-observations, groups fungi, algae, protists, microbes (from the GBIF kingdom/phylum; default algae=1,fungi=1,microbes=1,protists=1; 'none' applies the global minimum to all). These organisms are recorded by few specialists, so a single observa...",
+          "type": "string"
+        },
+        "gbif-palaeo-conflict": {
+          "description": "Decides what happens to a taxon that looks out of range from fossils but has modern GBIF records near the site.",
+          "enum": [
+            "neutral",
+            "support"
+          ],
+          "type": "string"
+        },
+        "never-implausible": {
+          "description": "Replaces the built-in list of humans, domesticates and commensals that must never receive an implausible verdict.",
+          "type": "string"
+        },
+        "no-captive-prone": {
+          "description": "Turn the captive/cultivated-prone cap off entirely.",
+          "type": "boolean"
+        },
+        "no-never-implausible": {
+          "description": "Turn the never-implausible exemptions off entirely (Homo sapiens and domesticates can then receive implausible_fossil_range verdicts like any taxon).",
+          "type": "boolean"
+        },
+        "palynology-table": {
+          "description": "Optional palynology/pollen taxid table (TSV/CSV/XLSX or plain taxid list). Matching taxa get 'pal_support' flag and contribute to the evidence tier.",
+          "type": "string"
+        },
+        "per-sample-plausibility": {
+          "description": "Builds an ecological plausibility table for each library that has latitude and longitude, and weights taxa by how likely they are at that place and time. It needs FlyGuide and a network connection when the run starts. The curated regional tables are the recommended route: they...",
+          "type": "boolean"
+        },
+        "plausible-taxa": {
+          "description": "Your own list of taxa that are plausible at the site; listed taxa and their descendants get full support.",
+          "type": "string"
+        },
+        "plausible-taxon": {
+          "description": "Declare one taxon plausible (repeatable), e.g. 'Zea mays:1.5' = plausible in samples no older than 1.5 ka BP; 'Zea mays' = always; 'taxid:4577' addresses a taxon by NCBI taxid. A name may contain ':' ('E. coli O157:H7'); only a numeric tail after the last ':' is read as the ag...",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "pollen-distance-factor": {
+          "description": "Pollen and spore records are wind-dispersed regional evidence: when fossil support tiers (native/nearby/broad) are assigned, their distance from the site is multiplied by F (default 2.5; most pollen source areas are tens to a few hundred km, larger for wind-pollinated trees; 1...",
+          "type": "number"
+        },
+        "pollen-max-tier": {
+          "description": "The best support level a taxon can reach when its only fossil evidence is pollen or spores.",
+          "enum": [
+            "native",
+            "nearby",
+            "broad"
+          ],
+          "type": "string"
+        },
+        "regional-prior-weight": {
+          "description": "How strongly the regional plausibility table influences scoring.",
+          "type": "number"
+        },
+        "regional-taxa": {
+          "description": "A fallback plausibility table applied to every sample that has no coordinates of its own.",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "prepare": {
+      "additionalProperties": true,
+      "description": "Database preparation settings.",
+      "properties": {
+        "accession-index": {
+          "description": "Path to nt_accession_index.tsv.gz (e.g. from 'fillet download-nt').",
+          "type": "string"
+        },
+        "auto-name-db-dir": {
+          "description": "Treat --db-dir as a parent directory and auto-name the real build directory as '{prefix}_KrakenUniq-RefKingKeep_NT{snapshot_date}_{suffix}' underneath it, using the real NT snapshot date (never a directory name or today's date -- see --blast-db-dir). Fails loud if that date ca...",
+          "type": "boolean"
+        },
+        "blast-db-dir": {
+          "description": "Directory containing the NT BLAST+ database volumes.",
+          "type": "string"
+        },
+        "build-tier": {
+          "description": "Resource tier controlling krakenuniq-build's --max-db-size k-mer-set shrink and the preflight disk-space check (default: server). workstation: --max-db-size 180GB, ~400GB free disk needed, for a single machine (a few hundred GB RAM). server: --max-db-size 700GB, ~1.4TB free di...",
+          "enum": [
+            "workstation",
+            "server",
+            "hpc"
+          ],
+          "type": "string"
+        },
+        "date-subdir": {
+          "description": "Write directly into --outdir instead of creating a YYYY-MM-DD subdirectory.",
+          "type": "boolean"
+        },
+        "db-dir": {
+          "description": "Directory to build the KrakenUniq database in. With --auto-name-db-dir, this is treated as a PARENT directory instead and the actual build directory is auto-named underneath it (see --auto-name-db-dir).",
+          "type": "string"
+        },
+        "db-name": {
+          "description": "BLAST DB name passed to 'blastdbcmd -db' (default: nt).",
+          "type": "string"
+        },
+        "db-name-prefix": {
+          "description": "Optional prefix for --auto-name-db-dir's generated directory name. Purely organizational -- has no effect without --auto-name-db-dir.",
+          "type": "string"
+        },
+        "db-name-suffix": {
+          "description": "Optional suffix for --auto-name-db-dir's generated directory name. Purely organizational -- has no effect without --auto-name-db-dir.",
+          "type": "string"
+        },
+        "force": {
+          "description": "Proceed even if --db-dir already contains output from a previous build (database.kdb/database0.kdb/database.jdb/taxDB/seqid2taxid.map/fillet_manifest.json/database.report.tsv/library/added/nt_screening.fna). Default: off -- refuses and raises rather than silently resuming/over...",
+          "type": "boolean"
+        },
+        "keep-tarball": {
+          "description": "Keep the downloaded taxdump.tar.gz after extraction.",
+          "type": "boolean"
+        },
+        "mismatch-threshold": {
+          "description": "Fail if the sampled mismatch rate exceeds this fraction (default: 0.02 = 2%). Flat (default) mode only -- ignored when --per-volume-samples is set, where ANY volume with even one mismatch fails the check regardless of this value (see --per-volume-samples).",
+          "type": "number"
+        },
+        "nodes": {
+          "description": "Path to NCBI taxonomy nodes.dmp (e.g. from 'fillet update-taxonomy').",
+          "type": "string"
+        },
+        "outdir": {
+          "description": "Directory to download NT into.",
+          "type": "string"
+        },
+        "output": {
+          "description": "Output path for the index (default: {blast_db_dir}/nt_accession_index.tsv.gz).",
+          "type": "string"
+        },
+        "per-volume-samples": {
+          "description": "Stratified mode: sample N accessions from EVERY volume individually instead of one flat sample across the whole DB. Real corruption is confined to whole volumes, not spread evenly across every accession -- flat sampling can miss a small entirely-broken volume no matter how lar...",
+          "type": "integer"
+        },
+        "sample-size": {
+          "description": "Number of accessions to randomly sample and verify (default: 200).",
+          "type": "integer"
+        },
+        "seed": {
+          "description": "Random seed for reproducible sampling (default: unseeded).",
+          "type": "integer"
+        },
+        "skip-healthcheck": {
+          "description": "Skip the post-download integrity check.",
+          "type": "boolean"
+        },
+        "skip-index": {
+          "description": "Skip building the accession index after download.",
+          "type": "boolean"
+        },
+        "skip-taxonomy": {
+          "description": "Skip downloading NCBI's taxonomy dump (nodes.dmp/names.dmp). Use this if you already maintain a separate, shared taxonomy directory across multiple NT downloads and don't want a redundant copy written alongside this one.",
+          "type": "boolean"
+        },
+        "taxonomy-outdir": {
+          "description": "Where to extract the taxonomy dump (default: <outdir>/taxonomy, written directly with no dated subfolder -- unlike 'fillet update-taxonomy' run standalone, which dates its own subfolder by default). Ignored if --skip-taxonomy is set.",
+          "type": "string"
+        },
+        "threads": {
+          "description": "Threads for krakenuniq-build (default: 80% of CPU count).",
+          "oneOf": [
+            {
+              "const": "auto"
+            },
+            {
+              "pattern": "^([1-9][0-9]?|100)%$",
+              "type": "string"
+            },
+            {
+              "minimum": 1,
+              "type": "integer"
+            }
+          ]
+        },
+        "volume-workers": {
+          "description": "Parallel workers for --per-volume-samples (default: 80% of CPU count, capped at the number of volumes).",
+          "type": "integer"
+        },
+        "work-on-disk": {
+          "description": "Let krakenuniq-build use its default RAM-resident (-M) mode instead of --work-on-disk. Default: --work-on-disk (disk-backed) stays on, matching prior behavior -- NOT flipped by default despite favorable evidence below, since that evidence doesn't cover the case where the k-mer...",
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "profile": {
+      "additionalProperties": true,
+      "description": "Profile identity.",
+      "properties": {
+        "created": {
+          "format": "date-time",
+          "type": "string"
+        },
+        "description": {
+          "type": "string"
+        },
+        "modified": {
+          "format": "date-time",
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "spec_version": {
+          "pattern": "^[0-9]+\\.[0-9]+$",
+          "type": "string"
+        },
+        "workflow": {
+          "enum": [
+            "batch",
+            "metagenome",
+            "classify",
+            "prepare-databases",
+            "prepare-site"
+          ]
+        }
+      },
+      "required": [
+        "spec_version",
+        "name",
+        "workflow"
+      ],
+      "type": "object"
+    },
+    "provenance": {
+      "additionalProperties": true,
+      "description": "Written by the wizard at save time; informational.",
+      "properties": {},
+      "type": "object"
+    },
+    "site": {
+      "additionalProperties": true,
+      "description": "The site (place and sample age) a site table is built for.",
+      "properties": {
+        "age_years": {
+          "description": "Estimated sample age in years before present.",
+          "minimum": 0,
+          "type": "number"
+        },
+        "bbox": {
+          "description": "Bounding box as west, south, east, north in decimal degrees.",
+          "items": {
+            "type": "number"
+          },
+          "maxItems": 4,
+          "minItems": 4,
+          "type": "array"
+        },
+        "builtin-db": {
+          "description": "Use the fossil database that ships with Fillet. Turning it off leaves modern records only.",
+          "type": "boolean"
+        },
+        "builtin-db-path": {
+          "description": "Use a different fossil database file instead of the one that ships with Fillet.",
+          "type": "string"
+        },
+        "cache-dir": {
+          "description": "Where downloaded records are kept so that a repeated request is fast. A run that builds tables per sample must use the same folder.",
+          "type": "string"
+        },
+        "captive-prone": {
+          "description": "Replaces the built-in list of taxa that are often kept in zoos or gardens, so that modern records alone give them no support.",
+          "type": "string"
+        },
+        "flyguide-dir": {
+          "description": "Where the FlyGuide tool is installed. It is looked for in the usual places when this is empty.",
+          "type": "string"
+        },
+        "gbif-min-observations": {
+          "description": "How many modern observations a species needs inside the closest or nearby area to count as supported.",
+          "type": "integer"
+        },
+        "gbif-min-observations-groups": {
+          "description": "Different minimums for groups that few specialists record, such as fungi, algae, protists and microbes.",
+          "type": "string"
+        },
+        "gbif-palaeo-conflict": {
+          "description": "Decides what happens to a taxon that looks out of range from fossils but has modern records near the site.",
+          "enum": [
+            "neutral",
+            "support"
+          ],
+          "type": "string"
+        },
+        "implausible-weight": {
+          "description": "Weight given to taxa whose fossil records lie far from the site and none near it.",
+          "type": "number"
+        },
+        "lat": {
+          "description": "Latitude of the site in decimal degrees.",
+          "maximum": 90,
+          "minimum": -90,
+          "type": "number"
+        },
+        "lon": {
+          "description": "Longitude of the site in decimal degrees.",
+          "maximum": 180,
+          "minimum": -180,
+          "type": "number"
+        },
+        "mode": {
+          "description": "Describe the site as one point or as a bounding box.",
+          "enum": [
+            "point",
+            "bbox"
+          ]
+        },
+        "name": {
+          "description": "Site name; used for file names and the registry id.",
+          "type": "string"
+        },
+        "names": {
+          "description": "Needed together with the nodes file for the table to say which taxa are out of range.",
+          "type": "string"
+        },
+        "never-implausible": {
+          "description": "Replaces the built-in list of humans, domesticates and commensals that must never be judged out of range.",
+          "type": "string"
+        },
+        "no-captive-prone": {
+          "description": "Modern records of zoo and garden taxa then count as support like any other.",
+          "type": "boolean"
+        },
+        "no-never-implausible": {
+          "description": "Humans and domesticates can then be judged out of range like any other taxon.",
+          "type": "boolean"
+        },
+        "nodes": {
+          "description": "Needed together with the names file for the table to say which taxa are out of range.",
+          "type": "string"
+        },
+        "plausible-taxa": {
+          "description": "A table of taxa you know are plausible at this site.",
+          "type": "string"
+        },
+        "plausible-taxon": {
+          "description": "Taxa you know are plausible at this site, one per entry. Add a colon and an age in thousands of years to limit an entry to samples no older than that.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "plausible-weight": {
+          "description": "Weight given to taxa that are supported in the closest search area.",
+          "type": "number"
+        },
+        "pollen-distance-factor": {
+          "description": "Pollen and spores travel on the wind, so their distance from the site is multiplied by this factor before the search areas are applied.",
+          "type": "number"
+        },
+        "pollen-max-tier": {
+          "description": "The best search area a taxon can reach when its only fossil evidence is pollen or spores.",
+          "enum": [
+            "native",
+            "nearby",
+            "broad"
+          ],
+          "type": "string"
+        },
+        "precision": {
+          "description": "How well the point is known; sets the closest search radius.",
+          "enum": [
+            "precise",
+            "site",
+            "local",
+            "region"
+          ]
+        },
+        "radius_km": {
+          "description": "Closest search radius in kilometres; replaces precision.",
+          "exclusiveMinimum": 0,
+          "type": "number"
+        },
+        "taxa": {
+          "description": "Organism groups to include.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "tier2-scale": {
+          "description": "Size of the nearby search area as a multiple of the closest area.",
+          "type": "number"
+        },
+        "tier2-weight": {
+          "description": "Weight given to taxa found only in the nearby search area.",
+          "type": "number"
+        },
+        "tier3-scale": {
+          "description": "Size of the broad search area as a multiple of the closest area.",
+          "type": "number"
+        },
+        "tier3-weight": {
+          "description": "Weight given to taxa found only in the broad search area.",
+          "type": "number"
+        },
+        "use_gbif": {
+          "description": "Include modern GBIF records (needs FlyGuide and a network connection).",
+          "type": "boolean"
+        },
+        "use_palaeo": {
+          "description": "Include the bundled fossil and pollen records (samples older than 500 years).",
+          "type": "boolean"
+        },
+        "verbose": {
+          "description": "Print more about what the table build is doing.",
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "wizard": {
+      "additionalProperties": true,
+      "description": "Wizard window state; ignored by `fillet run`.",
+      "properties": {},
+      "type": "object"
+    }
+  },
+  "required": [
+    "profile"
+  ],
+  "title": "Fillet run profile",
+  "type": "object"
+}
