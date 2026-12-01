@@ -12,6 +12,7 @@ Three kinds of task are told apart: ``run`` (a Fillet run), ``database`` (downlo
 """
 from __future__ import annotations
 
+import os
 import shlex
 from dataclasses import dataclass, field
 from typing import List, Optional, Sequence
@@ -39,6 +40,7 @@ class Reminder:
     lines: List[str] = field(default_factory=list)
     command: str = ""
     warnings: List[str] = field(default_factory=list)
+    commands: List[tuple] = field(default_factory=list)      # (label, command) pairs from command_list, for the dialog
 
     @property
     def setting_key(self) -> str:
@@ -98,3 +100,56 @@ def reminder_for(task: str, method: str, *, command: str = "", session: str = ""
         else:
             lines.append("Closing this window may stop the job. Hand it to the terminal (screen) so it survives.")
     return Reminder(task=task, title=title, detached=detached, lines=lines, command=command, warnings=list(warnings))
+
+
+# ------------------------------------------------------------------------------------------ the commands of a saved run
+
+START_FLAGS = {"screen": "--screen", "nohup": "--nohup", "terminal": "--foreground", "foreground": "--foreground",
+               "none": "--screen"}
+
+
+def command_list(state, folder: str, method: str = "screen") -> List["tuple[str, str]"]:
+    """The commands that start and follow a saved run as ``(label, command)`` pairs (no Qt, nothing is run).
+
+    Built from the same helpers the reminder and the README use (``runctl.script_path_for``, ``runctl.console_log_path``,
+    ``runctl.state_dir`` and ``emit.session_name``), so the page, the reminder and the README cannot disagree."""
+    from . import emit, runctl
+
+    name = emit.safe_name(state.name)
+    workflow = state.workflow
+    script = runctl.script_path_for(folder, name, workflow)
+    outdir = str(state.options.get("outdir") or "")
+    log = runctl.console_log_path(outdir, folder, name, workflow) if (outdir or workflow.startswith("prepare-")) else ""
+    sdir = runctl.state_dir(folder, name)
+    session = emit.session_name(state)
+    q = shlex.quote
+    shown = method if method in START_FLAGS else "screen"
+    flag = START_FLAGS[shown]
+    out: List[tuple] = []
+    start_label = {"screen": "Start (background screen)", "nohup": "Start (background nohup)",
+                   "terminal": "Start (terminal window)", "foreground": "Start (in a terminal)",
+                   "none": "Start later (background screen)"}[shown]
+    out.append((start_label, "bash %s %s" % (q(script), flag)))
+    out.append(("Show the command only", "bash %s --print" % q(script)))
+    if shown in ("screen", "none"):
+        out.append(("Reattach", "screen -r %s" % q(session)))
+    if log:
+        out.append(("Follow the log", "tail -f %s" % q(log)))
+    out.append(("Progress window", "fillet wizard --monitor %s" % q(sdir)))
+    if workflow == "batch" and outdir:
+        out.append(("Progress summary", "fillet batch-status --outdir %s" % q(outdir)))
+    if not workflow.startswith("prepare-"):
+        # always the file Save will write for THIS folder + name (state.profile_path can be stale after a change)
+        profile = os.path.join(os.path.abspath(folder), "%s.fillet_run.toml" % name)
+        out.append(("Run from the profile", "fillet run --profile %s" % q(profile)))
+    return out
+
+
+def commands_text(commands: Sequence["tuple[str, str]"]) -> str:
+    """``# label`` then the command, one block per command (what Copy all commands and Save commands write)."""
+    return "\n\n".join("# %s\n%s" % (label, command) for label, command in commands) + "\n"
+
+
+def default_commands_filename(name: str) -> str:
+    from . import emit
+    return "%s.commands.txt" % emit.safe_name(name)

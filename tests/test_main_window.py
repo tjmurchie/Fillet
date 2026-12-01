@@ -171,7 +171,7 @@ class TestDetailPanelPerSampleTierFallback:
             }},
         }
         panel.show_node(node)
-        assert self._authenticity_text(panel).startswith("◇  tier 4  (") and self._authenticity_text(panel).endswith(" lines)")
+        assert self._authenticity_text(panel).startswith("◆  tier 4  (")   # diamond text glyph comes from the tier number, not the stored badge column and self._authenticity_text(panel).endswith(" lines)")
 
     def test_tree_node_uses_the_same_rule(self):
         from fillet.gui.tree_graphics import _LayoutNode
@@ -1249,10 +1249,9 @@ class TestColorLegendPanelSwatchesActuallyRender:
     def test_tier_mode_swatch_colors_are_actually_painted(self):
         panel = ColorLegendPanel()
         panel.set_color_mode("tier")
-        # Tier mode uses coloured glyph text, not swatch cells -- sanity
-        # check a couple of its colours still show up as real pixels.
+        # Tier mode: a node-colour swatch (the tier symbol's colour) + the painted symbol per tier row.
         colors = self._rendered_colors(panel)
-        assert "#50b840" in colors or "#3498e0" in colors
+        assert "#f5c400" in colors or "#56b4e9" in colors
 
     def test_simulation_mode_swatch_colors_are_actually_painted(self):
         from fillet.gui.main_window import _SIM_CATEGORY_COLORS
@@ -1322,15 +1321,13 @@ class TestColorLegendPanelBorderSwatchTracksLiveTheme:
 
 
 class TestColorLegendPanelNodeBadgesSection:
-    """2026-07-24 bug (user report: small colored dots on tree nodes --
-    "a little turquoise dot, a little purple dot, and a blue and black
-    dot" around Bison priscus -- weren't explained anywhere). tree_graphics
-    draws 6 distinct overlay badges (review mark, fossil/eco/deconvolution/
-    conflicted-fraction) that never appeared in the Legend at all. A static
-    "Node badges" section is now always shown (independent of Color-by
-    mode, since these badges can appear regardless of it), sourced from the
-    same color constants tree_graphics.py actually paints with so it can't
-    drift out of sync."""
+    """The Legend's "Node badges" section paints the REAL glyphs (badges.badge_image, the very painter the tree strip
+    uses), grouped by family, with per-file counts; with no file loaded every entry is listed, with a file only the
+    entries that are present (a "Show all entries" toggle lists the rest)."""
+
+    @staticmethod
+    def _img_names(panel):
+        return set(getattr(panel, "_img_names", []))
 
     def test_node_badges_section_present_regardless_of_mode(self):
         panel = ColorLegendPanel()
@@ -1338,32 +1335,103 @@ class TestColorLegendPanelNodeBadgesSection:
             panel.set_color_mode(mode)
             txt = panel._text.toPlainText()
             assert "Node badges" in txt, f"missing in mode={mode}"
-            assert "Fossil" in txt
-            assert "Ecological plausibility" in txt
-            assert "Deconvolved" in txt
-            assert "conflicted cross-clade" in txt
-            assert "contaminant" in txt
+            for title in ("Your review", "Ecological context", "Read caveats"):
+                assert title in txt, (mode, title)
+            assert "Fossil" in txt and "regional species list" in txt and "Deconvolved" in txt
+            assert "conflicted" in txt and "Contaminant" in txt
 
-    def test_node_badge_colors_match_tree_graphics_and_actually_render(self):
-        from fillet.gui.tree_graphics import (
-            _REVIEW_COLORS, _FOSSIL_BADGE_COLOR, _ECO_BADGE_COLOR,
-            _DECONV_BADGE_COLOR, _CONFLICTED_BADGE_COLOR,
-        )
+    def test_every_legend_glyph_is_the_tree_painter_image(self):
+        """legend == tree: each <img> resource registered on the document equals badges.badge_image(...)."""
+        from qtpy.QtCore import QUrl
+        from qtpy.QtGui import QTextDocument
+        from fillet import badges as bd
         panel = ColorLegendPanel()
-        panel.resize(260, 420)
+        panel.set_color_mode("damage")          # non-tier mode: the tier family is listed under Node badges too
+        doc = panel._text.document()
+        names = self._img_names(panel)
+        expected = {f"badge:{fam}/{st}" for fam in bd.FAMILIES for st, _lab in bd.LEGEND[fam][2]}
+        assert names == expected
+        for fam in bd.FAMILIES:
+            for st, _lab in bd.LEGEND[fam][2]:
+                img = doc.resource(QTextDocument.ImageResource, QUrl(f"badge:{fam}/{st}"))
+                assert img is not None and not img.isNull() if hasattr(img, "isNull") else img
+                assert img == bd.badge_image(fam, st, 14, 2.0), (fam, st)
+
+    def test_html_references_images_not_swatch_cells_for_badges(self):
+        panel = ColorLegendPanel()
+        panel.set_color_mode("damage")
+        html = panel._text.toHtml()
+        assert 'src="badge:review/rejected"' in html
+        assert 'src="badge:context/flagged"' in html
+
+    def test_with_a_file_only_present_entries_are_listed(self):
+        from fillet import badges as bd
+        panel = ColorLegendPanel()
+        panel.set_color_mode("damage")
+        panel.set_badge_counts({("tier", 3): 5, ("review", "rejected"): 2, ("context", "regional"): 7,
+                                ("caveat", "both"): 1})
+        txt = panel._text.toPlainText()
+        assert "Rejected" in txt and "On the regional species list" in txt and "Conflicted and deconvolved" in txt
+        assert "Fossil / palaeo" not in txt and "Flagged: ecologically" not in txt and "Contaminant" not in txt
+        assert "Deconvolved node" not in txt
+        assert self._img_names(panel) == {"badge:tier/3", "badge:review/rejected", "badge:context/regional",
+                                          "badge:caveat/both"}
+        assert "not in this file" in txt            # the pointer to the toggle
+
+    def test_show_all_lists_the_rest_dimmed_and_persists(self):
+        from qtpy.QtCore import QSettings
+        import tempfile, os
+        panel = ColorLegendPanel()
+        with tempfile.TemporaryDirectory() as d:
+            s = QSettings(os.path.join(d, "t.ini"), QSettings.IniFormat)
+            panel.set_settings(s)
+            panel.set_color_mode("damage")
+            panel.set_badge_counts({("review", "rejected"): 2})
+            assert "Fossil / palaeo" not in panel._text.toPlainText()
+            panel.set_show_all_entries(True)
+            txt = panel._text.toPlainText()
+            assert "Fossil / palaeo" in txt and "Deconvolved node" in txt
+            s.sync()
+            assert s.value("legend/showAllEntries", False, type=bool) is True
+            panel2 = ColorLegendPanel()
+            panel2.set_settings(s)
+            assert panel2.show_all_entries() is True
+
+    def test_tier_mode_key_has_node_colour_swatch_and_symbol_per_present_tier(self):
+        from fillet import tier_symbols as ts
+        panel = ColorLegendPanel()
+        panel.set_color_mode("tier")
+        panel.set_badge_counts({("tier", 1): 4, ("tier", 3): 9})
+        html = panel._text.toHtml()
+        assert f'bgcolor="{ts.fill_colour(1)}"' in html.lower() or f'bgcolor="{ts.fill_colour(1).lower()}"' in html.lower()
+        assert 'src="badge:tier/1"' in html and 'src="badge:tier/3"' in html
+        assert 'src="badge:tier/2"' not in html       # not in this file
+        txt = panel._text.toPlainText()
+        assert "Evidence-tier badges" in txt and "Evidence tier 1" in txt and "Evidence tier 3" in txt
+
+    def test_badge_colours_actually_render(self):
+        from fillet import badges as bd
+        panel = ColorLegendPanel()
+        panel.set_color_mode("damage")
+        panel.resize(300, 420)
         panel.show()
         QApplication.processEvents()
-        doc_height = int(panel._text.document().size().height()) + 60
-        panel.resize(300, max(420, doc_height))
+        doc_height = int(panel._text.document().size().height()) + 90
+        panel.resize(380, max(420, doc_height))
+        panel._text.verticalScrollBar().setValue(0)
         QApplication.processEvents()
         img = panel.grab().toImage()
-        colors = {img.pixelColor(x, y).name() for y in range(img.height()) for x in range(img.width())}
+        colors = {img.pixelColor(x, y).name().lower() for y in range(img.height()) for x in range(img.width())}
         panel.hide()
-        for expected in (
-            _FOSSIL_BADGE_COLOR, _ECO_BADGE_COLOR, _DECONV_BADGE_COLOR,
-            _CONFLICTED_BADGE_COLOR, _REVIEW_COLORS["contaminant"].name(),
-        ):
-            assert expected in colors, f"{expected} never rendered"
+        # painted glyphs are anti-aliased: look for a pixel close to each family colour rather than an exact hit
+        def near(hexv):
+            from qtpy.QtGui import QColor as _C
+            c = _C(hexv)
+            return any(abs(_C(n).red() - c.red()) < 24 and abs(_C(n).green() - c.green()) < 24
+                       and abs(_C(n).blue() - c.blue()) < 24 for n in colors)
+        for hexv in (bd.CONTEXT_COLORS["regional"], bd.CAVEAT_COLORS["conflicted"], bd.REVIEW_COLORS["contaminant"],
+                     bd.REVIEW_COLORS["rejected"]):
+            assert near(hexv), f"{hexv} never rendered"
 
 
 class TestLogDbOpenedMetadataFields:
@@ -1902,7 +1970,7 @@ class TestExportHtmlReportUsesCanonicalTierColors:
             win.export_html_report()
             html = out_path.read_text(encoding="utf-8")
             assert "body{background:#ffffff;color:#111111" in html
-            m = re.search(r'style="color:(#[0-9a-f]{6});">✕', html)
+            m = re.search(r'style="color:(#[0-9a-f]{6});"><svg[^>]*aria-label="tier 0 X"', html)   # painted X symbol
             assert m, "tier 0 cell must still carry a (legible-red) colour"
             assert contrast(mc.to_rgb(m.group(1)), (1, 1, 1)) >= 4.5
             r, g, b = mc.to_rgb(m.group(1))
@@ -1913,6 +1981,7 @@ class TestExportHtmlReportUsesCanonicalTierColors:
 
     def test_tier_0_renders_canonical_red_not_gold(self, tmp_path, monkeypatch):
         # canonical (undarkened) palette is what the explicit dark export option writes (W28)
+        import re
         monkeypatch.setenv("FILLET_EXPORT_THEME", "dark")
         from fillet.gui.main_window import FilletMainWindow
         from fillet.gui.tree_graphics import _AUTH_TIER_COLORS
@@ -1936,8 +2005,8 @@ class TestExportHtmlReportUsesCanonicalTierColors:
             html = out_path.read_text(encoding="utf-8")
             red = _AUTH_TIER_COLORS[0].name()
             gold = _AUTH_TIER_COLORS[3].name()
-            assert red == "#e03838"
-            assert f'style="color:{red};">✕' in html, (
+            assert red == "#d62728"
+            assert re.search(rf'style="color:{red};"><svg[^>]*aria-label="tier 0 X"', html), (
                 "Tier 0 (Rejected) must render in the canonical red, not gold"
             )
             # The old bug's symptom: tier 0's cell literally used tier 3's

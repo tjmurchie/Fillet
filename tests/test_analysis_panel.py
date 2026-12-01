@@ -261,8 +261,8 @@ class TestVirtualNodesExcludedFromPerSampleCharts:
         seen_rows = []
         real_build_matrix = ap._build_matrix
 
-        def _spy(nodes, samples):
-            names, mat = real_build_matrix(nodes, samples)
+        def _spy(nodes, samples, *a, **k):
+            names, mat = real_build_matrix(nodes, samples, *a, **k)
             seen_rows.append(list(names))
             return names, mat
 
@@ -289,8 +289,8 @@ class TestVirtualNodesExcludedFromPerSampleCharts:
         seen_rows = []
         real_build_matrix = ap._build_matrix
 
-        def _spy(nodes, samples):
-            names, mat = real_build_matrix(nodes, samples)
+        def _spy(nodes, samples, *a, **k):
+            names, mat = real_build_matrix(nodes, samples, *a, **k)
             seen_rows.append(list(names))
             return names, mat
 
@@ -312,14 +312,16 @@ class TestVirtualNodesExcludedFromPerSampleCharts:
         assert [r[0] for r in rows] == ["Taxon9"]
         assert rows[0][header.index("reads_S1")] == 10
 
-    def test_bar_chart_still_shows_virtual_node(self):
+    def test_bar_chart_omits_virtual_node(self):
+        # W172 (review P0-4): the virtual read-fate rows are not taxa; Bar no longer plots them
         from matplotlib.figure import Figure
         panel = AnalysisPanel()
         panel._fig = Figure(figsize=(6, 4))
         real = self._real_node("9", {"S1": {"hard_reads": 10}})
         panel._render_bar([real, self._virtual_node()], ["S1"], {"S1": "#111"})
         labels = [t.get_text() for t in panel._fig.axes[0].get_yticklabels()]
-        assert any("Unclassified" in lbl for lbl in labels)
+        assert not any("Unclassified" in lbl for lbl in labels)
+        assert any("Taxon9" in lbl for lbl in labels)
 
 
 def _taxa_nodes(*taxids):
@@ -466,7 +468,7 @@ class TestBuildRScriptEveryChartHasARealBody:
             "Damage vs Reads": "authenticity fingerprint",
             "Damage vs Breadth": "breadth of coverage",
             "Tier Summary": "tier counts",
-            "Sample Damage": "Per-sample CT-damage",
+            "Sample Damage": "Per-sample damage-score",
         }
         assert set(markers) == set(_CHART_NAMES)
         for chart, marker in markers.items():

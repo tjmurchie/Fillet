@@ -1,4 +1,4 @@
-"""Explainer registry (W37, framework steps B1): one stable id -> one plain-language help page.
+"""Explainer registry: one stable id -> one plain-language help page.
 
 Qt-free. Every clickable ``?`` / "Learn more" in the GUI resolves an id here (see ``gui/explainer_widgets.py``), and the
 manual page ``docs/EXPLAINERS_GENERATED.md`` is rendered from the same data (``render_markdown``), so GUI and manual cannot
@@ -7,7 +7,7 @@ drift apart.
 Model
 -----
 ``Explainer`` = id, title, one-line ``tooltip``, short paragraph (``short``), ``learn_more`` paragraphs, ``related`` ids,
-``doc_anchor``, ``level`` (high / medium / low priority from the W19 audit), ``area``, an internal ``source`` field
+``doc_anchor``, ``level`` (high / medium / low), ``area``, an internal ``source`` field
 (file:line citations of the code each claim was checked against; never shown to users) and ``limits`` (an honest-limits
 paragraph).  Any text field may be a string or a zero-argument callable returning a string (or list of strings): callables
 are how the pages stay in sync with live code constants (tier wording, support thresholds, shipped defaults).  Tier text is
@@ -60,7 +60,7 @@ _ID_RE = re.compile(r"^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+$")
 _MARK_RE = re.compile(r"\{\{([#@]?[A-Za-z0-9_. ]+)\|([^{}]+)\}\}")
 _SRC_RE = re.compile(r"^[\w./\-]+\.(py|toml|md):\d+(-\d+)?$")
 
-#: glossary entries this module proposes (not yet in glossary.py: merge them there; see the W37 report).  Same shape as
+#: glossary entries this module proposes (not yet in glossary.py: merge them there).  Same shape as
 #: ``fillet.glossary.GLOSSARY``: id -> (term, aliases, definition).  Every definition checked against the code (see source).
 GLOSSARY_ADDITIONS: Dict[str, Tuple[str, Tuple[str, ...], str]] = {
     "direct_reads": (
@@ -98,6 +98,11 @@ GLOSSARY_ADDITIONS: Dict[str, Tuple[str, Tuple[str, ...], str]] = {
         "Review mark", ("review marks", "mark as"),
         "A personal label you can put on a taxon in the tree (reviewed, uncertain, rejected, contaminant) to keep track of "
         "your own decisions. It is stored on your computer and does not change any score or the classification."),
+    "badge_strip": (
+        "Badge strip", ("node badges", "badges"),
+        "The short row of small icons beside a tree node, in four families: the evidence tier, your own review mark, "
+        "ecological context (regional list, fossil record, flagged) and read caveats (conflicted reads, deconvolved node). "
+        "The strip keeps the same screen size at every zoom and never covers the node; the Legend paints the same icons."),
 }
 
 
@@ -419,11 +424,12 @@ def support_levels() -> Dict[str, dict]:
 
 
 def tier_colours() -> Dict[int, str]:
-    """Tier -> badge colour hex from ``tree_graphics._AUTH_TIER_COLORS`` (QColor("#...") entries), read from source."""
-    txt = read_source("gui/tree_graphics.py")
-    block = txt[txt.index("_AUTH_TIER_COLORS"):]
-    block = block[:block.index("}")]
-    return {int(t): c.lower() for t, c in re.findall(r"(\d+):\s*QColor\(\"(#[0-9a-fA-F]{6})\"\)", block)}
+    """Tier -> colour hex of the tier symbol (``tier_symbols``): tree_graphics._AUTH_TIER_COLORS (the tier-mode
+    node fill) is built from the same palette, so this is also the node colour. Flagged tiers 0/6 use the red X."""
+    from . import tier_symbols as ts
+    out = {t: ts.fill_colour(t).lower() for t in (1, 2, 3, 4, 5)}
+    out[0] = out[6] = ts.FLAG_RED.lower()
+    return out
 
 
 # ── Markdown manual ─────────────────────────────────────────────────────────────────────────────────────────────────
@@ -484,7 +490,7 @@ def render_markdown() -> str:
         out.append(f"## {AREAS[area]}\n")
         for e in items:
             out.append(f'<a id="{e.anchor()}"></a>\n### {e.title}\n')
-            out.append(f"*Id `{e.id}` · {_LEVEL_LABEL[e.level]}*\n")
+            out.append(f"*Id `{e.id}`*\n")
             out.append(f"> {_md_inline(e.tooltip_text())}\n")
             out.append(_md_inline(e.short_text()) + "\n")
             for p in e.paragraphs():

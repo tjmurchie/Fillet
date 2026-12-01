@@ -60,7 +60,7 @@
    - 7.2 Local vs. Global Alignment: Why Local?
    - 7.3 Bitscore: What It Is and How It Is Calculated
    - 7.4 The Standard Substitution Matrix and Its Flaw for aDNA
-   - 7.5 The Damage-Aware Scoring Matrix
+   - 7.5 Alternative Scoring Matrices (Not the Default)
    - 7.6 How Deamination Affects a Real Alignment (Worked Example)
    - 7.7 Why We Chose LAST Over BLAST for aDNA Work
    - 7.8 The Chunked Alignment Strategy
@@ -87,7 +87,7 @@
 9. [Stage 5 — Authenticity Assessment and Tiering](#9-stage-5--authenticity-assessment-and-tiering)
    - 9.1 Why Authenticity Matters Beyond FP/FN Rates
    - 9.2 The Composite Authenticity Score
-   - 9.3 The Multi-Proxy Authenticity Tier System
+   - 9.3 The Evidence Tier (T1-T6)
    - 9.4 Fossil Occurrence Support
    - 9.5 Ecological and Palynological Support
    - 9.6 Confidence Tiers (HIGH / MEDIUM / LOW)
@@ -117,8 +117,7 @@
     - 11.9 The Virtual Unclassified Branch
     - 11.10 Exporting Results
     - 11.11 The Activity Log
-    - 11.12 Community Analysis Tab
-
+ 
 12. [Multi-Sample and Batch Analysis](#12-multi-sample-and-batch-analysis)
     - 12.1 `fillet merge`
     - 12.2 `fillet batch-metagenome`
@@ -135,8 +134,7 @@
     - 13.4 `fillet read-fate` — Read fate funnel
         - 13.4.1 Read-fate ledger
     - 13.5 `fillet compress` / `fillet decompress` — Portable archives
-    - 13.6 Community Analysis GUI workspace
-    - 13.7 `fillet bait-eval` — Hybridization-capture bait panel evaluation
+    - 13.6 `fillet bait-eval` — Hybridization-capture bait panel evaluation
 
 14. [Complete CLI Parameter Reference](#14-complete-cli-parameter-reference)
 
@@ -146,9 +144,15 @@
 
 17. [References](#17-references)
 
+Appendices: A. Benchmark calibration of the evidence tiers; B. Older tier schemes; C. Benchmark scenarios
+
 ---
 
 ## 1. Introduction
+
+> **Key terms in one page** (see the [Glossary](#16-glossary) for more).
+> **aDNA**: ancient DNA, short and chemically damaged. **Deamination (C-to-T)**: the damage that makes a C read as a T near read ends. **LCA**: lowest common ancestor, the smallest taxonomic group containing all candidate taxa. **RELIC-LCA**: Fillet's evidence-weighted LCA classifier. **Posterior**: the probability that a read belongs to a taxon given its alignments. **Entropy ceiling**: how ambiguous a read's candidates may be at a given rank. **SES / stacking**: reads piled on one spot of a reference instead of spread along it. **Gini**: an evenness measure of read coverage. **RPM**: reads per million. **MAF**: LAST's alignment format. **TAS**: Taxonomic Accuracy Score, a benchmark metric. **C and A**: Fillet's classification-quality and authenticity scores. **Evidence tier (T1 to T6)**: a tally of independent evidence lines.
+
 
 ### 1.1 The Biology of DNA Preservation
 
@@ -237,7 +241,7 @@ a confident identification that is wrong. Most of its design follows from that.
 - **Evidence tiers.** Every reported taxon is scored on independent lines of evidence: DNA
   damage, coverage breadth, posterior strength, negative controls, and ecological, pollen and
   fossil support. It receives a tier from 1 (strongly supported) to 5 (present only), and likely
-  contaminants get tier 0 and are shown with ✕.
+  contaminants get tier 6 (flagged) and are shown with a red X.
 - **Defaults that prefer missing a weak signal to reporting a false one.** The shipped scoring
   settings were chosen on simulated libraries with known ground truth, and runs on simulated reads
   can be graded read by read inside Fillet.
@@ -932,7 +936,7 @@ unfixable biological gap.
 | `--ref-mode` | `organelles-prokaryotes` | Reference set to build. Choices: `organelles-prokaryotes` (organelle genomes and barcode markers for eukaryotes plus up to three complete genomes per bacterial, archaeal or viral taxon; no eukaryote nuclear chromosomes; recommended for mixed bacteria+eukaryote aDNA, the default), `full`, `organelles-only`, `organelles-markers`. The per-kingdom caps of section 6.3 apply to every taxon whose kingdom can be read from the taxonomy whichever choice is made, so the choices differ only for taxa of undetermined kingdom. |
 | `--organelle-cap` | unset (`None`) | Override the organelle fetch-pool size for animal taxa (default 15). 30 is a reasonable increase when a species of interest has many near-identical organelle depositions; the extra build time is small. See 6.3. |
 | `--organelle-diversity-n` | unset (`None`) | Override the paired diversity-select keep target (default 8 for animals; clamped to `--organelle-cap` if larger). `10`–`15` is a reasonable pairing with `--organelle-cap 30`. |
-| `--mode` | `auto` (no profile applied) | Classification parameter profile. Choices: `auto`, `bacteria-genome`, `animal-mito`, `plant-chloroplast`, `fungi-its`, `mixed`. `mixed` is recommended for most aDNA work but is not the literal default. |
+| `--mode` | `auto` (no profile applied) | Classification parameter profile. Choices: `auto`, `bacteria-genome`, `animal-mito`, `plant-chloroplast`, `fungi-its`, `mixed`. `mixed` currently gives exactly the same settings as `auto` (the literal default, and the configuration used for the validation runs), so there is no need to set it. |
 | `--max-seqs-per-taxon` | auto | Maximum sequences per taxon in the database. Auto-calculated from available RAM. Override if your server has unusual memory; 0 disables the cap. |
 | `--dedup-similarity` | 0.90 | Sourmash Jaccard similarity threshold for removing near-duplicate reference sequences within each taxid (only active with `--ref-mode`). |
 | `--custom-ref-fasta` | none | One or more FASTA files to merge into the LAST DB alongside NT sequences. Useful for taxa not in NT (e.g., your own assemblies, unpublished genomes). |
@@ -1256,7 +1260,7 @@ launch wizard offer consistent choices and report date differences, and it recor
 ## 7. Stage 3 — Alignment with LAST
 
 **Source file:** `src/fillet/metagenome.py` (orchestration), system `lastal` binary  
-**Key reference:** `src/fillet/data/nt_adna_deamination_aware.train`
+**Key reference:** `src/fillet/data/nt_adna.train` (the default scoring matrix)
 
 ### 7.1 What LAST Is and How It Works
 
@@ -1288,7 +1292,7 @@ Fillet's LAST configuration scores the WHOLE read (`lastal -T 1`). This is not h
 
 Fillet uses LAST for two reasons together: the custom damage-tolerant scoring matrix (`nt_adna.train`) and forced full-read alignment, rather than letting the termini drop out to improve the score. With `-T 1` every read is aligned over its whole length (100% of reads fully aligned in the damage test set), so terminal damage is visible: measured 5' C>T at positions 0-4 of 19.5/12.7/9.2/5.9/4.3% against 18.3/11.4/7.2/4.6/3.2% simulated truth, a blank control stayed flat at 0.2-0.3%, and false positives were not inflated. The bundled `nt_adna.train` matrix is kept; no alternative matrix beat it under `-T 1`.
 
-Use `--no-last-whole-read` (on `metagenome`, `batch-metagenome`, `batch`, `workflow`, `run-align`) to restore local alignment, for example to reproduce an earlier run. Each run prints the alignment mode and records it as the `last_whole_read` setting. Earlier v1 runs used local alignment; their terminal damage was under-measured, so their damage statistics are not comparable with runs made in the default mode. The mode is part of the stage-merge settings, so merging stages produced in different modes is refused unless mixed settings are explicitly allowed.
+Use `--no-last-whole-read` (on `metagenome`, `batch-metagenome`, `batch`, `workflow`, `run-align`) to restore local alignment, for example to reproduce an earlier run. Each run prints the alignment mode and records it as the `last_whole_read` setting. Runs made with Fillet 1.0 used local alignment; their terminal damage was under-measured, so their damage statistics are not comparable with runs made in the default mode. The mode is part of the stage-merge settings, so merging stages produced in different modes is refused unless mixed settings are explicitly allowed.
 
 Whole-read alignment also changes the scale of `mean_damage_score`, which `damage_mode = "auto"` compares with `ancient_damage_threshold` (0.05). In a full-library Yukon test the mean damage score rose from 1.36% to 6.65%, which flips `auto` from modern to ancient for that library and so activates damage-aware candidate widening and damage-corrected identity. The threshold is unchanged.
 
@@ -1319,23 +1323,18 @@ For ancient DNA, this is wrong. A C→T mismatch at the 5′ terminus of a read 
 2. The alignment may fall below the minimum score threshold and be discarded entirely.
 3. A competing taxon that happens to have a T instead of a C at those positions (i.e., it naturally matches the damaged read) scores higher — potentially causing a false positive assignment.
 
-### 7.5 The Damage-Aware Scoring Matrix
+### 7.5 Alternative Scoring Matrices (Not the Default)
 
-Standard alignment scoring treats every mismatch alike, so the C-to-T and G-to-A changes that deamination produces at the ends of ancient reads are penalised as if they were real differences, and genuine ancient alignments fall below the score threshold. Fillet ships LAST with a scoring matrix in which those two substitutions cost -1 instead of -5, which corresponds to tolerating a damage rate of roughly a quarter at the read ends; every other substitution score comes from a matrix trained on alignments of ancient reads.
+Fillet's default matrix is `nt_adna.train`, a `last-train` fit on alignments of ancient reads; Section 7.2a explains why it is kept under whole-read alignment. Two further LAST training files ship in `src/fillet/data/` for experiments. Pass one with `--last-train-file` (the default is used when the option is absent).
 
-Fillet addresses this with a custom substitution matrix developed for Fillet, shipped as a **LAST training file** (`nt_adna_deamination_aware.train`). This file is a hand-edited derivative of the bundled `nt_adna_aggressive.train`, which in turn derives from a `last-train` run (the bundled `nt_adna.train` and `nt_adna_aggressive.train` carry genuine `last-train` headers). In the deamination-aware file the C→T and G→A substitution scores were manually lowered from -5 to -1 (the value trained from the data was -13, reflecting about 1.6% observed damage); -1 corresponds to roughly a 24% effective damage rate. Gap costs and lambda are unchanged from `nt_adna_aggressive.train`.
+- **`nt_adna_aggressive.train`**: a second `last-train` fit with a harsher treatment of mismatches.
+- **`nt_adna_deamination_aware.train`**: a hand-edited derivative of `nt_adna_aggressive.train` in which the C→T and G→A substitution scores were lowered from -5 to -1 (the value trained from the data was -13, reflecting about 1.6% observed damage). A score of -1 corresponds to roughly a 24% effective damage rate. Gap costs and lambda are unchanged from `nt_adna_aggressive.train`.
 
-`last-train` reads a sample of query sequences and a reference, runs many alignments, and fits a statistical model to the observed substitution frequencies; the remaining substitution scores in the bundled files come from such a fit, but the C→T/G→A entries of the deamination-aware file are a manual setting, not a trained estimate.
-
-When Fillet runs `lastal` with this training file (`lastal -p nt_adna_deamination_aware.train ...`), LAST uses this matrix to score alignments. The key difference from a standard matrix:
-
-- **C→T substitutions** receive a much lower penalty (-1) because deamination makes these common in genuine ancient DNA alignments; the matrix is position-independent, so the reduced penalty applies wherever such a mismatch occurs.
-- **G→A substitutions** similarly receive a reduced penalty (-1).
-- All other substitutions keep the penalties of `nt_adna_aggressive.train`.
-
-The practical effect: genuine ancient DNA alignments that were previously penalised to sub-threshold scores due to deamination mismatches are now scored appropriately, reaching the score threshold and appearing in the alignment output.
+The idea behind the deamination-aware file is that deamination turns a C into a T at the 5′ end and a G into an A at the 3′ end, so those two substitutions are common in genuine ancient alignments and should not be penalised like other mismatches. The matrix is position-independent, so the reduced penalty applies wherever such a mismatch occurs. `last-train` fits the other substitution scores from a sample of alignments; the C→T/G→A entries of this file are a manual setting, not a trained estimate. Under whole-read alignment (`-T 1`) no alternative matrix beat the default, so none is recommended.
 
 ### 7.6 How Deamination Affects a Real Alignment (Worked Example)
+
+*This worked example is illustrative. Its scores use the deamination-aware matrix of Section 7.5 to show the idea; the default matrix (`nt_adna.train`) gives different numbers.*
 
 Consider a 55 bp read from a genuine ancient *Bison bison* (American bison) mitochondrial sequence, recovered from permafrost sediment. The original sequence was:
 
@@ -1408,9 +1407,9 @@ The per-chunk MAF files are merged after all chunks complete (`merge_chunked_maf
 
 | Parameter | Default | Explanation |
 |---|---|---|
-| `--last-train-file` | `nt_adna_deamination_aware.train` (bundled) | The LAST training file. Override if you have a custom matrix fitted to your specific library type or target organism. The bundled file is a hand-edited derivative of `nt_adna_aggressive.train` with the C→T/G→A penalties manually reduced, and handles typical C→T/G→A deamination. |
+| `--last-train-file` | `nt_adna.train` (bundled) | The LAST training file. Override if you have a custom matrix fitted to your specific library type or target organism; two alternative bundled matrices are described in Section 7.5. |
 | `--last-min-score` | LAST automatic | Minimum LAST alignment score (the `-e` parameter). If not set, LAST uses its own automatic threshold. **Recommended for ancient DNA: 150–180** — this corresponds to approximately 50–60 bits, suitable for 30–50 bp reads. Increase for longer modern reads (try 200); omit to let LAST decide automatically. |
-| `--last-m` | **1000** (Fillet default; LAST's own default is 10) | Maximum initial seed matches per query position (`-m` in `lastal`). LAST's low default of 10 was found to silently exclude a read's own correct-species candidate at conserved loci shared by many congeners (e.g. mitochondrial rRNA regions), before it ever reaches classification — confirmed on real Phase13 benchmark data to cut region-wide false-positive burden by roughly 70–85%, with no TAS/recall cost in the clearer case (WEurope) and a real FP reduction with a small TAS cost in the more equivocal case (a single-species Yukon sample). Pass `--last-m 10` to restore LAST's original behavior. Raising further (10000+) may help small organelle-only/marker-only databases further; not validated at full-NT scale beyond 1000. |
+| `--last-m` | **1000** (Fillet default; LAST's own default is 10) | Maximum initial seed matches per query position (`-m` in `lastal`). LAST's low default of 10 was found to silently exclude a read's own correct-species candidate at conserved loci shared by many congeners (e.g. mitochondrial rRNA regions), before it ever reaches classification — confirmed on simulated benchmark data to cut region-wide false-positive burden by roughly 70–85%, with no TAS/recall cost in the clearer case (Western Europe) and a real FP reduction with a small TAS cost in the more equivocal case (a single-species Yukon sample). Pass `--last-m 10` to restore LAST's original behavior. Raising further (10000+) may help small organelle-only/marker-only databases further; not validated at full-NT scale beyond 1000. |
 | `--last-whole-read` / `--no-last-whole-read` | **on** (`lastal -T 1`) | Align each read over its whole length instead of LAST's local alignment (`-T 0`), so terminal C>T/G>A damage is measured (Section 7.2a). `--no-last-whole-read` restores local alignment. The mode is logged and recorded as `last_whole_read`. |
 | `--threads` | 80% of CPUs (min 4) | Threads for `lastal`. With a subset DB that fits in RAM, linear speedup up to ~32 threads is typical. |
 
@@ -1697,9 +1696,9 @@ If negative control (blank extraction) samples are included in the batch run, Fi
 blank_fraction = (negative_sample_weighted_reads) / (sample_weighted_reads + negative_weighted_reads)
 ```
 
-`blank_fraction` is count-based: it does not correct for library size. A taxon with blank_fraction > 0.5 is suspected to be a reagent contaminant: it is more abundant in the blank controls than in the sample itself. Such taxa receive a `user_contaminant` flag and are flagged as evidence tier 6 (✕; tier 0 in files made with the c5 or legacy scheme).
+`blank_fraction` is count-based: it does not correct for library size. A taxon with blank_fraction > 0.5 is suspected to be a reagent contaminant: it is more abundant in the blank controls than in the sample itself. Such taxa receive a `user_contaminant` flag and are flagged as evidence tier 6 (red X; tier 0 in files made with the c5 or legacy scheme).
 
-A second, depth-normalised rule catches a shallow blank that is heavily enriched per library read but whose raw count stays below the sample's. Each `TaxonSummary` carries `blank_rate_ratio`, the taxon's rate per library read in the pooled blanks divided by its rate in the sample (0.0 when there are no blanks or the taxon is absent from them; capped at 1e9). A taxon is also flagged (tier 6; tier 0 under c5/legacy) when `blank_rate_ratio >= [summary] blank_rate_ratio_reject` (default 3.0) and its pooled blank weighted reads are at least `[summary] blank_rate_ratio_min_blank_reads` (default 3.0; this guard stops chance single-read enrichment in a tiny blank from rejecting a taxon). Set either key to 0 to disable it (0 for the ratio disables the rule; 0 for the guard disables only the minimum). Both are conservative heuristics and are not calibrated on real data, because no validation run has blanks. The blank-control samples themselves are shown as tier 5 (○, pch 1, in every scheme), and the GUI's multi-sample tier roll-up skips negative-control samples (`TaxonSummary.is_negative_control`).
+A second, depth-normalised rule catches a shallow blank that is heavily enriched per library read but whose raw count stays below the sample's. Each `TaxonSummary` carries `blank_rate_ratio`, the taxon's rate per library read in the pooled blanks divided by its rate in the sample (0.0 when there are no blanks or the taxon is absent from them; capped at 1e9). A taxon is also flagged (tier 6; tier 0 under c5/legacy) when `blank_rate_ratio >= [summary] blank_rate_ratio_reject` (default 3.0) and its pooled blank weighted reads are at least `[summary] blank_rate_ratio_min_blank_reads` (default 3.0; this guard stops chance single-read enrichment in a tiny blank from rejecting a taxon). Set either key to 0 to disable it (0 for the ratio disables the rule; 0 for the guard disables only the minimum). Both are conservative heuristics and are not calibrated on real data, because no validation run has blanks. The blank-control samples themselves are shown as tier 5 (triangle on screen; legacy badge column ○, pch 1, in every scheme), and the GUI's multi-sample tier roll-up skips negative-control samples (`TaxonSummary.is_negative_control`).
 
 This metric requires that blank/negative control samples be labelled in the batch metadata sheet's `is_control`/`control_type` columns (`is_control=TRUE`, with `control_type` one of `field_negative`/`lab_negative_extraction`/`lab_negative_library`/`lab_positive`) — there is no separate `--negative-samples` CLI flag. It is one of the strongest signals of contamination available.
 
@@ -1913,7 +1912,7 @@ rows pass the 0.50 bar, which is why the stricter bar exists; the two settings a
 `plurality_collector_*` clause (default off) is redundant when the floor is on.
 
 **Calibration.** On the four simulated validation regions the combination reduced false-positive reads (Patagonia
-FP_moderate 2,986 to 347, WEurope 888 to 355, Ontario 348 to 206) while the number of exact-species calls was
+FP_moderate 2,986 to 347, Western Europe 888 to 355, Ontario 348 to 206) while the number of exact-species calls was
 unchanged and the number of correct-or-near reads rose (+2,595 / +487 / +109 / +59). Mean TAS-FN moved by at most 0.008,
 because some correct high-level rows (for example Glires carrying ground-squirrel reads) are also held to the stricter
 bar and their reads move up one rank. The effective values are recorded in `00_RUN_INFO.json`
@@ -1991,48 +1990,9 @@ With *m* lines met and *u* unmet among the *n* assessable ones: **T1** u = 0 and
 - **Depth-evenness term (all taxa).** displayed x (1 - 0.20 x s), where s = clamp((G - 0.45) / (0.85 - 0.45)) and G = `gini_occupied`, the Gini coefficient of the 50 bp-bin read depth over the bins that have reads (`c6_even_penalty`, `c6_even_gini_lo` 0.45, `c6_even_gini_hi` 0.85, `c6_even_factor_min` 0.80). G at or below 0.45 leaves Coverage unchanged, so an evenly covered taxon is never lowered; the lowest multiplier is 0.80. Example: New Zealand *Anomalopteryx didiformis* (G 0.67, not warned) goes from 0.92 to 0.82: its depth is spiky, which lowers the Coverage score a little without invalidating the taxon. In the benchmark this changed the tier of no taxon (it moved 71 unwarned taxa's Coverage value, 35 of them by more than 0.05).
 The optional `c6_stack_ses_above_species` (default 0 = off) would apply a higher SES bar to the stacking warning for taxa above species rank; the in-sample SES distributions by rank are in the `default_config.toml` comment. These settings are recorded with the run; a file written before they existed is shown without them.
 
-#### Scheme c5 (previous default; T0-T5)
-
-The c5 scheme uses the lines below (a separate "stacking" line instead of folding it into Coverage, a combined "support" bonus line, no Robustness or Identity lines) and a T1 of at least `c5_min_lines_for_t1` (3) lines. Only the lines that *can be assessed* for the taxon count:
-
-1. **Damage** - met when the taxon shows damage above the background (the per-taxon damage test of the A score); unmet when it is clearly less damaged than the rest of a damaged library; not assessed when the evidence is inconclusive, mixed, unmeasurable, or the library is undamaged or UDG-treated.
-2. **Coverage** - the Coverage spoke value is at least `c5_min_coverage` (0.40); not assessed when the file has no coordinate evidence for the taxon.
-3. **Posterior** - mean posterior at least `c5_min_posterior` (0.90).
-4. **Direct reads** - at least `c5_min_direct_reads` (50) reads assigned directly to the taxon itself (not the cumulative reads of its descendants that the Reads *spoke* uses).
-5. **Blank control** - only when the run has a blank control: blank fraction at most `c5_max_blank_fraction` (0.10) and no blank veto on A.
-6. **Support** - bonus line: met when the regional, pollen or fossil table supports the taxon; otherwise not assessed.
-7. **Stacking** - present only when a stacking warning fired, as one extra unmet line.
-
-With *m* lines met and *u* unmet among the assessable ones: **T1** u = 0 and at least `c5_min_lines_for_t1` (3) lines; **T2** u = 1 and m >= 2; **T3** u = 2 and m >= 1; **T4** m >= 1; **T5** none met. **T0** is decided first and is unchanged: user-marked contaminant, blank fraction above 0.5, or a blank rate ratio at or above `blank_rate_ratio_reject` with at least `blank_rate_ratio_min_blank_reads` blank reads.
-
 **The damage gate (c6 and c5).** Damage can only lower a tier, never raise it: a taxon clearly less damaged than its library is capped at T`c5_cap_below_library` (4); inconclusive or unmeasurable damage is capped at T`c5_cap_inconclusive` (3; the displayed line says "in a damaged library" only when the library really is damaged, and files without stored counts are always "inconclusive"); in a library with no damage, or a UDG-treated one, damage cannot be judged and no taxon can be better than T`c5_cap_undamaged_library` (2). A T1 is reachable in a damaged library without a blank control or a regional table, provided at least five lines can be assessed.
 
-**What to expect (c6, measured on the simulated benchmark libraries).** In the final gated outputs of the nine earlier simulated benchmark libraries (694 reported taxa), **T1 holds about a third of the taxa (235, 33.9%) and 46.5% of the direct reads**, T2 holds 147 taxa (21.2%; 22.7% of the direct reads) and T3 holds 308 (44.4%; 30.8%); T1 and T2 together are 382 taxa (55.0%) and 69.2% of the direct reads. Over all twelve final libraries (1,023 taxa; the nine plus Yukon_up_bac_euk_damage, New Zealand and East Africa) T1 holds 361 taxa (35.3%; 50.5% of the direct reads), T2 190 (18.6%; 17.2%) and T3 467 (45.6%; 32.2%). The shares depend on the data and the thresholds; they are not a fixed property. None reach T1 in undamaged libraries (they are capped at T2 by design). Of the 242 exact-species true positives in these libraries, 161 (66.5%) are in T1, 54 (22.3%) in T2 and 26 (10.7%) in T3 (one more in T4). The true positives that sit lower are mostly nodes above species or species named from a close relative (no Identity line, or low Identity, and often Coverage or Robustness unmet), and exact-species taxa with a weak Coverage or Posterior line. **A stacking warning (a stacked-locus or high-SES warning) never gives T1. At species rank and below it also excludes T2 (T3 at best); above species rank (genus, family, order, class, nodes without a resolved rank) it is allowed in T2 when it is the taxon's only shortfall** (in the twelve libraries this moved 117 true higher-rank taxa, all near-correct calls, from T3 to T2 and changed no T1 taxon; 17 more warned higher-rank taxa stay in T3 because their displayed Coverage after the stacking penalty is below 0.25). Use C, A, plausibility and the blanks to rank taxa; use the tier as a quick tally and to spot the taxa with weak support. For a merged multi-sample node the tier shown is the worst across samples and n/N comes from that same sample.
-
-**Observed precision per tier (simulated benchmark, default thresholds, final gated outputs).** Tiers describe called taxa after the classifier's gates; lower tiers (T3-T5) are not an FP-free guarantee. Taxa are classed by the composition of their scored reads (false positive = false-positive reads outnumber true and near-true reads); only taxa with direct reads and scored reads are counted. The table gives the nine earlier libraries (694 taxa), the libraries used to calibrate the tier thresholds: Yukon (six libraries), Patagonia, Ontario and Western Europe. The twelve-library totals (the nine plus Yukon_up_bac_euk_damage, New Zealand and East Africa) follow it.
-
-| Tier | Taxa (share) | Share of direct reads | Exact-species / near true positives | False-positive taxa | FP read share within the tier |
-|---|---|---|---|---|---|
-| T1 | 235 (33.9%) | 46.5% | 161 / 74 | 0 | 0.005% |
-| T2 | 147 (21.2%) | 22.7% | 54 / 93 | 0 | 0.028% |
-| T3 | 308 (44.4%) | 30.8% | 26 / 281 | 1 (0.32%) | 0.130% |
-| T4 | 4 (0.6%) | 0.0% | 1 / 3 | 0 | 1.06% (11 reads) |
-| T5 | 0 | | | | |
-| T6 | 0 | | | | |
-
-All twelve final libraries (1,023 taxa):
-
-| Tier | Taxa (share) | Share of direct reads | Exact-species / near true positives | False-positive taxa | FP read share within the tier |
-|---|---|---|---|---|---|
-| T1 | 361 (35.3%) | 50.5% | 251 / 109 | 1 (0.28%) | 0.007% |
-| T2 | 190 (18.6%) | 17.2% | 57 / 133 | 0 | 0.040% |
-| T3 | 467 (45.6%) | 32.2% | 35 / 429 | 3 (0.64%) | 0.374% |
-| T4 | 5 (0.5%) | 0.0% | 2 / 3 | 0 | 0.80% (11 reads) |
-| T5, T6 | 0 | | | | |
-
-The false-positive taxa: one in T1 (East Africa, Elephas maximus, called from reads of the true species Loxodonta africana; a sister species in the same family; 121 of its 143 direct reads were false-positive reads, 0.029% of the T1 scored reads of that library; all six assessable evidence lines met) and three in T3 (New Zealand, Emeus and Emeus crassus, called from reads of the little bush moa Anomalopteryx didiformis, a confamilial genus, Posterior and Robustness unmet; Patagonia, a species-rank Camelidae sp. node with a weak Posterior and Robustness).
-
-Across the twelve libraries 1 of 361 T1 taxa was a false positive (0 of 190 in T2, 3 of 467 in T3). **A tier cannot catch a call to a near-identical sister species:** reads of one species can be explained about equally well by a close relative in the reference, and then every evidence line (damage, coverage, reads, posterior, robustness, identity) can be met for the wrong species, as for Elephas maximus. T1 therefore means "strongly supported", not a guarantee. In-sample and out-of-sample: the nine libraries used to calibrate the tier thresholds and the classifier defaults gave 0 of 235 T1, 0 of 147 T2 and 1 of 308 T3 false-positive taxa, an in-sample observation. New Zealand and East Africa were not used for any tuning, so they are an out-of-sample check of the tier calibration: T1 had 0 of 40 false-positive taxa in New Zealand and 1 of 48 in East Africa (the Elephas case), T2 0 of 31, and T3 2 of 91 (both New Zealand, Emeus taxa). The plain wording (T1 "strongly supported", T2 "very likely", T3 "likely", T4 "potentially", T5 "possibly, interpret cautiously") follows the observed ordering; T3-T5 are not an FP-free guarantee either. T6 was empty in these libraries (no blank control, no contaminant list).
+**What T1 does and does not mean.** T1 means every evidence line that could be assessed is met: strong support, not a guarantee. A call to a near-identical sister species can meet every line, so a T1 taxon can still be the wrong species; check the reference it matched and the ecological badge. No taxon reaches T1 in an undamaged or UDG-treated library (T2 is the ceiling). In the simulated benchmark T1 held about a third of the taxa and half of the direct reads, with one false positive among 361 T1 taxa (a sister-species call). The thresholds are provisional until validated on real data. Benchmark precision per tier is in Appendix A; the older c5 and legacy schemes are in Appendix B; the plain-language version of this section, with the symbol tables, is [docs/READING_RESULTS.md](docs/READING_RESULTS.md).
 
 **Crosswalk to MetaMerge support levels.** MetaMerge reports six support levels in the same order; the bases differ (MetaMerge uses metaDMG damage, lineage support and blank overlap across libraries, whereas Fillet counts per-taxon evidence lines within one run), so the correspondence is of order and meaning, not of numeric agreement:
 
@@ -2047,52 +2007,12 @@ Across the twelve libraries 1 of 361 T1 taxa was a false positive (0 of 190 in T
 
 | Tier | Badge | Meaning (scheme c6) |
 |---|---|---|
-| 1 | ★ | every assessable line met, and at least 5 lines assessable |
-| 2 | ● | at least three met and nothing unmet except possibly a moderate Coverage shortfall; also the cap for an undamaged or UDG-treated library |
-| 3 | ◆ | at most two lines unmet, at least two met |
-| 4 | ▲ | at least one line met (also the cap for damage clearly below the library's) |
-| 5 | ○ | no line met: detected, nothing else |
-| 6 | ✕ | flagged (blank fraction above 0.5, high blank rate ratio, or marked as contaminant) |
-
-Scheme c5 meanings (older files; flagged is tier 0): T1 every assessable line met (at least 3 lines); T2 one line unmet and at least two met; T3 two lines unmet and at least one met; T4 at least one met; T5 none met; **T0** flagged.
-
-**Legacy scheme (`tier_scheme = "legacy"`, and files from older versions).** The older tier counts up to seven yes/no lines, is blind to Coverage and read counts, and shows "n/7":
-
-**The seven evidence lines of the legacy scheme:**
-
-1. **Damage** — a mean terminal damage score (C-to-T at the 5′ end and G-to-A at the 3′ end, see Section 9.8) of at least 0.02 (the threshold is configurable). An elevated rate is consistent with ancient DNA.
-2. **Breadth** — at least 5% of the reference covered; reads are not all stacked on one locus.
-3. **Posterior** — the taxon's reads average a posterior of at least 0.75. Confident assignments for the reads of this taxon.
-4. **Blank control** — at most 10% of its reads in the extraction blanks (only when blanks are in the batch). Not predominantly found in extraction blanks.
-5. **Ecological support** — taxon is expected in the geographic region of the sample according to the regional-taxa (plausibility) table, at "nearby" tier or better (Section 13.2.3). Only a row for the taxon itself or an ancestor up to genus counts.
-6. **Palynological support** — taxon matches pollen records from the same stratigraphic context.
-7. **Fossil support** — taxon has known fossil occurrences compatible with the sample's age and location (see Section 9.4).
-
-**Tier assignment logic** (in `summarize_assignments()`):
-
-```python
-# n = number of evidence lines satisfied
-# has_stacking_warning = a stacked_locus_warning or high_ses_warning flag is present
-# (single-locus / conserved-region stacking signature) -- reused from the flags
-# already computed earlier in the same function, not recomputed here.
-if flagged:                                                             t = 0  # ✕ Flagged/contaminant
-elif n >= 4 and damage >= damage_tier1(0.05) and not has_stacking_warning: t = 1  # ★ Tier 1 — highly supported
-elif n >= 3 and damage >= damage_tier2(0.02):                           t = 2  # ● Tier 2 — well supported
-elif n >= 2:                                                            t = 3  # ◆ Tier 3 — moderate support
-elif n == 1:                                                            t = 4  # ▲ Tier 4 — weak support
-else:                                                                   t = 5  # ○ Tier 5 — present only
-```
-
-Tier 1 also requires that the taxon's reads are not piled up on a single locus (no stacking warning); a stacked taxon can reach Tier 2 at most.
-
-| Tier | Badge | Meaning | Typical interpretation |
-|---|---|---|---|
-| 1 | ★ | ≥ 4 evidence lines + tier1 damage proxy (mean per-read damage score ≥ 0.05) + no stacking-locus warning | Most lines met; check C and A before treating it as ancient |
-| 2 | ● | ≥ 3 evidence lines + tier2 damage proxy (≥ 0.02) | Well supported by the line count; check C and A |
-| 3 | ◆ | ≥ 2 evidence lines | Some support; treat cautiously |
-| 4 | ▲ | one evidence line only | Little support (this does not mean the taxon is modern) |
-| 5 | ○ | 0 evidence lines | Detected but no line met |
-| 0 | ✕ | Flagged (blank fraction >50%, blank rate ratio at or above `blank_rate_ratio_reject` with at least `blank_rate_ratio_min_blank_reads` blank reads, or marked as contaminant) | Likely reagent contaminant |
+| 1 | hexagon | every assessable line met, and at least 5 lines assessable |
+| 2 | pentagon | at least three met and nothing unmet except possibly a moderate Coverage shortfall; also the cap for an undamaged or UDG-treated library |
+| 3 | square | at most two lines unmet, at least two met |
+| 4 | diamond | at least one line met (also the cap for damage clearly below the library's) |
+| 5 | triangle | no line met: detected, nothing else |
+| 6 | X | flagged (blank fraction above 0.5, high blank rate ratio, or marked as contaminant) |
 
 **An important nuance:** The tiers are display and selection aids, not a detection call. A taxon with a poor tier is not necessarily absent — it may be genuinely present but poorly represented in the database, too fragmented to accumulate damage signal, or modern. The tiers are tools for selecting which detections to highlight in a publication, not a binary present/absent call.
 
@@ -2204,7 +2124,7 @@ The primary result file. Each row is one detected taxon. Key columns:
 | `stack_excess_score` | SES: excess alignments per window vs. the expectation under uniform coverage; >40,000 is extreme stacking |
 | `composite_authenticity` | Weighted composite score (0–1) combining damage, coverage breadth, Gini, and SES |
 | `authenticity_tier` | Evidence tier 1–6 (a yes/no tally of the evidence lines assessable for the taxon, scheme `c6`, provisional; not an authenticity verdict), where 1 = every assessable line met (strongest) and 5 = none, and **6 = flagged** (manually marked contaminant, or high blank-fraction); files made with scheme `c5` or `legacy` use 0 for flagged instead (see `tier_scheme`). Companion columns: `tier_scheme`, `tier_lines_met`, `tier_lines_assessable`, `tier_lines_detail`, `authenticity_tier_legacy` |
-| `authenticity_badge` | ★ ● ◆ ▲ ○ ✕ |
+| `authenticity_badge` | legacy badge characters ★ ● ◆ ▲ ○ ✕ (kept unchanged so result tables stay byte-identical; the GUI and figures draw the tier by number as hexagon, pentagon, square, diamond, triangle, X) |
 | `confidence_tier` | HIGH / MEDIUM / LOW |
 | `mean_hit_uniqueness` | Mean per-alignment uniqueness score (0–1); low values indicate alignments to conserved/repeated regions; requires `--uniqueness-index` |
 | `proportion_posterior_mean` | EM-estimated fractional abundance of this taxon in the sample |
@@ -2382,6 +2302,8 @@ Some output folders have a flat layout (all files directly under `{outdir}/{samp
 **Source files:** `src/fillet/gui/` (multiple modules)  
 **Key files:** `main_window.py`, `tree_graphics.py`, `analysis_panel.py`, `coverage_panel.py`, `damage_panel.py`, `spider_widget.py`, `top_taxa_panel.py`
 
+A Community Analysis workspace is in development and hidden in this release.
+
 ### 11.1 Overview and Design Philosophy
 
 The Fillet Viewer is a full Qt-based desktop application (`gui/app.py`) that loads a `.fillet` database and provides an interactive exploration environment. The design philosophy — inspired by the Adobe model of deep customisation with great defaults — means that opening a file immediately gives a usable, colour-coded tree, while power users can access per-read inspection, custom colour schemes, metadata filtering, and publication-quality exports.
@@ -2407,7 +2329,8 @@ useful mainly for automated screenshot/export workflows, not interactive use.)
 The central panel displays detected taxa as a Reingold-Tilford (RT) phylogenetic tree. Each node represents a taxon at the rank where RELIC made its final LCA assignment. Node properties:
 
 - **Size** scales with weighted read count (more reads = larger circle).
-- **Colour** reflects the selected colour-by mode (default: evidence tier): Tier 1 (★) green, Tier 2 (●) blue, Tier 3 (◆) gold, Tier 4 (▲) orange, Tier 5 (○) blue-grey, Tier 6 (✕, flagged; tier 0 in c5/legacy files) red (`_AUTH_TIER_COLORS` mapping in `tree_graphics.py`).
+- **Colour** reflects the selected colour-by mode (default: evidence tier). In tier mode the node fill is the same colour as the tier symbol: Tier 1 gold, Tier 2 silver, Tier 3 sky blue, Tier 4 purple, Tier 5 grey, Tier 6 (flagged; tier 0 in c5/legacy files) red (`_AUTH_TIER_COLORS` in `tree_graphics.py` is built from `fillet.tier_symbols`).
+- **Badge strip**: a short row of small icons beside the node (never on top of it), at a fixed screen size (default 12 px) at every zoom. Four families, in this order: the **evidence tier** symbol (a shape with a black outline: gold hexagon T1, pentagon T2, square T3, diamond T4, triangle T5, red X T6, the same shape set as the MetaMerge heatmap legend, `fillet.tier_symbols`); **your review mark** (a rounded tag: green check, grey question mark, red cross, violet open C); **ecological context** (teal disc with a circle and grid lines = on the regional list, teal disc with a bone = fossil record, hollow orange ring with an exclamation mark = flagged as implausible here or an organelle gap; see the Plausibility Audit tab); **read caveats** (amber disc with a wave = at least half of the direct reads conflicted, amber half-filled disc = deconvolved node, both together = split disc with a wave). Display > Node badges turns each family on or off, sets the size (9 to 20 px), the detail level (Auto shows only the tier symbol and warnings while zoomed out and the full strip when zoomed in, hovered or selected; Always all; Warnings only; Hidden) and the colour intensity. The Legend dock paints the very same icons with the number of nodes in the open file and lists only what is present unless Show all entries is ticked.
 - **Spider lines** radiate from nodes when "show spider" is enabled — miniature radar charts at each node showing the 7-spoke authenticity profile.
 
 **Simulation ground-truth manifest and unresolved taxa.** Simulation scoring needs each simulated read's true taxid. It is looked up from the read's source accession in the NT accession index (`--simulation-nt-index` / `--nt-index`) and, for accessions the index does not cover, in a ground-truth manifest CSV/TSV (`--simulation-ground-truth-manifest` / `--manifest`). Put an explicit `taxid` column in the manifest (`accession,spp,taxid`): it is used in preference to the species name, which can fail to resolve when a name is a synonym or has been renamed. Accessions match regardless of version suffix and of the RefSeq `NZ_` prefix (`NZ_CP060822.1` matches an index entry `CP060822.1`). A species name that is not a current scientific name is resolved through NCBI synonyms (with a warning naming the current name); a merged taxid is replaced by its current taxid, and a deleted taxid falls back to the species name. Any manifest accession or species that still cannot be resolved is never dropped silently: a preflight check at run start prints a warning (or stops the run with `--simulation-strict` / `fillet score-simulation --strict`), the scoring step prints how many read rows were excluded, and `{prefix}.simulation_unresolved_truth.tsv` lists each unresolved accession with its reason and its excluded read counts (the file is written header-only when everything resolved). Simulation summaries produced by earlier versions silently excluded the reads of unresolved taxa, so per-taxon and overall figures from those runs omit those taxa.
@@ -2522,7 +2445,7 @@ The panel loads alignment coordinates from `read_assignment`'s per-read `payload
 
 ### 11.6 The Authentication Panel and Tier Badges
 
-The **authentication panel** provides a structured summary of the tier evidence, showing which of the 7 evidence lines are satisfied and the values of key metrics. Badges (★ ● ◆ ▲ ○ ✕) are displayed prominently alongside the confidence tier label (HIGH/MEDIUM/LOW).
+The **authentication panel** provides a structured summary of the tier evidence, showing which of the (up to 8) evidence lines are met and the values of key metrics. Badges (hexagon, pentagon, square, diamond, triangle, X) are displayed prominently; the separate `confidence_tier` label (HIGH/MEDIUM/LOW) is shown alongside them.
 
 **Interactive spider chart.** Hover a spoke, the C or A header number (or the ring arc over its group), the eco badge or the centre T badge: the element is highlighted (the rest is dimmed), the cursor becomes a pointing hand and a short tooltip gives its value, state (scored / not scored / N/A) and one-line meaning. Click opens a small non-modal window (Esc closes it) with four sections: *What it measures*, *This taxon* (the actual inputs behind the value), *Why the score is what it is* (inputs relative to thresholds, and how it enters C or A) and *How to interpret it* (green/yellow/red bands, caveats), plus a colour band bar showing where the value sits. C and A open summaries of their spokes and weights; the eco badge explains the plausibility categories and 'not checked' vs 'no record'; the centre badge lists the evidence lines met and the tier rules. The popup uses the same shared code (`authenticity_spokes.spoke_popup_content`) as the PDF panel, so numbers never differ; a '~' marks approximate values from files that predate stored terminal counts.
 
@@ -2593,7 +2516,9 @@ Multiple export formats are available:
 - **Publication figure** (`File → Export → Tree image`): Vector SVG or rasterised PNG of the current tree view.
 - **Reproducible code** (`File → Export → R code`): Generates R/ggplot2 code to reproduce the tree figure with the current colour settings and filters, suitable for publication.
 - **Taxon summary table** (`File → Export → Taxon summary`): CSV with current filters applied.
-- **Editable vector figures (PDF/SVG).** Every matplotlib-based figure Fillet writes as PDF or SVG (damage-plot PDF, `fillet plot` figures, benchmark dashboard, community and analysis-panel charts, damage-panel SVG) is fully vector with live text: PDFs embed the font as Type 42 (TrueType; no Type 3 fonts, no bitmaps; heatmaps and colour bars are drawn as vector cells), so text stays editable in Illustrator/Inkscape. SVG text is live `<text>` with `font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif`; the SVG carries no font data, so install DejaVu Sans if you want identical text widths (and to avoid a missing-font prompt when editing PDF text). The multi-page damage-plot PDF should be opened in Illustrator one page at a time (choose the page in the import dialog).
+- **Editable vector figures (PDF/SVG).** Every matplotlib-based figure Fillet writes as PDF or SVG (damage-plot PDF, `fillet plot` figures, benchmark dashboard, analysis-panel charts, damage-panel SVG) is fully vector with live text: PDFs embed the font as Type 42 (TrueType; no Type 3 fonts, no bitmaps; heatmaps and colour bars are drawn as vector cells), so text stays editable in Illustrator/Inkscape. SVG text is live `<text>` with `font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif`; the SVG carries no font data, so install DejaVu Sans if you want identical text widths (and to avoid a missing-font prompt when editing PDF text). The multi-page damage-plot PDF should be opened in Illustrator one page at a time (choose the page in the import dialog).
+- **Evidence heatmap** (`fillet plot --type evidence-heatmap`; GUI: `Analysis → Quick chart → Evidence heatmap` and `Analysis → Export evidence heatmap files…`). Taxa x samples, ONE number per cell (reads assigned directly to the taxon; `--cells cumulative` for reads including descendants), coloured in read-count bins, with the evidence tier stored for that taxon in that sample drawn as a symbol in the cell corner (hexagon T1 ... X flagged, from `tier_symbols`). Rows are grouped (mammals, birds, fish, insects, other animals, plants, fungi, other eukaryotes, bacteria, ...) and ordered by lineage; a bacteria / archaea / viruses summary row is computed from the exact number of assigned reads below each domain (not from the listed taxa), and a last row sums the direct reads of eukaryote taxa not shown, so each column can be accounted for. The footer shows the reads assigned per sample; a key explains the tiers, the RELIC spokes and the colours. Input: `-i` takes `.fillet` files and/or a folder (searched three levels deep; `Batched-Compare` and `Merged-Replicates` are skipped unless given explicitly); every sample of every file becomes a column (a sample id used in two files is prefixed with the file name). Options: `--top-n N` (taxa with the most reads, default 20), `--rank species|genus|...`, `--min-reads N`, `--tier-filter 1,2,3` (or `1-3`: keep taxa that reach one of those tiers in at least one sample and show symbols only for those tiers; numbers stay), `--taxa`, `--samples`, `--title`, `--width/--height` (inches), `--dpi` (at least 300 is used when left at the default). `-o PREFIX` (an extension is dropped) writes `PREFIX.pdf` (Type 42 fonts, editable text), `PREFIX.svg` (live text), `PREFIX.png` and `PREFIX.tsv` (one row per cell: sample, taxon, value shown, direct and cumulative reads, stored and shown tier, symbol shape). Tiers and counts are read from the files, never recomputed, and the inputs are never modified.
+- **Tier-symbol overlay on the Analyze charts.** The bar above the chart options has an on/off toggle (default OFF) that draws the evidence-tier symbol on the Heatmap and Bubble Plot (per taxon and sample cell, using that sample's tier), the Bar Chart (right edge of each bar) and Damage vs Reads / Damage vs Breadth (beside each point), with **Size** (5-24 pt), **Intensity** (20-100 % opacity), **Outline** (black outline on the filled symbols; the flagged X has none) and a per-tier **Tiers** filter. The choices are stored in the GUI settings as `analysis/tier_overlay/enabled`, `size`, `intensity`, `outline` and `tiers` (a missing key means the default). Exported charts (PNG, SVG, PDF, clipboard) include the overlay. It only draws; no tier is changed.
 - **Bug report** (`Help → Report a Bug`): Saves a `fillet_bugreport_*.txt` file with system info, a 150-line session log tail, and a crash report (if any). The dialog also has an **Open Full Log…** button to open the complete session log file directly.
 
 ### 11.11 The Activity Log
@@ -2608,82 +2533,12 @@ The **Activity Log** window displays events from the current GUI session. Open i
 
 **Loading indicator:** All loading operations — opening a `.fillet` database, switching panels, running a merge — display a spinning **BusyCursor** (the system's "busy" pointer) while in progress. This appears in addition to the status-bar progress indicator and provides immediate visual feedback on slower machines or NFS-mounted databases.
 
-### 11.12 Community Analysis Tab
-
-> **Detached for v1.** This tab is hidden in v1 until the feature has been tested and verified; the code is retained and it will be re-enabled in a later release (developers: `FILLET_ENABLE_COMMUNITY=1`). The description below documents the planned feature and does not apply to v1.
-
-The **Community Analysis** tab provides a complete community ecology workspace for comparing the taxonomic composition of multiple samples. It is accessible by clicking "Community Analysis" in the top tab bar of the Analysis panel (the "Exploratory" tab retains all original charts).
-
-#### Scope Wizard
-
-The scope wizard (top bar) controls which taxa enter the community matrix:
-
-- **Kingdom filter**: Restrict to a specific clade — All organisms, Bacteria, Archaea, Prokaryotes, Eukaryotes, Animals, Vertebrates, Plants, Fungi, Protists, or Viruses.
-- **Rank filter**: Include taxa at or below a rank threshold — All ranks, Class and below, Order and below, Family and below, Genus and below (default), or Species only.
-- **Auth filter**: Include only taxa that pass an authentication threshold — All assigned, Supported (Tier 1–3, default), High confidence (Tier 1–2), Strictest (Tier 1 only), Composite ≥ 0.4/0.6, Damage confirmed (≥ 0.05), or Plausible (eco_support).
-- **Min reads**: Minimum direct reads a taxon must have in at least one sample (default 1).
-- **sedaDNA mode**: When enabled, changes the default distance metric to Horn-Morisita (recommended for degraded DNA per the 2025 ISME Communications benchmark).
-- **Leaf-priority** (always on): Suppresses parent taxa when their child taxa are also present, avoiding double-counting of genera when species are reported.
-- **Presets**: 6 named scope configurations for common scenarios (Default, Soil bacteria, Megafauna, Vascular plants, Eukaryotes, Strictest).
-
-#### Sample Grouping
-
-Select a metadata field to colour/shape ordination points and to define groups for statistical tests (PERMANOVA, ANOSIM, SIMPER). Available grouping fields:
-
-| Field | Description |
-|---|---|
-| `site_name` | Geographic collection site |
-| `batch_id` | Sequencing batch |
-| `library_type` | shotgun / enriched / amplicon |
-| `control_type` | sample / blank types |
-| `age_BP_bin` | Age quartile (derived from age_BP) |
-| Manual groups | User-defined, via "Edit groups…" |
-
-To import metadata: click **"Import metadata…"** and select a CSV/TSV with a `library_id` column matching your sample names. Click **"Generate Template…"** to get a pre-filled TSV with your current sample names.
-
-#### Chart Types
-
-| Chart | Description |
-|---|---|
-| PCoA | Principal Coordinates Analysis. Axis % = variance explained. Best with Horn-Morisita (sedaDNA) or Bray-Curtis. |
-| NMDS | Non-metric MDS; preserves rank-order of distances. Stress < 0.20 required. Recommended for non-linear community structure. |
-| PCA | PCA on Hellinger-transformed counts (√proportion). |
-| Alpha Diversity | Violin + jitter plots per group. Shannon H′, Simpson 1-D, Pielou J′, Chao1 ⚠, ACE, Fisher α, Good's coverage, Observed richness. Kruskal-Wallis + compact letter display. |
-| Rarefaction | Species accumulation curves. Dashed = not at plateau (slope > 0.5 sp/100 reads). |
-| SIMPER | Taxon contributions to Bray-Curtis dissimilarity between two groups. Cumulative % line at 50%. |
-| Stacked Bar | Proportional composition stacked by taxon (top 20). |
-| Heatmap | log1p read counts, taxa × samples, top 40 taxa. |
-| Bubble Plot | Grid with bubble area ∝ reads, top 30 taxa. |
-
-The multi-plot canvas supports up to four simultaneous plots in a 1×1, 1×2, 2×1, or 2×2 grid.
-
-#### Statistics Bar
-
-PERMANOVA, ANOSIM, and betadisper are computed in a background thread and displayed above the plots:
-
-- **PERMANOVA** (Anderson 2001): F statistic, R² (effect size, 0–1), p-value from 999 permutations (adjustable). R² = proportion of total variance explained by group membership. p < 0.05 indicates significant community separation.
-- **ANOSIM** (Clarke 1993): R statistic (−1 to 1, >0.25 meaningful). More robust to unequal group dispersion than PERMANOVA.
-- **betadisper** (Anderson 2006): Tests whether groups have equal within-group spread. **p < 0.05 ⚠** = unequal spread → PERMANOVA result may reflect spread differences rather than centroid differences. Always check betadisper before interpreting PERMANOVA.
-
-#### Ordination Overlays
-
-- **Group confidence ellipses**: 95% bivariate normal confidence ellipses per group (or convex hulls). Overlapping ellipses do not mean groups are not significantly different — check PERMANOVA.
-- **Biplot arrows**: Top-N taxa correlated with ordination axes (Pearson r). Arrow direction = axis the taxon drives. Length ∝ correlation strength. Colored by kingdom.
-- **envfit vectors**: Continuous metadata variables (age_BP, depth_cm, latitude) fitted as vectors onto the ordination. Arrow direction = increasing variable; length ∝ r². Dashed = p ≥ 0.05.
-
-#### aDNA-Specific Caveats
-
-- **Horn-Morisita vs Bray-Curtis**: In a 2025 ISME Communications benchmark of 464 metric/ordination combinations on sedaDNA, Bray-Curtis was never among the best performers. Horn-Morisita is more robust to unequal sequencing depth and preservation heterogeneity. Always use sedaDNA mode (default) for ancient samples.
-- **Chao1 ⚠**: Singletons in aDNA are often false positives (random alignments, contaminants) rather than genuinely rare taxa. Chao1 systematically over-estimates richness. Prefer Shannon H′, ACE, or Observed richness.
-- **PERMANOVA + betadisper**: Both should always be reported together. A significant PERMANOVA with a significant betadisper means you cannot distinguish centroid from spread differences.
-- **Scope matters**: Use "Supported (Tier 1–3)" authentication filter (default) for community analysis — it excludes low-confidence assignments that inflate apparent diversity.
-
 ### Export theme (white by default)
 
-Every exported figure (analysis charts, community plots, damage panel, tree, coverage, Krona, benchmark dashboard,
+Every exported figure (analysis charts, damage panel, tree, coverage, Krona, benchmark dashboard,
 damage-plots PDF, HTML report) is written on a **white page with dark ink**; tier-coloured labels keep their hue but are
-darkened for legibility. A dark (navy) export is an explicit option: the "Export: Light / Dark" combo in the chart and
-community export bars, the checkbox in the main Export menu, the "Export theme" row of Pub Export (all share the saved
+darkened for legibility. A dark (navy) export is an explicit option: the "Export: Light / Dark" combo in the chart
+export bar, the checkbox in the main Export menu, the "Export theme" row of Pub Export (all share the saved
 setting `export/theme`), or `--export-theme dark` on `fillet plot` and `fillet classify`. The on-screen theme is not
 affected, and the GUI stays legible under the Light themes.
 
@@ -2875,7 +2730,7 @@ Results update the `.fillet` database in place. The GUI shows per-species Bayes 
 
 Builds a weighted list of taxa plausible for a site's geographic region and time period, from two data sources: GBIF (global modern human- and machine-observation records, queried live via a sibling tool called FlyGuide when it's available and the network is reachable) and Fillet's own **bundled offline Quaternary palaeo database** (~2.6 million years ago to present; PBDB, Neotoma, PHYLACINE, MEGA14C and others, judged point by point, §13.2.9), which works with no network access at all. The TSV output is then passed to `fillet classify`/`fillet batch`/`fillet metagenome --regional-taxa` to apply a soft ecological/regional prior during RELIC-LCA classification.
 
-**What this is for**: real reference databases have real biases — a species with excellent, complete reference genomes can out-score a true, less-well-referenced relative purely on alignment quality, not biology, and a database can be much better sampled in one part of the world than another. Ecological plausibility scoring gives Fillet an independent line of evidence — "has this organism actually ever been recorded near this site, at roughly this age?" — to catch exactly this kind of case (the canonical examples: an Irish elk called in Mexico when the true source is a different, local cervid; a *Bos* call that's really *Bison*). **It is a soft nudge, never a hard filter** — no taxon is ever removed from output because of this scoring alone, and a genuinely novel finding (a real range extension, or a species turning up somewhere it's never been recorded before) can still win if the rest of the evidence (damage pattern, reference breadth, read support) is strong enough. Confirmed taxa get a green leaf badge in the GUI; taxa caught by the (experimental, off-by-default) implausibility gates get a red-globe badge and a full record in the **Plausibility Audit** tab (§13.2.5) explaining exactly why.
+**What this is for**: real reference databases have real biases — a species with excellent, complete reference genomes can out-score a true, less-well-referenced relative purely on alignment quality, not biology, and a database can be much better sampled in one part of the world than another. Ecological plausibility scoring gives Fillet an independent line of evidence — "has this organism actually ever been recorded near this site, at roughly this age?" — to catch exactly this kind of case (the canonical examples: an Irish elk called in Mexico when the true source is a different, local cervid; a *Bos* call that's really *Bison*). **It is a soft nudge, never a hard filter** — no taxon is ever removed from output because of this scoring alone, and a genuinely novel finding (a real range extension, or a species turning up somewhere it's never been recorded before) can still win if the rest of the evidence (damage pattern, reference breadth, read support) is strong enough. Taxa on the regional list (or with a fossil record) get a teal ecological-context badge in the strip beside the node in the GUI; taxa caught by the (experimental, off-by-default) implausibility gates get a hollow orange warning ring there and a full record in the **Plausibility Audit** tab (§13.2.5) explaining exactly why.
 
 #### 13.2.1 Step 1 — Tell Fillet where the sample came from
 
@@ -2912,7 +2767,7 @@ If none of the presets fit, use `--radius-km` for exact control (e.g. `--radius-
 For reproducing a specific published study area, or any case where you already know the exact search extent you want, `--bbox` is the alternative to `--point` if you would rather specify the search extent directly:
 
 ```bash
-fillet plausibility --bbox -130,48,-120,55 --age-years 14000 --out plausibility/site_taxa.tsv
+fillet plausibility --bbox=-130,48,-120,55 --age-years 14000 --out plausibility/site_taxa.tsv
     # WGS84: minLon,minLat,maxLon,maxLat
 ```
 
@@ -3220,34 +3075,7 @@ The GUI's "Open compressed database" menu item decompresses to a temporary direc
 
 ---
 
-### 13.6 Community Analysis GUI workspace
-
-> **Detached for v1.** Hidden until tested and verified; code retained, to be re-enabled later (developers: `FILLET_ENABLE_COMMUNITY=1`).
-
-The **Analysis → Community Analysis** tab provides a full community ecology workspace for multi-sample `.fltcomp` databases. It is designed for sedaDNA time-series and spatial transects where samples span a temporal or environmental gradient.
-
-**Available analyses**:
-
-| Feature | Description |
-|---------|-------------|
-| Horn-Morisita dissimilarity | Default distance metric; robust to unequal sequencing depth and zero-inflation |
-| PCoA / NMDS / PCA | Ordination with group ellipses and convex hulls |
-| Alpha diversity | Shannon H′, Simpson 1-D, Chao1, Pielou J′, Fisher α, Good's coverage |
-| PERMANOVA / ANOSIM / betadisper | Significance tests for group separation and homogeneity |
-| SIMPER | Taxa driving between-group compositional differences |
-| Envfit | Environmental vector overlays on ordination (age, depth, isotope values, etc.) |
-| Biplot | Taxa as vectors in ordination space |
-
-**Scope controls**: Set the taxonomic rank (e.g. genus, family), kingdom filter, and minimum composite authenticity threshold before running — this is important for aDNA data where low-confidence assignments should be excluded from community analysis to avoid inflating apparent diversity.
-
-The Horn-Morisita coefficient is the recommended default for ancient sedaDNA because it:
-1. Is unaffected by differences in total read count between samples (automatically accounts for sequencing depth variation)
-2. Down-weights shared rare taxa, which are disproportionately affected by stochastic classification noise in low-read-count samples
-3. Is mathematically equivalent to the Morisita-Horn index used in paleoecology literature
-
----
-
-### 13.7 `fillet bait-eval` — Hybridization-capture bait panel evaluation
+### 13.6 `fillet bait-eval` — Hybridization-capture bait panel evaluation
 
 Evaluates a FlyForge-designed bare-bait FASTA (the tiled probe sequences themselves, without T7/amplification-primer sites) for on/off-target hybridization-capture competition, by running every bait through the same three-stage shape every real `fillet batch`/`fillet metagenome` sample goes through — Kraken[Uniq] screening → subset LAST database → `lastal` alignment → RELIC-LCA — pointed at the full NT database rather than a curated small reference.
 
@@ -3497,9 +3325,9 @@ The classification defaults were set by iterative end-to-end testing on simulate
 
 **Windows-gate safeguard search.** Judging every windows-capped row by the composite gate cut FP reads but also deleted correct family and order rows (for example Poaceae, Asteraceae, Carnivora). Several safeguards were tried: a rank floor, protection of rows with live descendants, a read-count floor, a borderline-composite band, requiring both composite components to be low, and a conflicted-read fraction. Only the rule "judge a capped row if it is an unranked clade or holds under 0.1% of the sample's classified reads" kept about two thirds of the FP reduction while losing no correct named-rank rows; it removes 13 correct unranked clades (for example asterids, rosids, Spermatophyta), leaving about 7.9k correct reads one rank shallower. The windows cap itself is incidental on broad nodes (windows per reference is about 1.0 by construction); what removes those rows is the v1 composite on internal nodes.
 
-**Effect of the shipped assignment defaults (simulated regions: Patagonia / Ontario / Yukon / WEurope).** "Default scoring settings" means the values shipped in `default_config.toml` and the code defaults. The measurements below were made with the "benchmark configuration", which is now exactly the default scoring settings: it includes `composite_version = "hybrid_above_genus"` (thresholds 0.50 internal / 0.35 leaf), `ref_taxid_mode = "max"` and `genus_evidence_alpha = 0.25`, which became defaults after these measurements (see "Benchmark configuration adopted as the default" below). Both the before and after arms used the benchmark configuration; only the package B and windows-gate defaults differ between them. The outside-best-hit floor, which is also a default, was measured afterwards in the same benchmark configuration against these defaults (next subsection), so the default scoring settings now include the floor, while the table below isolates the first two sets of changes.
+**Effect of the shipped assignment defaults (simulated regions: Patagonia / Ontario / Yukon / Western Europe).** "Default scoring settings" means the values shipped in `default_config.toml` and the code defaults. The measurements below were made with the "benchmark configuration", which is now exactly the default scoring settings: it includes `composite_version = "hybrid_above_genus"` (thresholds 0.50 internal / 0.35 leaf), `ref_taxid_mode = "max"` and `genus_evidence_alpha = 0.25`, which became defaults after these measurements (see "Benchmark configuration adopted as the default" below). Both the before and after arms used the benchmark configuration; only the package B and windows-gate defaults differ between them. The outside-best-hit floor, which is also a default, was measured afterwards in the same benchmark configuration against these defaults (next subsection), so the default scoring settings now include the floor, while the table below isolates the first two sets of changes.
 
-| Measure | Patagonia | Ontario | Yukon | WEurope |
+| Measure | Patagonia | Ontario | Yukon | Western Europe |
 |---|---|---|---|---|
 | FP % of all reads, before | 0.878 | 0.116 | 0.498 | 0.356 |
 | FP % of all reads, after | 0.776 | 0.083 | 0.388 | 0.280 |
@@ -3511,9 +3339,9 @@ The classification defaults were set by iterative end-to-end testing on simulate
 
 Mean lineage divergence was slightly lower in all four regions (0.01063 to 0.01052, 0.00974 to 0.00939, 0.00915 to 0.00905, 0.00864 to 0.00856). To switch these rules off, set `assignment_package_b = false` under `[assignment]`, `windows_capped_composite_gate = false` under `[summary]`, and `cross_clade_tie_broad_unclassified = false` under `[assignment]` (the latter was also flipped to true in the same release), and additionally `outside_best_hit_floor = false` under `[assignment]` to switch off the floor described next.
 
-**Outside-best-hit floor (default on, margin 5.0).** A confident call can rest on the summed weight of several slightly weaker hits while the single strongest raw alignment points to a different lineage; when the floor is off about one in six confident FPs have this shape. The floor raises such a call to the order-independent LCA of the called node and every tied best outside hit (a root- or domain-level LCA becomes unclassified, `lca_too_broad`). It was first screened on 1/8-read slices (margin 0: FP reads 3525 to 2484 Patagonia, 449 to 304 Ontario, 1513 to 897 Yukon, 1375 to 788 WEurope, no correct read becoming FP, but 85 / 197 / 491 / 456 exact species calls lost; margin 5.0 kept about 40-60% of that gain with about no TP_exact loss). It was then run end to end on all four regions through the real `fillet classify` command, in the benchmark configuration, with three arms differing only in the floor setting: floor off (the previous defaults, "Vfinal"), floor on with margin 0.0 ("C16a") and floor on with margin 5.0 ("C16b", the shipped default). Margin 5.0 was chosen over margin 0.0 because it avoids the large TP_exact loss of margin 0 while keeping a substantial share of the FP cut; only these two margins were run end to end.
+**Outside-best-hit floor (default on, margin 5.0).** A confident call can rest on the summed weight of several slightly weaker hits while the single strongest raw alignment points to a different lineage; when the floor is off about one in six confident FPs have this shape. The floor raises such a call to the order-independent LCA of the called node and every tied best outside hit (a root- or domain-level LCA becomes unclassified, `lca_too_broad`). It was first screened on 1/8-read slices (margin 0: FP reads 3525 to 2484 Patagonia, 449 to 304 Ontario, 1513 to 897 Yukon, 1375 to 788 Western Europe, no correct read becoming FP, but 85 / 197 / 491 / 456 exact species calls lost; margin 5.0 kept about 40-60% of that gain with about no TP_exact loss). It was then run end to end on all four regions through the real `fillet classify` command, in the benchmark configuration, with three arms differing only in the floor setting: floor off (the previous defaults, "Vfinal"), floor on with margin 0.0 ("C16a") and floor on with margin 5.0 ("C16b", the shipped default). Margin 5.0 was chosen over margin 0.0 because it avoids the large TP_exact loss of margin 0 while keeping a substantial share of the FP cut; only these two margins were run end to end.
 
-| Measure (floor off, margin 5.0, margin 0.0) | Patagonia | Ontario | Yukon | WEurope |
+| Measure (floor off, margin 5.0, margin 0.0) | Patagonia | Ontario | Yukon | Western Europe |
 |---|---|---|---|---|
 | FP % of all reads, floor off | 0.776 | 0.083 | 0.388 | 0.280 |
 | FP % of all reads, margin 5.0 (default) | 0.539 | 0.075 | 0.335 | 0.151 |
@@ -3553,7 +3381,7 @@ ref_taxid_mode = "sum"
 
 What the shipped defaults do: the composite gate still judges every row by the v1 score (0.20), and additionally removes rows above genus rank whose `composite_authenticity_v2` is below 0.50, or below 0.35 if the row is the last surviving row of its lineage; species and genus rows are never judged by v2, and a removal that would leave reads without a surviving ancestor row is cancelled. `--min-composite-authenticity 0` therefore does not switch the gate off on its own; add `--min-composite-authenticity-v2 0` or `--composite-version 1`. On the read-scoring side, `ref_taxid_mode = "max"` picks the cross-clade reference by the single best hit instead of the summed hit score, for every kingdom; `genus_evidence_alpha = 0.25` and `isolated_penalty_mode = "quality"` act only on animal taxa (`genus_evidence_kingdoms = ["animals"]`), so plant, fungal, bacterial and other taxa are scored as before by those two rules. The four validation regions contain animal, plant, fungal and bacterial taxa, and the kingdom scope above is the one that was validated; extending the two animal-only rules to other kingdoms has not been tested.
 
-Evidence (simulated data only): every end-to-end figure in this section, including the current FP rates of 0.539 / 0.075 / 0.335 / 0.151% of all reads (Patagonia / Ontario / Yukon / WEurope), was measured with these settings. Re-gating the same simulated runs offline (an earlier code version, all other settings equal), the v1-only gate at 0.20 left 18,671 / 1,354 / 4,873 / 4,282 FP reads, against 7,202 / 1,004 / 4,815 / 3,276 with the `hybrid_above_genus` gate at 0.50 / 0.35; exact species calls are unaffected by construction. The three read-scoring keys were adopted together with the gate as one validated configuration and were not re-measured one by one against their previous values on the current code. As a check, the real `fillet classify` command run with an empty configuration file reproduced the benchmark-configuration run read for read on Patagonia (0 of 820,123 reads changed); on Ontario the only differences against the earlier reference run came from the outside-best-hit floor's tie-order fix made after that run (1 of 866,029 graded reads changed its call; FP reads, exact true positives and mean TAS identical).
+Evidence (simulated data only): every end-to-end figure in this section, including the current FP rates of 0.539 / 0.075 / 0.335 / 0.151% of all reads (Patagonia / Ontario / Yukon / Western Europe), was measured with these settings. Re-gating the same simulated runs offline (an earlier code version, all other settings equal), the v1-only gate at 0.20 left 18,671 / 1,354 / 4,873 / 4,282 FP reads, against 7,202 / 1,004 / 4,815 / 3,276 with the `hybrid_above_genus` gate at 0.50 / 0.35; exact species calls are unaffected by construction. The three read-scoring keys were adopted together with the gate as one validated configuration and were not re-measured one by one against their previous values on the current code. As a check, the real `fillet classify` command run with an empty configuration file reproduced the benchmark-configuration run read for read on Patagonia (0 of 820,123 reads changed); on Ontario the only differences against the earlier reference run came from the outside-best-hit floor's tie-order fix made after that run (1 of 866,029 graded reads changed its call; FP reads, exact true positives and mean TAS identical).
 
 **Settings examined and left unchanged (local optima).** In each case the tested alternatives gave no net improvement on the four regions, so the shipped value stands:
 
@@ -3583,11 +3411,11 @@ Evidence (simulated data only): every end-to-end figure in this section, includi
 | Per-sample export layout | Concurrent samples could lose or corrupt rows in shared run-wide files; per-sample folders with atomic rebuilds remove that failure mode. This is a correctness change, not a scoring one. |
 | Worst-wins cross-sample evidence tier | A taxon flagged in any sample should not display another sample's better tier; the displayed tier now follows the worst sample, like `confidence_tier`. Correctness/safety choice, not a measured scoring effect. |
 
-**Opt-in and non-default settings.** All numbers are from simulated data (Patagonia / Ontario / Yukon / WEurope) unless stated; none has been validated on real, non-simulated libraries.
+**Opt-in and non-default settings.** All numbers are from simulated data (Patagonia / Ontario / Yukon / Western Europe) unless stated; none has been validated on real, non-simulated libraries.
 
 | Setting | Default | What it does | Tested effect | Recommendation | Risk |
 |---|---|---|---|---|---|
-| `unconfigured_rank_entropy_ceiling` (rule b) | false | Unconfigured named ranks at or below order take the nearest coarser entropy ceiling, so the pull-up can climb from them. | WEurope: FP 3278 to about 1817 (-1,461; 28 correct reads become FP) but mean TAS about -0.02. Patagonia: FP 7196 to 6667 (-529) but 1,744 correct reads become FP (thin-reference plant reads landing on Gunneridae instead of Euphyllophyta via the composite gate). | Not recommended. | Region-dependent; thin-reference regression. |
+| `unconfigured_rank_entropy_ceiling` (rule b) | false | Unconfigured named ranks at or below order take the nearest coarser entropy ceiling, so the pull-up can climb from them. | Western Europe: FP 3278 to about 1817 (-1,461; 28 correct reads become FP) but mean TAS about -0.02. Patagonia: FP 7196 to 6667 (-529) but 1,744 correct reads become FP (thin-reference plant reads landing on Gunneridae instead of Euphyllophyta via the composite gate). | Not recommended. | Region-dependent; thin-reference regression. |
 | `entropy_ceiling_ladder_cap_at_order` | false | Restricts (b): pull-ups it starts stop at order. | Keeps about 91-92% of (b)'s FP cut on slices but did not remove the Patagonia end-to-end regression. | Not recommended as a fix for (b). | Same as (b). |
 | `entropy_pullup_cap_at_lca` (rule d) | false | Never lets the pull-up climb above the candidates' own LCA. | Adds FP reads: +30 / +5 / +75 / +73 on 1/8 read slices (+1% / +1% / +6% / +8%), all correct reads becoming FP; keeps about 1.7k / 3.7k / 16k / 29k correct reads at deeper ranks per slice. | Only if rank depth matters more than FP rate. | Adds FPs when the true taxon is absent from the references. |
 | `entropy_pullup_skip_single_genus_named_only = false` | true (with the package) | Applies the single-genus skip to unranked-clade calls too. | More TAS and recall (the restriction keeps about 84% of the TAS gain on a Patagonia slice) but +1% to +9% mean lineage divergence (Patagonia 0.01155 without the restriction vs 0.01052 with it), mostly reads left on unranked clades. | Leave on. | Higher divergence. |
@@ -3597,7 +3425,7 @@ Evidence (simulated data only): every end-to-end figure in this section, includi
 | `windows_capped_composite_unranked`, `windows_capped_composite_min_support_fraction` | true, 0.001 | Select which capped rows are judged (unranked clades; rows under 0.1% of classified reads). | Shipped values were the only tested combination with no correct named-rank row lost; not swept further. | Leave. | Larger fractions judge more rows and lose more correct internal rows. |
 | `composite_damage_weight_fungi` | 1.0 | Weight of the damage term for the fungi/eukaryota bucket (includes protists). | Lowering it raises the v1 composite by about 0.105 x (breadth - damage), so such taxa pass the 0.20 gate more easily (+0.002 to +0.081 on a realistic fungal row). | Leave at 1.0; earlier advice to use 0.3 was inverted. | FP-permissive; not validated. |
 | `ancient_damage_threshold` | 0.05 | Mean damage score above which `damage_mode = "auto"` treats a sample as ancient. | Under the default whole-read alignment (`lastal -T 1`) a damaged full Yukon library measured a mean of 0.0665, above 0.05, so `auto` selects ancient; undamaged/control libraries stay far below it. Under local alignment (`--no-last-whole-read`) the same library measured 0.0136 and aligned-only simulated libraries 0.0015-0.0018 undamaged and 0.015-0.045 damaged, so 0.05 never selected ancient there; 0.005 was the data-supported cut for that mode, and switching the damage-aware branches on was FP-neutral (about 5 extra wrong calls on 513k reads). | Keep 0.05 for default whole-read runs. Consider 0.005 only with `--no-last-whole-read`; re-derive if damage recovery is on. | Damage-aware scoring changes calls slightly. |
-| `outside_best_hit_floor = false` | true | Disables the outside-best-hit floor: the call is no longer raised to the LCA with the best raw hit's taxon when that hit lies outside the called lineage. | Restores the previous defaults: FP % of all reads rises from .539 / .075 / .335 / .151 to .776 / .083 / .388 / .280 (Patagonia / Ontario / Yukon / WEurope); 73 / 74 / 91 / 59 exact species calls are kept. | Leave on. | Off keeps those confident FPs. |
+| `outside_best_hit_floor = false` | true | Disables the outside-best-hit floor: the call is no longer raised to the LCA with the best raw hit's taxon when that hit lies outside the called lineage. | Restores the previous defaults: FP % of all reads rises from .539 / .075 / .335 / .151 to .776 / .083 / .388 / .280 (Patagonia / Ontario / Yukon / Western Europe); 73 / 74 / 91 / 59 exact species calls are kept. | Leave on. | Off keeps those confident FPs. |
 | `outside_best_hit_floor_min_score_margin = 0.0` | 5.0 | Margin 0 raises the call whenever the outside hit ties or beats the best inside hit. | FP change vs floor off -50% / -21% / -34% / -53% (FP % of all reads .388 / .066 / .257 / .133) but TP_exact lost 1,249 / 1,629 / 4,173 / 4,461; correct reads becoming FP 1 / 25 / 1 / 26; mean TAS .9171 / .9083 / .8830 / .8795. | Only if fewer false positives matter more than exact species calls. | Loses many exact species calls where the true best hit sits just outside the called lineage; values between 0 and 5 and above 5 were not swept. |
 | `blank_rate_ratio_reject` | 3.0 (active only with negative controls) | Flagging (tier 6; tier 0 under c5/legacy) when the taxon's per-library-read rate in the pooled blanks is at least this multiple of its rate in the sample; 0 disables. | Not calibrated: no validation run has blanks. On a Patagonia probe with 5% of reads relabelled as blanks and observed depths, 30 rows were flagged by ratio (none by count); with supplied depths of 20M vs 200k reads (a 5x per-read enrichment), 568 rows were rejected (both counts before the minimum-blank-reads guard). | Leave at 3.0 when blanks are supplied; treat as a heuristic and review rejected rows. | Can reject real taxa that are genuinely enriched in a shallow blank by chance. |
 | `blank_rate_ratio_min_blank_reads` | 3.0 | The ratio rule applies only when the taxon's pooled blank weighted reads are at least this; 0 disables the guard. | Raising the guard from nothing to 3.0 cut the observed-depth probe from 30 to 5 rejected rows, and the supplied-depth probe from 568 to 379. | Leave at 3.0. | Same as above; not calibrated. |
@@ -3639,7 +3467,7 @@ The following are documented behaviours that were reviewed and deliberately kept
 
 **aDNA** — Ancient DNA; DNA recovered from specimens that died more than approximately 100 years ago. Characterised by deamination damage and short fragment lengths.
 
-**Evidence tier** (column `authenticity_tier`) — Fillet's yes/no tally of evidence lines (Tier 1 ★ strongest to Tier 5 ○, Tier 6 ✕ flagged; "n/N evidence lines", provisional scheme c6; Tier 0 = flagged in c5/legacy files) indicating how many of the assessable support lines a detected taxon meets. It is not an authenticity verdict: see the spider chart's A (authenticity) and C (classification quality).
+**Evidence tier** (column `authenticity_tier`) — Fillet's yes/no tally of evidence lines (Tier 1 (hexagon) strongest to Tier 5 (triangle), Tier 6 (X) flagged; "n/N evidence lines", provisional scheme c6; Tier 0 = flagged in c5/legacy files) indicating how many of the assessable support lines a detected taxon meets. It is not an authenticity verdict: see the spider chart's A (authenticity) and C (classification quality).
 
 **Bitscore** — A normalised alignment score in bits; each extra bit halves the chance that a match this good arises at random. Higher means a stronger alignment.
 
@@ -3762,3 +3590,98 @@ The following are documented behaviours that were reviewed and deliberately kept
 *This manual documents Fillet v1.1.0. The algorithmic descriptions in Sections 7–9 describe the core classification logic, which is stable across versions.*
 
 *For the latest changes, see `CHANGELOG.md` in the repository. For questions and bug reports, open an issue at the TackleBox GitHub repository or use `Help → Report a Bug` in the GUI.*
+
+---
+
+## Appendix A. Benchmark Calibration of the Evidence Tiers
+
+The benchmark libraries are defined in Appendix C. All numbers are from simulated data.
+
+**What to expect (c6, measured on the simulated benchmark libraries).** In the final gated outputs of the nine earlier simulated benchmark libraries (694 reported taxa), **T1 holds about a third of the taxa (235, 33.9%) and 46.5% of the direct reads**, T2 holds 147 taxa (21.2%; 22.7% of the direct reads) and T3 holds 308 (44.4%; 30.8%); T1 and T2 together are 382 taxa (55.0%) and 69.2% of the direct reads. Over all twelve final libraries (1,023 taxa; the nine plus Yukon_up_bac_euk_damage, New Zealand and East Africa) T1 holds 361 taxa (35.3%; 50.5% of the direct reads), T2 190 (18.6%; 17.2%) and T3 467 (45.6%; 32.2%). The shares depend on the data and the thresholds; they are not a fixed property. None reach T1 in undamaged libraries (they are capped at T2 by design). Of the 242 exact-species true positives in these libraries, 161 (66.5%) are in T1, 54 (22.3%) in T2 and 26 (10.7%) in T3 (one more in T4). The true positives that sit lower are mostly nodes above species or species named from a close relative (no Identity line, or low Identity, and often Coverage or Robustness unmet), and exact-species taxa with a weak Coverage or Posterior line. **A stacking warning (a stacked-locus or high-SES warning) never gives T1. At species rank and below it also excludes T2 (T3 at best); above species rank (genus, family, order, class, nodes without a resolved rank) it is allowed in T2 when it is the taxon's only shortfall** (in the twelve libraries this moved 117 true higher-rank taxa, all near-correct calls, from T3 to T2 and changed no T1 taxon; 17 more warned higher-rank taxa stay in T3 because their displayed Coverage after the stacking penalty is below 0.25). Use C, A, plausibility and the blanks to rank taxa; use the tier as a quick tally and to spot the taxa with weak support. For a merged multi-sample node the tier shown is the worst across samples and n/N comes from that same sample.
+
+**Observed precision per tier (simulated benchmark, default thresholds, final gated outputs).** Tiers describe called taxa after the classifier's gates; lower tiers (T3-T5) are not an FP-free guarantee. Taxa are classed by the composition of their scored reads (false positive = false-positive reads outnumber true and near-true reads); only taxa with direct reads and scored reads are counted. The table gives the nine earlier libraries (694 taxa), the libraries used to calibrate the tier thresholds: Yukon (six libraries), Patagonia, Ontario and Western Europe. The twelve-library totals (the nine plus Yukon_up_bac_euk_damage, New Zealand and East Africa) follow it.
+
+| Tier | Taxa (share) | Share of direct reads | Exact-species / near true positives | False-positive taxa | FP read share within the tier |
+|---|---|---|---|---|---|
+| T1 | 235 (33.9%) | 46.5% | 161 / 74 | 0 | 0.005% |
+| T2 | 147 (21.2%) | 22.7% | 54 / 93 | 0 | 0.028% |
+| T3 | 308 (44.4%) | 30.8% | 26 / 281 | 1 (0.32%) | 0.130% |
+| T4 | 4 (0.6%) | 0.0% | 1 / 3 | 0 | 1.06% (11 reads) |
+| T5 | 0 | | | | |
+| T6 | 0 | | | | |
+
+All twelve final libraries (1,023 taxa):
+
+| Tier | Taxa (share) | Share of direct reads | Exact-species / near true positives | False-positive taxa | FP read share within the tier |
+|---|---|---|---|---|---|
+| T1 | 361 (35.3%) | 50.5% | 251 / 109 | 1 (0.28%) | 0.007% |
+| T2 | 190 (18.6%) | 17.2% | 57 / 133 | 0 | 0.040% |
+| T3 | 467 (45.6%) | 32.2% | 35 / 429 | 3 (0.64%) | 0.374% |
+| T4 | 5 (0.5%) | 0.0% | 2 / 3 | 0 | 0.80% (11 reads) |
+| T5, T6 | 0 | | | | |
+
+The false-positive taxa: one in T1 (East Africa, Elephas maximus, called from reads of the true species Loxodonta africana; a sister species in the same family; 121 of its 143 direct reads were false-positive reads, 0.029% of the T1 scored reads of that library; all six assessable evidence lines met) and three in T3 (New Zealand, Emeus and Emeus crassus, called from reads of the little bush moa Anomalopteryx didiformis, a confamilial genus, Posterior and Robustness unmet; Patagonia, a species-rank Camelidae sp. node with a weak Posterior and Robustness).
+
+Across the twelve libraries 1 of 361 T1 taxa was a false positive (0 of 190 in T2, 3 of 467 in T3). **A tier cannot catch a call to a near-identical sister species:** reads of one species can be explained about equally well by a close relative in the reference, and then every evidence line (damage, coverage, reads, posterior, robustness, identity) can be met for the wrong species, as for Elephas maximus. T1 therefore means "strongly supported", not a guarantee. In-sample and out-of-sample: the nine libraries used to calibrate the tier thresholds and the classifier defaults gave 0 of 235 T1, 0 of 147 T2 and 1 of 308 T3 false-positive taxa, an in-sample observation. New Zealand and East Africa were not used for any tuning, so they are an out-of-sample check of the tier calibration: T1 had 0 of 40 false-positive taxa in New Zealand and 1 of 48 in East Africa (the Elephas case), T2 0 of 31, and T3 2 of 91 (both New Zealand, Emeus taxa). The plain wording (T1 "strongly supported", T2 "very likely", T3 "likely", T4 "potentially", T5 "possibly, interpret cautiously") follows the observed ordering; T3-T5 are not an FP-free guarantee either. T6 was empty in these libraries (no blank control, no contaminant list).
+
+## Appendix B. Older Tier Schemes (Files From Earlier Versions)
+
+Files made by earlier versions record the scheme they used, and the GUI quotes it.
+
+#### Scheme c5 (previous default; T0-T5)
+
+The c5 scheme uses the lines below (a separate "stacking" line instead of folding it into Coverage, a combined "support" bonus line, no Robustness or Identity lines) and a T1 of at least `c5_min_lines_for_t1` (3) lines. Only the lines that *can be assessed* for the taxon count:
+
+1. **Damage** - met when the taxon shows damage above the background (the per-taxon damage test of the A score); unmet when it is clearly less damaged than the rest of a damaged library; not assessed when the evidence is inconclusive, mixed, unmeasurable, or the library is undamaged or UDG-treated.
+2. **Coverage** - the Coverage spoke value is at least `c5_min_coverage` (0.40); not assessed when the file has no coordinate evidence for the taxon.
+3. **Posterior** - mean posterior at least `c5_min_posterior` (0.90).
+4. **Direct reads** - at least `c5_min_direct_reads` (50) reads assigned directly to the taxon itself (not the cumulative reads of its descendants that the Reads *spoke* uses).
+5. **Blank control** - only when the run has a blank control: blank fraction at most `c5_max_blank_fraction` (0.10) and no blank veto on A.
+6. **Support** - bonus line: met when the regional, pollen or fossil table supports the taxon; otherwise not assessed.
+7. **Stacking** - present only when a stacking warning fired, as one extra unmet line.
+
+With *m* lines met and *u* unmet among the assessable ones: **T1** u = 0 and at least `c5_min_lines_for_t1` (3) lines; **T2** u = 1 and m >= 2; **T3** u = 2 and m >= 1; **T4** m >= 1; **T5** none met. **T0** is decided first and is unchanged: user-marked contaminant, blank fraction above 0.5, or a blank rate ratio at or above `blank_rate_ratio_reject` with at least `blank_rate_ratio_min_blank_reads` blank reads.
+
+Scheme c5 meanings (older files; flagged is tier 0): T1 every assessable line met (at least 3 lines); T2 one line unmet and at least two met; T3 two lines unmet and at least one met; T4 at least one met; T5 none met; **T0** flagged.
+
+**Legacy scheme (`tier_scheme = "legacy"`, and files from older versions).** The older tier counts up to seven yes/no lines, is blind to Coverage and read counts, and shows "n/7":
+
+**The seven evidence lines of the legacy scheme:**
+
+1. **Damage** — a mean terminal damage score (C-to-T at the 5′ end and G-to-A at the 3′ end, see Section 9.8) of at least 0.02 (the threshold is configurable). An elevated rate is consistent with ancient DNA.
+2. **Breadth** — at least 5% of the reference covered; reads are not all stacked on one locus.
+3. **Posterior** — the taxon's reads average a posterior of at least 0.75. Confident assignments for the reads of this taxon.
+4. **Blank control** — at most 10% of its reads in the extraction blanks (only when blanks are in the batch). Not predominantly found in extraction blanks.
+5. **Ecological support** — taxon is expected in the geographic region of the sample according to the regional-taxa (plausibility) table, at "nearby" tier or better (Section 13.2.3). Only a row for the taxon itself or an ancestor up to genus counts.
+6. **Palynological support** — taxon matches pollen records from the same stratigraphic context.
+7. **Fossil support** — taxon has known fossil occurrences compatible with the sample's age and location (see Section 9.4).
+
+**Tier assignment logic** (in `summarize_assignments()`):
+
+```python
+# n = number of evidence lines satisfied
+# has_stacking_warning = a stacked_locus_warning or high_ses_warning flag is present
+# (single-locus / conserved-region stacking signature) -- reused from the flags
+# already computed earlier in the same function, not recomputed here.
+if flagged:                                                             t = 0  # X Flagged/contaminant
+elif n >= 4 and damage >= damage_tier1(0.05) and not has_stacking_warning: t = 1  # hexagon Tier 1 — highly supported
+elif n >= 3 and damage >= damage_tier2(0.02):                           t = 2  # pentagon Tier 2 — well supported
+elif n >= 2:                                                            t = 3  # square Tier 3 — moderate support
+elif n == 1:                                                            t = 4  # diamond Tier 4 — weak support
+else:                                                                   t = 5  # triangle Tier 5 — present only
+```
+
+Tier 1 also requires that the taxon's reads are not piled up on a single locus (no stacking warning); a stacked taxon can reach Tier 2 at most.
+
+| Tier | Badge | Meaning | Typical interpretation |
+|---|---|---|---|
+| 1 | hexagon | ≥ 4 evidence lines + tier1 damage proxy (mean per-read damage score ≥ 0.05) + no stacking-locus warning | Most lines met; check C and A before treating it as ancient |
+| 2 | pentagon | ≥ 3 evidence lines + tier2 damage proxy (≥ 0.02) | Well supported by the line count; check C and A |
+| 3 | square | ≥ 2 evidence lines | Some support; treat cautiously |
+| 4 | diamond | one evidence line only | Little support (this does not mean the taxon is modern) |
+| 5 | triangle | 0 evidence lines | Detected but no line met |
+| 0 | X | Flagged (blank fraction >50%, blank rate ratio at or above `blank_rate_ratio_reject` with at least `blank_rate_ratio_min_blank_reads` blank reads, or marked as contaminant) | Likely reagent contaminant |
+
+## Appendix C. Benchmark Scenarios
+
+The benchmark scenarios are twelve gargammel-simulated ancient metagenomes modelled on six regions: Yukon (seven libraries, including `Yukon_up_bac_euk_damage`, the most complex, with bacteria, eukaryotes and ancient damage), Patagonia, Ontario, Western Europe, New Zealand and East Africa. Nine of them (Yukon, Patagonia, Ontario and Western Europe) were used for calibration; two (New Zealand and East Africa) were held out and never used for tuning. Every simulated read has known source taxa, so calls can be scored exactly. Tables in this manual that name a region refer to these libraries.

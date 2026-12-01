@@ -118,6 +118,45 @@ def test_default_info_text(cat, state):
     assert rows.default_info(rec_of(cat, "threads"), None).text == "default: not set"
 
 
+def test_hint_text_unchanged_changed_automatic_and_missing(cat, state):
+    defaults = state.defaults()
+    kmers = rec_of(cat, "min-kraken-unique-kmers")
+    assert rows.hint_text(kmers, defaults["min-kraken-unique-kmers"]) == "default"
+    assert rows.hint_text(kmers, defaults["min-kraken-unique-kmers"], True) == "default 50"
+    threads = rec_of(cat, "threads")
+    assert rows.hint_text(threads, defaults["threads"]) == "default: automatic"
+    assert rows.hint_text(threads, defaults["threads"], True) == "default: automatic"
+    assert rows.hint_text(threads, defaults["threads"], automatic_text="the file Fillet supplies") == \
+        "default: the file Fillet supplies"
+    assert rows.hint_text(threads, None) == "default: not set"
+    # the source of the default never appears in the hint (it is in default_info and the ? card)
+    for rec in cat.records:
+        if rec.scope == "sample" or rec.id not in defaults:
+            continue
+        for changed in (False, True):
+            text = rows.hint_text(rec, defaults[rec.id], changed)
+            assert text.startswith("default") and "(built in)" not in text and "shipped configuration" not in text, rec.id
+
+
+def test_hint_text_truncates_a_long_default(cat, state):
+    rec = rec_of(cat, "plausible-taxon")
+    default = rows.Default(value=["x" * 80], source="argparse", note="")
+    text = rows.hint_text(rec, default, True)
+    assert text.endswith("...") and len(text) <= len("default ") + rows.MAX_DEFAULT_CHARS
+
+
+def test_status_suffix_is_silent_for_validated_defaults(cat):
+    seen = {}
+    for rec in cat.records:
+        seen.setdefault(rec.status, rows.status_suffix(rec))
+    assert seen.get("validated-default") == ""
+    for status, word in (("opt-in", "opt-in"), ("provisional", "provisional"), ("experimental", "experimental"),
+                         ("unwired", "not wired")):
+        if status in seen:
+            assert seen[status] == word
+    assert all(isinstance(v, str) for v in seen.values())
+
+
 # ----------------------------------------------------------------------------------------- coercion
 
 def test_coerce_int_float_choice_and_blank(cat):

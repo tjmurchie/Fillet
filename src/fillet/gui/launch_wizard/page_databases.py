@@ -175,7 +175,7 @@ class DatabasesPage(WizardPageBase):
         sbox.setContentsMargins(0, 0, 0, 0)
         sbox.setSpacing(SPACE_S)
         sbox.addWidget(self.screener)
-        self.adv_kraken2 = QCheckBox("Advanced: use Kraken2 instead of KrakenUniq")
+        self.adv_kraken2 = QCheckBox("Use Kraken2 (advanced)")
         self.adv_kraken2.setAccessibleName("Advanced: use Kraken2 instead of KrakenUniq")
         self.adv_kraken2.setToolTip(tooltip_from_parts(
             "Use Kraken2 instead of KrakenUniq",

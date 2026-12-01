@@ -277,7 +277,7 @@ def test_first_key_card_shows_only_the_reference_mode_and_a_consistent_pill(wind
     page = win.pages[KEY_TO_ID["key-decisions"]]
     page.set_state(win.state)
     settle()
-    card = [c for c in page.findChildren(type(page.cards()[0]))][0] if hasattr(page, "cards") else None
+    card = page.card("K1")
     if card is None:
         from fillet.gui.launch_wizard.widgets.key_card import KeyDecisionCard
         card = [c for c in page.findChildren(KeyDecisionCard) if c.decision.id == "K1"][0]

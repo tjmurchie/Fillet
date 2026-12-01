@@ -23,32 +23,61 @@ class Decision:
     link_text: str = ""                      # what the link says
     recommended_note: str = ""               # recommended answer when no option carries it
     fixed_question: str = ""                 # used only when no record carries the question
+    tier: str = "primary"                    # "primary" (always shown), "more" (collapsed group), "elsewhere" (checklist line)
+    also_resets: Tuple[str, ...] = ()        # options that moved to Advanced but are still put back by "Reset all to recommended"
 
 
 DECISIONS: Tuple[Decision, ...] = (
     Decision("K1", editable=("ref-mode",)),
-    Decision("K2", editable=("min-kraken-unique-kmers", "min-kraken-reads", "screener"),
-             link_page="databases", link_text="Set the screening database on Databases"),
-    Decision("K3", editable=("damage-mode", "config.damage.ancient_damage_threshold")),
-    Decision("K4", editable=("min-composite-authenticity", "composite-version", "min-composite-authenticity-v2",
-                             "min-composite-authenticity-v2-leaf", "config.assignment.outside_best_hit_floor",
-                             "config.assignment.outside_best_hit_floor_min_score_margin", "min-direct-reads"),
+    Decision("K2", editable=("min-kraken-unique-kmers", "min-kraken-reads"), tier="more",
+             link_page="databases", link_text="Set the screening database on Databases",
+             also_resets=("screener",)),
+    Decision("K3", editable=("damage-mode",), also_resets=("config.damage.ancient_damage_threshold",)),
+    Decision("K4", editable=("min-composite-authenticity", "composite-version", "min-direct-reads"), tier="more",
+             also_resets=("min-composite-authenticity-v2", "min-composite-authenticity-v2-leaf",
+                          "config.assignment.outside_best_hit_floor",
+                          "config.assignment.outside_best_hit_floor_min_score_margin"),
              recommended_note="Keep every default (the false-positive-first v1 settings)"),
-    Decision("K5", link_page="plausibility", link_text="Set on Plausibility",
+    Decision("K5", tier="elsewhere", link_page="plausibility", link_text="Set on Plausibility",
              recommended_note="Curated regional table when you have one; otherwise per-sample (the default)"),
-    Decision("K6", link_page="samples", link_text="Set on Samples",
+    Decision("K6", tier="elsewhere", link_page="samples", link_text="Set on Samples",
              recommended_note="Include blank controls"),
-    Decision("K7", link_page="samples", link_text="Set on Samples",
+    Decision("K7", tier="elsewhere", link_page="samples", link_text="Set on Samples",
              recommended_note="Fill in platform and UDG treatment for every library"),
-    Decision("K8", editable=("shared-db", "max-seqs-per-taxon"),
+    Decision("K8", editable=("shared-db",), also_resets=("max-seqs-per-taxon",),
              link_page="databases", link_text="Reuse an existing LAST database on Databases"),
-    Decision("K9", editable=("mode",)),
-    Decision("K10", link_page="compute", link_text="Set on Compute",
+    Decision("K9", editable=("mode",), tier="more"),     # W141: demoted (the profile "mixed" currently equals "auto")
+    Decision("K10", tier="elsewhere", link_page="compute", link_text="Set on Compute",
              recommended_note="Automatic threads, one chunk at a time, one EM pass"),
 )
 BY_ID: Dict[str, Decision] = {d.id: d for d in DECISIONS}
 
+CHECKLIST_TITLES: Dict[str, str] = {"K5": "Geography and age", "K6": "Negative controls (blanks)",
+                                    "K7": "Library build (UDG)", "K10": "Computing resources"}
+TIERS = ("primary", "more", "elsewhere")
+
+
+def by_tier(tier: str) -> List[Decision]:
+    return [d for d in DECISIONS if d.tier == tier]
+
+
 PAGE_TITLES: Dict[str, str] = {"databases": "Databases", "plausibility": "Plausibility", "samples": "Samples", "compute": "Compute"}
+
+
+def moved_records(cat: Catalogue, decision: Decision, workflow: str) -> List[Record]:
+    """Records that used to be edited on the card and now live on Advanced (``also_resets``)."""
+    out = []
+    for rid in decision.also_resets:
+        rec = cat.find(rid)
+        if rec is not None and rec.applies_to(workflow):
+            out.append(rec)
+    return out
+
+
+def related_summary(state: WizardState, decision: Decision) -> Tuple[int, int]:
+    """``(settings, changed)`` of the options that moved from the card to Advanced."""
+    recs = moved_records(state.catalogue, decision, state.workflow)
+    return len(recs), sum(1 for r in recs if rows.is_changed(state, r))
 
 
 def tagged_records(cat: Catalogue, decision_id: str) -> List[Record]:
@@ -143,7 +172,7 @@ def recommended_plan(state: WizardState) -> List[PlanItem]:
     plan: List[PlanItem] = []
     seen = set()
     for decision in DECISIONS:
-        for rec in editable_records(cat, decision, state.workflow):
+        for rec in editable_records(cat, decision, state.workflow) + moved_records(cat, decision, state.workflow):
             if rec.id in seen or not rows.is_changed(state, rec):
                 continue
             seen.add(rec.id)
@@ -166,6 +195,26 @@ def apply_plan(state: WizardState, plan: Sequence[PlanItem]) -> int:
             rows.reset_value(state, rec)
             done += 1
     return done
+
+
+# ----------------------------------------------------------------------------------------- checklist
+
+def checklist(state: WizardState, facts: Optional[Dict[str, int]] = None) -> List[Tuple[str, str, str, str]]:
+    """The decisions set on other pages as ``(status, title, current, page)`` lines; status is ``ok`` or ``attention``."""
+    out: List[Tuple[str, str, str, str]] = []
+    cat = state.catalogue
+    for decision in by_tier("elsewhere"):
+        status = "ok"
+        if facts is not None:
+            if decision.id == "K6" and facts.get("controls", 0) == 0:
+                status = "attention"
+            if decision.id == "K7" and facts.get("no_udg", 0) > 0:
+                status = "attention"
+        current = link_summary(decision.id, state, facts)
+        if current.startswith("Current: "):
+            current = current[len("Current: "):]
+        out.append((status, CHECKLIST_TITLES.get(decision.id) or question_of(cat, decision.id), current, decision.link_page or ""))
+    return out
 
 
 # ----------------------------------------------------------------------------------------- link text

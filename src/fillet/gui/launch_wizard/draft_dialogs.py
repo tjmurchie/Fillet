@@ -4,7 +4,7 @@ Both dialogs only report a choice (``action`` and the chosen item); the window c
 """
 from __future__ import annotations
 
-from typing import Any, Callable, List, Optional, Sequence
+from typing import Any, Callable, List, Optional, Sequence, Tuple
 
 from qtpy.QtCore import Qt
 from qtpy.QtWidgets import (QAbstractItemView, QDialog, QHBoxLayout, QLabel, QMessageBox, QPlainTextEdit, QPushButton, QTableWidget,
@@ -33,12 +33,14 @@ class _Base(QDialog):
 
 
 class RecoverDialog(_Base):
-    """Lists recoverable drafts. Buttons: Recover draft, Open draft (read only), Keep for later, Discard draft, Decide later."""
+    """Lists recoverable drafts. Buttons: Recover draft, Open draft (read only), Keep for later, Delete draft, Decide later."""
 
     COLUMNS = ("Run", "Workflow", "Last step", "Last updated", "Samples", "What happened")
 
-    def __init__(self, infos: Sequence[Any], page_title: Optional[Callable[[str], str]] = None, parent: Any = None) -> None:
+    def __init__(self, infos: Sequence[Any], page_title: Optional[Callable[[str], str]] = None, parent: Any = None,
+                 protect_ids: Sequence[str] = ()) -> None:
         super().__init__(parent)
+        self.protect_ids: Tuple[str, ...] = tuple(protect_ids)    # session ids of the open window(s): never deleted
         self.setWindowTitle("Recover your work")
         self.setModal(True)
         self.resize(1040, 360)
@@ -73,7 +75,7 @@ class RecoverDialog(_Base):
         self.recover_button = self._button("Recover draft", self.recover, row)
         self.open_button = self._button("Open draft (read only)", self.open_preview, row)
         self.keep_button = self._button("Keep for later", self.keep, row)
-        self.discard_button = self._button("Discard draft", self.discard, row)
+        self.discard_button = self._button("Delete draft", self.discard, row)
         row.addStretch(1)
         self.later_button = self._button("Decide later", self.reject, row)
         lay.addLayout(row)
@@ -137,25 +139,39 @@ class RecoverDialog(_Base):
         self.accept()
 
     def confirm_discard(self, infos: Sequence[Any]) -> bool:
-        """Ask before drafts are set aside: they leave this list and cannot be brought back from the wizard."""
+        """Ask before drafts are deleted: the folders are removed for good and cannot be recovered."""
         B = QMessageBox.StandardButton
         where = "\n".join(str(i.path) for i in infos[:5]) + ("\n..." if len(infos) > 5 else "")
         answer = QMessageBox.question(
-            self, "Discard draft",
-            "Discard %s? The files are moved to a _discarded folder next to the drafts, not deleted, but the wizard "
-            "cannot bring them back.\n\n%s" % ("this draft" if len(infos) == 1 else "these %d drafts" % len(infos), where),
+            self, "Delete draft",
+            "Delete %s? Its folder is deleted and cannot be recovered. This cannot be undone.\n\n%s"
+            % ("this draft" if len(infos) == 1 else "these %d drafts" % len(infos), where),
             B.Yes | B.No, B.No)
         return answer == B.Yes
 
+    def warn(self, text: str) -> None:
+        """Tell the user a delete failed (replaced in tests)."""
+        QMessageBox.warning(self, "Delete draft", text)
+
     def discard(self) -> None:
-        """Move the selected drafts to the _discarded folder (nothing is deleted), after a confirmation."""
+        """Delete the selected drafts (the whole folder, for good) after a confirmation. A draft that cannot be
+        deleted (in use by an open window, outside the drafts folder, permission error) stays in the list."""
         chosen = self.selected_infos()
         if not chosen or not self.confirm_discard(chosen):
             return
+        failed = []
         for info in chosen:
-            drafts.discard(info)
+            try:
+                drafts.discard(info, root=drafts.drafts_root(), protect=self.protect_ids)
+            except (OSError, ValueError) as exc:
+                failed.append("%s: %s" % (info.path, exc))
+                continue
             self.discarded.append(info)
             self.infos = [i for i in self.infos if i.session_id != info.session_id]
+        if failed:
+            self.warn("Could not delete:\n\n%s" % "\n".join(failed[:5]))
+        if not self.discarded:
+            return
         self.action = "discard"
         self._fill()
         self._update_buttons()

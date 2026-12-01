@@ -37,6 +37,7 @@ class RowPageBase(WizardPageBase):
             row.set_issues(self._report.for_field(record.id))
         self._row_map[record.id] = row
         self.register_field(record.id, row.editor())
+        self.mark_polish_dirty()
         return row
 
     def row(self, option_id: str) -> Optional[SettingRow]:

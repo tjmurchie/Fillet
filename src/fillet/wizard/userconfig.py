@@ -231,6 +231,97 @@ def record_built_database(kind: str, db_path: str, *, path: Optional[os.PathLike
     return save_paths(updates, path=path)
 
 
+# ---------------------------------------------------------------------------------------------- existing databases
+
+KIND_TITLES = {"nt_blast": "NCBI nt BLAST database", "taxonomy": "NCBI taxonomy dump", "kraken": "KrakenUniq database"}
+
+
+@dataclass
+class ExistingDbResult:
+    """Outcome of :func:`save_existing_databases` (never raises; read ``ok`` and ``message``)."""
+
+    ok: bool = False
+    message: str = ""
+    paths_file: str = ""
+    registry_file: str = ""
+    saved: Dict[str, str] = field(default_factory=dict)        # paths-file key -> folder stored
+    problems: Dict[str, str] = field(default_factory=dict)     # paths-file key -> why it was not stored
+
+
+def check_database(kind: str, path: str) -> Tuple[bool, str, str]:
+    """Look at one folder: ``(ok, line to show, folder to store)``. Reads names and the manifest only; never raises."""
+    text = (path or "").strip()
+    if not text:
+        return False, "", ""
+    try:
+        from fillet import dbregistry
+        found = dbregistry.detect_kind(text)
+        if found is None:
+            if kind == "taxonomy":
+                return False, "no nodes.dmp and names.dmp in this folder", ""
+            return False, "this folder does not look like a %s" % KIND_TITLES.get(kind, kind), ""
+        if found != kind:
+            return False, "this looks like a %s, not a %s" % (KIND_TITLES.get(found, found), KIND_TITLES.get(kind, kind)), ""
+        info = dbregistry.inspect_path(text, kind, compute_size=False)
+    except Exception as exc:
+        return False, str(exc) or "could not be read", ""
+    dates = info.get("dates") or {}
+    date = dates.get("nt_snapshot_date") or dates.get("taxonomy_date") or dates.get("kraken_build_date") or ""
+    line = "%s%s" % (KIND_TITLES.get(kind, kind), (", " + date) if date else "")
+    return True, line, str(info["path"])
+
+
+def save_existing_databases(nt_blastdb: str = "", taxdb: str = "", kraken_db: str = "", *,
+                            paths_file: Optional[os.PathLike] = None) -> ExistingDbResult:
+    """Register databases the user already has and keep them as the defaults of every new run (no Qt).
+
+    Each non-empty folder is checked (:func:`check_database`); a good one is registered in the database registry
+    (``registered_manually``) and then all good ones are merged into the user paths file with :func:`save_paths`. A folder
+    that fails its check is reported in ``problems`` and not stored. A damaged paths file is left alone and reported."""
+    from fillet import dbregistry
+
+    result = ExistingDbResult()
+    updates: Dict[str, Optional[str]] = {}
+    for kind, raw in (("nt_blast", nt_blastdb), ("taxonomy", taxdb), ("kraken", kraken_db)):
+        key = KIND_KEYS[kind]
+        if not (raw or "").strip():
+            continue
+        ok, line, folder = check_database(kind, raw)
+        if not ok:
+            result.problems[key] = line
+            continue
+        try:
+            dbregistry.register(folder, kind, how="registered_manually")
+        except Exception as exc:
+            result.problems[key] = "could not be registered (%s)" % exc
+            continue
+        updates[key] = folder
+        if kind == "kraken":
+            updates["kraken_db_name"] = os.path.basename(folder.rstrip(os.sep))
+        result.saved[key] = folder
+    try:
+        result.registry_file = dbregistry.registry_path()
+    except Exception:
+        result.registry_file = ""
+    if not updates:
+        result.message = ("Nothing was saved: " + "; ".join("%s %s" % (k, v) for k, v in result.problems.items())
+                          if result.problems else "Nothing to save: enter at least one folder")
+        return result
+    ok, where = save_paths(updates, path=paths_file)
+    if not ok:
+        result.message = "Registered, but the paths file was not written: %s" % where
+        result.saved = {}
+        return result
+    result.ok = True
+    result.paths_file = where
+    result.message = "Saved %d folder%s to %s and registered %s in %s. Every new run reads this file when it opens the Databases step." % (
+        len(result.saved), "" if len(result.saved) == 1 else "s", where,
+        "it" if len(result.saved) == 1 else "them", result.registry_file or "the database registry")
+    if result.problems:
+        result.message += " Not saved: " + "; ".join("%s (%s)" % (k, v) for k, v in result.problems.items()) + "."
+    return result
+
+
 def _under(child: str, parent: str) -> bool:
     try:
         c = os.path.realpath(os.path.expanduser(child))

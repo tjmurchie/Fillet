@@ -244,16 +244,16 @@ class TestTierColorsMatchCanonicalPalette:
     def test_tier_0_is_red_not_grey(self):
         from fillet.gui.top_taxa_panel import _TIER_COLORS
 
-        assert QColor(_TIER_COLORS[0]).name() == "#e03838", (
-            "tier 0 (rejected/flagged) must be red, matching "
+        assert QColor(_TIER_COLORS[0]).name().lower() == "#d62728", (
+            "tier 0 (rejected/flagged) must be red (tier-symbol X red), matching "
             "tree_graphics.py's _AUTH_TIER_COLORS[0]"
         )
 
     def test_tier_5_is_grey_not_red(self):
         from fillet.gui.top_taxa_panel import _TIER_COLORS
 
-        assert QColor(_TIER_COLORS[5]).name() == "#7890a0", (
-            "tier 5 (present only, minimal evidence) must be blue-grey, "
+        assert QColor(_TIER_COLORS[5]).name().lower() == "#8c8c8c", (
+            "tier 5 (present only, minimal evidence) must be the tier-symbol grey, "
             "matching tree_graphics.py's _AUTH_TIER_COLORS[5]"
         )
 
@@ -288,4 +288,4 @@ class TestTierColorsMatchCanonicalPalette:
         # _on_tree_item_expanded's genus->species leaf fetch already ran
         # _fill_item on the species row (tier 0) -- check its foreground
         # directly reflects tier 0's canonical red, not the old inverted grey.
-        assert species_item.foreground(3).color().name() == "#e03838"
+        assert species_item.foreground(3).color().name() == "#d62728"

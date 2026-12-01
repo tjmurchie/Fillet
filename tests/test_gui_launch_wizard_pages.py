@@ -310,7 +310,7 @@ def test_samples_page_loads_a_sheet_on_the_worker_and_exports_it_identically(tmp
     settle()
     assert len(page.model().sheet().columns) == 11 and page.model().rowCount() == 3 and page.edited_sheet() is None
     assert page.column_set.currentText() == "Essential" and page.model().columnCount() < 11
-    assert "2 libraries, 1 control" in page.sheet_status.text() and "sheet edited: no" in page.sheet_status.text()
+    assert "2 libraries, 1 control" in page.sheet_status.text() and "the file is used as it is" in page.sheet_status.text()
     page.column_set.setCurrentText("All")
     out = tmp_path / "export.tsv"
     page.export_to(str(out))
@@ -477,9 +477,10 @@ def test_samples_page_validation_issues_land_on_the_right_sheet_row(tmp_path):
     assert rows.get(2) == "warning"                            # "good" is sheet row 2, validator row 1 (unknown platform)
     assert 0 not in rows                                       # the include = FALSE row is not a library
     assert any("folder name" in t for t in page.row_issue_texts(1))
-    assert "row 2" in page.issues_label.text() and "row 3" in page.issues_label.text()
+    listed = " ".join(r["label"].text() for r in page.issue_list.rows())
+    assert "row 2" in listed and "row 3" in listed
     page.on_report(make_report([], ("cheap",)))
-    assert page.model().issue_rows() == {} and page.issues_label.text() == ""
+    assert page.model().issue_rows() == {} and page.issue_list.rows() == []
 
 
 def test_samples_page_click_to_jump_selects_the_cell(tmp_path):
@@ -1348,6 +1349,62 @@ def test_launch_page_do_not_run_only_saves(make_window, tmp_path, procs):
     assert win.state.profile_path == paths[0] and not win.is_dirty() and "Saved 5 files" in page.status_label.text()
     assert "--yes" in Path(paths[2]).read_text()                                   # the saved script will run detached
     assert procs.popen_calls == [] and procs.run_calls == []
+
+
+def test_launch_page_files_card_lists_names_before_and_full_paths_after_saving(make_window, tmp_path, procs):
+    win, page = _launch_window(make_window, tmp_path)
+    page.set_method("none")
+    folder = str(tmp_path / "saved")
+    assert page.files_box.title() == "Files that Save writes"
+    before = [r["full"] for r in page.files_rows]
+    assert before and all(p.startswith(folder) for p in before)
+    assert "Nothing is written" in page.files_note.text()
+    paths = page.save()
+    assert page.files_box.title().startswith("Saved %d files" % len(paths)) and folder in page.files_note.text()
+    assert [r["full"] for r in page.files_rows] == paths                  # exactly what write_artifacts returned
+    assert [r["kind"].text() for r in page.files_rows][:2] == ["Run profile", "Settings file"]
+    assert all(r["path"].text() == r["full"] for r in page.files_rows)
+    assert page.copy_all_paths() == "\n".join(paths) and QApplication.clipboard().text() == "\n".join(paths)
+    page.files_rows[0]["copy"].click()
+    assert QApplication.clipboard().text() == paths[0]
+    page.name_edit.setText("other")
+    page.name_edit.textEdited.emit("other")
+    assert page.files_box.title() == "Files that Save writes"             # stale paths are not shown for another name
+
+
+def test_launch_page_commands_card_copy_all_and_save_commands_show_the_full_path(make_window, tmp_path, procs):
+    win, page = _launch_window(make_window, tmp_path)
+    folder = tmp_path / "saved"
+    labels = [r["label"].text() for r in page.command_rows]
+    assert labels[:2] == ["Start (background screen)", "Show the command only"] and "Reattach" in labels
+    assert page.command_rows[0]["command"] == "bash %s --screen" % (folder / "launch_demo.sh")
+    page.command_rows[1]["copy"].click()
+    assert QApplication.clipboard().text() == "bash %s --print" % (folder / "launch_demo.sh")
+    text = page.copy_all_commands()
+    assert QApplication.clipboard().text() == text and text.startswith("# Start (background screen)\nbash ")
+    assert "Copied" in page.commands_status.text()
+    # Save commands writes only on that click, to the file the user picks, and says where it is
+    target = tmp_path / "chosen" / "my_commands.txt"
+    asked = []
+    page.ask_commands_path = lambda default: (asked.append(default), str(target))[1]
+    saved = page.save_commands()
+    assert saved == str(target) and target.read_text() == text
+    assert asked == [str(folder / "demo.commands.txt")]                    # the default sits next to the run files
+    assert "saved" in page.commands_status.text().lower() and str(target) in page.commands_status.text()
+    assert str(target) in page.status_label.text() and page.saved_commands_path == str(target)
+    # Save (the run files) never writes the commands file
+    page.ask_commands_path = lambda default: ""
+    assert page.save_commands() is None
+    paths = page.save()
+    assert not (folder / "demo.commands.txt").exists() and all(not p.endswith(".commands.txt") for p in paths)
+
+
+def test_launch_page_save_commands_reports_a_write_failure(make_window, tmp_path, procs):
+    win, page = _launch_window(make_window, tmp_path)
+    blocked = tmp_path / "afile"
+    blocked.write_text("x")
+    assert page.save_commands(str(blocked / "sub" / "c.txt")) is None
+    assert "could not be saved" in page.commands_status.text() and str(blocked) in page.commands_status.text()
 
 
 def test_launch_page_save_and_check_runs_every_tier_and_lists_findings(make_window, tmp_path, procs):

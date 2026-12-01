@@ -32,9 +32,11 @@ from ..authenticity_spokes import (
     node_tier_short as _node_tier_short,
 )
 
-_TIER_COLORS: Dict[int, str] = {
-    1: "#50b840", 2: "#3498e0", 3: "#c8a010",
-    4: "#e08028", 5: "#7890a0", 0: "#e03838", 6: "#e03838",   # 0 = flagged in c5/legacy files, 6 = flagged in c6
+from .. import tier_symbols as _ts
+
+_TIER_COLORS: Dict[int, str] = {   # the tier symbol palette (tree fill == symbol colour)
+    1: _ts.fill_colour(1), 2: _ts.fill_colour(2), 3: _ts.fill_colour(3),
+    4: _ts.fill_colour(4), 5: _ts.fill_colour(5), 0: _ts.FLAG_RED, 6: _ts.FLAG_RED,   # 0 = flagged in c5/legacy files, 6 = flagged in c6
 }
 # Evidence tier (a yes/no tally of evidence lines, NOT an authenticity verdict): same glyphs and words as the
 # legend, the tree hover and the spider chart's T badge.

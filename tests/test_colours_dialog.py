@@ -28,14 +28,9 @@ def _qapp():
 
 def _reset_tier_colors():
     """Restore tg._AUTH_TIER_COLORS to its documented defaults after mutating it."""
-    defaults = {
-        1: "#50b840",
-        2: "#3498e0",
-        3: "#c8a010",
-        4: "#e08028",
-        5: "#7890a0",
-        0: "#e03838",
-    }
+    from fillet import tier_symbols as ts   # defaults = the tier-symbol palette (tree fill == symbol colour)
+    defaults = {t: ts.fill_colour(t) for t in (1, 2, 3, 4, 5)}
+    defaults[0] = defaults[6] = ts.FLAG_RED
     for idx, hexval in defaults.items():
         tg._AUTH_TIER_COLORS[idx].setNamedColor(hexval)
 

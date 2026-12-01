@@ -12,8 +12,42 @@
 |---|---|---|
 | Python | 3.10 | 3.11 tested and recommended |
 | conda / mamba | any | mamba is significantly faster for env solving |
-| RAM | 16 GB | 64 GB+ recommended if using Kraken2 standard (222 GB hash); the KrakenUniq screening-database build needs from a few hundred GB to about 1 TB or more, depending on the build size you choose |
-| Disk | 1 TB+ for a Kraken2 setup; several TB for the full set | NT BLAST DB (several hundred gigabytes; about 700 GB for a current snapshot) + screening database (about 400 to 1,500 GB during the build, depending on the build size) or Kraken2 standard (~222 GB) + outputs |
+| RAM | 16 GB for the GUI alone | The pipeline needs the RAM in the Resources table below |
+| Disk | see Resources | A first full setup needs about 2.5 to 3 TB plus your outputs |
+
+## Resources
+
+Fillet builds its own databases, so a first full setup needs a large server. This is the one table of sizes and times;
+other pages link here. Times were measured once on a 128-core Linux server with 2 TB of RAM.
+
+| Item | Disk | Time | RAM | Notes |
+|---|---|---|---|---|
+| NCBI nt (BLAST format) | about 0.7 to 1.0 TB, growing with each snapshot | about 13 h to download (often more than a day) | modest | One time per snapshot; `fillet download-nt` |
+| NCBI taxonomy | a few GB at most | minutes | modest | `fillet update-taxonomy` |
+| KrakenUniq screening database | about 680 to 740 GB when finished; 0.4 to 1.5 TB while building, depending on the build tier | about 20 to 23 h with about 100 threads | about the size of the finished database for the `hpc` tier (about 0.7 TB); the `workstation` and `server` tiers need less | One time; `fillet build-kraken-db` |
+| Alignment (LAST) database | about 450 to 560 GB for a regional batch | about 40 to 48 h to build | peak about 0.5 TiB with a 467 GB database; smaller databases need proportionally less | Built once per batch by `fillet batch` and shared by every library in it |
+| One library, after the databases exist | outputs only | roughly 4 to 10 h | as above | Alignment is fastest when the database stays in memory |
+| Whole first run | about 2.5 to 3 TB free disk plus outputs | 46 to 57 h wall time, including the 40 to 48 h one-off alignment database build, which is shared by all libraries in the batch | | |
+
+Minimums and typical hosts:
+
+- **Minimum to browse results:** any computer that runs the GUI (16 GB RAM). You do not need the databases to open a `.fillet` file.
+- **Minimum to run the pipeline:** enough RAM to hold the alignment database (a small regional or test database needs far
+  less than the table above) and free disk for the three databases. Use `--build-tier workstation` for the screening database
+  on a smaller machine; it loses some k-mer resolution (see [FILLET_MANUAL.md section 6.10.1](../FILLET_MANUAL.md#6101-resource-tiers-in-detail)).
+- **Typical for a regional batch:** a 64 to 128-core server with 1 to 2 TB of RAM and 3 TB of free disk.
+
+**Memory and storage for alignment.** `lastal` memory-maps the shared LAST alignment database, so alignment is fastest when
+that database stays in memory (the operating system's page cache). There is no firm RAM floor beyond the measured peak in the
+table above. Where several large databases compete for memory:
+
+- The screening database is released from the page cache as soon as screening has finished (`--keep-kraken-cached`, or
+  `[runtime] release_kraken_cache = false`, keeps it cached).
+- `--prewarm-last-db auto` (or `[runtime] prewarm_last_db = "auto"`) reads the LAST database into memory in one sequential pass
+  before alignment when it sits on network storage (nfs, nfs4, cifs, lustre, gpfs, beegfs) and is not already mostly resident;
+  `on` always does it, `off` (the default) never does. Neither option changes any result; both are Linux only.
+- `fillet run --check` and the wizard Review page note (information only, never a warning) when the alignment database is
+  larger than the memory available for caching, or sits on network storage with a cold cache.
 
 External tools required at runtime (installable via conda — see below):
 

@@ -33,11 +33,9 @@ from .workers import TaskRunner
 
 CHECK_DELAY_MS = 500
 SITES_POLL_MS = 1500
-INTRO = ("Fillet can down-weight organisms that are ecologically unexpected for the place and age of a sample. "
-         "Without this check, classification is blind to geography. This step is highly recommended and comes after the "
-         "sample metadata, so the location and age of each site can fill in the settings below. "
-         "Recommended: a curated regional table, the validated route, which works offline once it is built. "
-         "The per-sample option needs FlyGuide and a network connection when the run starts.")
+INTRO = ("Fillet can down-weight organisms that are ecologically unexpected for the place and age of a sample, so classification is not blind to geography. "
+         "This is on by default and nothing needs building: each sample gets its own table when the run starts (it needs FlyGuide and a network connection then). "
+         "For offline or repeatable runs, build a curated regional table (the validated route).")
 PER_SAMPLE_NOTE = ("In per-sample mode the box, margin and age window below do nothing for the run: each sample uses its own "
                    "coordinates and age. They only drive the button Build one regional table for these sites.")
 MARGIN_SINGLE_SITE_TIP = ("The margin is ignored for a single site: it always uses a small box of about 100 km around the "
@@ -103,8 +101,8 @@ FINE_TUNING_ROWS = ("gbif-palaeo-conflict", "pollen-max-tier", "regional-prior-w
 class PlausibilityPage(RowPageBase):
     PAGE_KEY = "plausibility"
     TITLE = "Plausibility"
-    SUBTITLE = ("Highly recommended: build the plausibility table after the sample metadata is loaded, so each site's "
-                "location and age can fill it in.")
+    SUBTITLE = ("Weights taxa by how plausible they are for each site and age. On by default; nothing to build unless you "
+                "want an offline regional table.")
     STAGE = 5
     WORKFLOWS = ("batch", "metagenome", "classify")
 
@@ -600,6 +598,8 @@ class PlausibilityPage(RowPageBase):
 
     def showEvent(self, event: Any) -> None:  # noqa: N802
         super().showEvent(event)
+        if self.in_transit():
+            return
         self._poll.start()
         if self._state is not None and self._signature() != self._sheet_signature:
             self.refresh_sites()

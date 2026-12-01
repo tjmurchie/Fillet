@@ -199,7 +199,7 @@ def test_dateline_sites_give_a_crossing_box_on_the_map(window):
 
 def test_copy_states_palaeo_use_and_that_the_step_is_recommended(window):
     page = open_page(window(None))
-    assert "highly recommended" in page.intro.text()
+    assert "on by default" in page.intro.text()
     assert "Neotoma" in page.palaeo_intro.text() and "offline" in page.palaeo_intro.text() and "500 years" in page.palaeo_intro.text()
 
 

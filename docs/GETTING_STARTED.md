@@ -36,16 +36,15 @@
 | Item | Minimum | Notes |
 |------|---------|-------|
 | Python | 3.10 | 3.11 recommended |
-| RAM | 64 GB | KrakenUniq NT DB loads into memory; 128 GB+ comfortable |
-| Disk | 500 GB free | For databases and working files |
 | OS | Linux 64-bit | macOS works for GUI-only; pipeline requires Linux |
 | conda / mamba | any | mamba is faster |
+| RAM and disk | see [Resources](INSTALLATION.md#resources) | The three databases need about 2.5 to 3 TB of free disk and a large-memory server; the GUI alone runs in 16 GB |
 
 ### Step 1 — Clone and create environment
 
 ```bash
-git clone https://github.com/tjmurchie/fillet.git
-cd fillet
+git clone https://github.com/tjmurchie/Fillet.git
+cd Fillet
 
 # Create the full environment (recommended — pins external tool versions):
 mamba env create -f environment.yml
@@ -71,23 +70,18 @@ pip install -e ".[xlsx]"
 pip install -e ".[gui]"
 ```
 
-> **GUI on Linux servers**: PyQt6 conflicts with system harfbuzz on RHEL/Rocky 9.
-
-> **Connecting over SSH?** The GUI needs a display to render to. Reconnect with X11 forwarding
-> enabled -- `ssh -X user@host` (or `-Y` for trusted forwarding) -- before running `fillet gui`.
-> Without it, the GUI fails to launch with a Qt "could not connect to display" error. An
-> already-open SSH session started without `-X` can't be upgraded in place; reconnect with the
-> flag set.
-> Install via conda instead, which bundles compatible Qt5 libraries:
-> ```bash
-> conda install -n fillet pyqt    # installs PyQt5
-> pip install -e ".[gui]"
-> ```
-> If you see `ImportError: libharfbuzz.so.0` when launching the GUI:
+> **GUI on RHEL / Rocky 9 (harfbuzz).** PyQt6 can conflict with the system harfbuzz library. If you see
+> `ImportError: libharfbuzz.so.0` when launching the GUI, point Fillet at the conda copy:
 > ```bash
 > export LD_LIBRARY_PATH="$CONDA_PREFIX/lib:$LD_LIBRARY_PATH"
 > fillet gui
 > ```
+
+> **Connecting over SSH?** The GUI needs a display to render to. Reconnect with X11 forwarding
+> enabled (`ssh -X user@host`, or `-Y` for trusted forwarding) before running `fillet gui`.
+> Without it, the GUI fails to launch with a Qt "could not connect to display" error. An
+> already-open SSH session started without `-X` cannot be upgraded in place; reconnect with the
+> flag set.
 
 ### Step 3 — Install external tools
 
@@ -121,6 +115,21 @@ fillet --version          # should print: Fillet 1.1.0
 fillet gui --help         # should not raise ImportError
 ```
 
+### Try it first: your first ten minutes (no databases needed)
+
+Before you download anything, run Fillet on the toy data that ships in `examples/synthetic/` (a handful of made-up reads,
+a synthetic taxonomy and a blank control). It takes seconds and shows you what a result looks like. It is a toy: the
+numbers mean nothing biologically.
+
+```bash
+fillet classify --input examples/synthetic/sample_A.outfmt6 examples/synthetic/blank_01.outfmt6 --sample-id sample_A blank_01 --query-fasta examples/synthetic/reads.fasta examples/synthetic/reads.fasta --taxonomy-tsv examples/synthetic/taxonomy.tsv --sample-sheet examples/synthetic/samplesheet.tsv --regional-taxa examples/synthetic/regional_taxa.tsv --no-uniqweight --min-direct-reads 1 --min-composite-authenticity 0 --min-composite-authenticity-v2 0 --outdir demo_out
+fillet gui demo_out/fillet.fillet
+```
+
+The three relaxed filters are only there because the toy has a few reads; real runs use the defaults. In the GUI you will see
+a small tree with evidence-tier symbols; click a node for its spider chart. Read [READING_RESULTS.md](READING_RESULTS.md) to
+learn what the symbols mean, then set up the real databases (section 2).
+
 ### The quickest way: the launch wizard
 
 Once Fillet is installed with the GUI packages, the launch wizard sets up and starts a run for you: it asks for
@@ -153,7 +162,7 @@ command line.
    platform and UDG treatment for every library. Fossil lists organisms already known from the site.
 5. **Plausibility.** Choose none, one curated regional table (recommended when you have one), or per-sample tables built
    from each site's location and age.
-6. **Key decisions.** Ten cards, each with a recommended answer. Leaving every card alone keeps Fillet's v1 defaults.
+6. **Key decisions.** Three cards (two for a single sample) with recommended answers: the reference set, damage handling and, for a batch, one shared database. Six more are under "More key decisions" or on the page where they belong. Leaving every card alone keeps Fillet's defaults.
 7. **Advanced and Compute.** Every other option (filter box on top; Ctrl+K searches all settings) and the thread count
    and output folder.
 8. **Review.** Shows the settings that differ from the defaults and why, the readiness checks (missing programs, memory,
@@ -167,14 +176,14 @@ command line.
 
 ## 2. Database Setup
 
-Fillet needs the NCBI taxonomy and NCBI nt; a KrakenUniq screening database is strongly recommended. Fillet downloads and builds all of them with its own commands; the Set up databases step of the launch wizard runs them for you. This section covers what each is used for and how to tell Fillet where to find it.
+Fillet needs the NCBI taxonomy, NCBI nt and a KrakenUniq (or Kraken2) screening database (the screening database can be skipped only if you supply your own taxid list with `--taxid-file`). Sizes and build times are in the [Resources table](INSTALLATION.md#resources). Fillet downloads and builds all of them with its own commands; the Set up databases step of the launch wizard runs them for you. This section covers what each is used for and how to tell Fillet where to find it.
 
 ### NCBI NT BLAST database
 
 Used by `blastdbcmd` to extract the sequences RefKing puts into the reference database.
 
 ```bash
-# Download (several hundred gigabytes of disk; about 700 GB for a current snapshot):
+# Download (about 0.7 to 1.0 TB of disk; see the Resources table):
 fillet download-nt --outdir /data/ncbi-nt
 
 # Point Fillet to it (one of two ways):
@@ -215,7 +224,7 @@ of genuine presence vs. spurious hits from conserved sequences.
 > quarters of nt; including them would make the database about ten times larger and add
 > screening false positives. Fillet identifies organisms from organelle and marker DNA, so it
 > does not need them. Full
-> rationale: [FILLET_MANUAL.md §6.10](FILLET_MANUAL.md#610-the-krakenuniq-screening-database-fillet-build-kraken-db).
+> rationale: [FILLET_MANUAL.md §6.10](../FILLET_MANUAL.md#610-the-krakenuniq-screening-database-fillet-build-kraken-db).
 
 Both commands show their progress as they run.
 
@@ -361,7 +370,7 @@ To add nuclear sequences, supply them as a custom reference.
 | `bacteria-genome` | Bacteria-dominated samples (activated sludge, pure cultures) |
 
 ```bash
---mode mixed    # recommended for most aDNA work (the literal default is `auto`, which applies
+--mode mixed    # same settings as the default `auto` in the current code (the literal default is `auto`, which applies
                 # no profile at all — just your explicit CLI flags / TOML config)
 ```
 
@@ -401,7 +410,7 @@ Damage-corrected scoring reduces the penalty for C→T and G→A terminal mismat
 # LAST alignment:
 --last-min-score 150           # recommended for ancient DNA (default: LAST automatic — no Fillet default set)
 --last-m 1000                  # Fillet's default (LAST's own default is 10) -- confirmed on real
-                               # Phase13 data to cut region-wide false positives ~70-85% by
+                               # simulated benchmark data to cut region-wide false positives ~70-85% by
                                # avoiding missing a read's own self-hit at conserved positions
                                # shared by many congeners (12S/16S rRNA, CO1). Pass 10 to
                                # restore LAST's original behavior. Raise further (10000) for
@@ -489,7 +498,7 @@ A ready-to-use example is in `examples/batch_metadata.tsv` in the Fillet directo
 | `eco_taxa` | No | comma-separated groups | Organism groups to check for plausibility (default `animals,plants`) |
 | `country` | No | any string | |
 | `region` | No | any string | Province / state |
-| `group` | No | any string | Analysis group label — affects how samples cluster in community analysis and merged outputs |
+| `group` | No | any string | Analysis group label — used to group samples in merged outputs |
 | `notes` | No | any string | Free-text |
 | `include` | No | `TRUE` / `FALSE` | `FALSE` rows are skipped entirely (default `TRUE` if blank) |
 
@@ -578,7 +587,7 @@ classification pass. Run `fillet batch --help` for the full current list.
                                  # bacteria-genome | animal-mito | plant-chloroplast | fungi-its
 
 # LAST alignment tuning:
---last-m 1000                   # default (LAST's own default is 10); confirmed on real Phase13
+--last-m 1000                   # default (LAST's own default is 10); confirmed on simulated benchmark
                                  # data to cut region-wide false positives ~70-85%. Pass 10 to
                                  # restore LAST's original behavior; raise further (10000) for
                                  # small organelle-only DBs if needed.
@@ -638,9 +647,7 @@ tail -f results/MySample/fillet_launch_console.log
 # Per-stage logs are in results/MySample/RunData/MySample/logs/
 
 # For a batch — overall status table:
-fillet batch-status \
-    --metadata results/batch1/Metadata/batch_metadata.tsv \
-    --outdir   results/batch1
+fillet batch-status --outdir results/batch1
 
 # For long jobs — wrap in screen or nohup so the job survives terminal disconnect:
 screen -S myjob
@@ -672,22 +679,24 @@ are detected and skipped automatically.
 results/MySample/
 ├── Libraries/                            ← final deliverables
 │   └── MySample.fillet                   ← SQLite database (GUI input)
+├── 00_README.txt                         ← START HERE: one-screen summary of the run
+├── 00_INDEX.tsv, 00_RUN_INFO.json        ← key files; versions, databases and settings used
+├── VERIFY.txt                            ← completeness check per library
+├── Libraries/
+│   └── MySample.fillet                   ← SQLite database (GUI input)
+├── Analyses/
+│   └── MySample/
+│       ├── MySample.taxon_summary.tsv              ← per-taxon answer
+│       ├── MySample.FINAL_read_classifications.tsv ← per-read answer after all gates
+│       ├── MySample_auth_overview.pdf              ← one-page authenticity overview of every taxon
+│       ├── MySample.supplementary_report.tsv       ← publication-ready per-taxon table (+ .xlsx if openpyxl installed)
+│       └── MySample_damage_plots.pdf               ← mapDamage-style smile and fragment-length plots, top taxa
 ├── RunData/
-│   └── MySample/                         ← intermediate + working files
-│       ├── MySample.taxon_summary.tsv    ← main classification table
-│       ├── MySample.read_assignments.tsv ← per-read assignments
-│       ├── MySample.supplementary_report.tsv  ← publication-ready per-taxon table (+ .xlsx if openpyxl installed)
-│       ├── MySample_damage_plots.pdf     ← mapDamage-style smile+FLD plots, top taxa (+ one PNG per page)
-│       ├── MySample.last.maf             ← alignment output (large)
-│       ├── pipeline_summary.json         ← read fate counts per stage
-│       ├── pipeline_runtime.json         ← stage timing
-│       ├── preprocessing/                ← fastp stats, trimmed FASTA
-│       ├── screening/                    ← KrakenUniq report + taxid list
-│       └── alignment/                    ← RefKing DB + chunk MAFs
-├── Analyses/                             ← deconvolution outputs, plots
-├── Comparisons/                          ← .fltcomp multi-sample files
+│   └── MySample/                         ← working files (alignment, screening, RefKing database); needed to resume
 └── Metadata/                             ← sample sheet, pipeline params
 ```
+
+Open `00_README.txt` first. [OUTPUT_STRUCTURE.md](OUTPUT_STRUCTURE.md) describes every file and folder.
 
 **New in this release, both written by default alongside `taxon_summary.tsv`:**
 
@@ -781,13 +790,13 @@ The GUI can also open old `.viewer.sqlite` files for backward compatibility.
 ### Taxonomy tree
 
 - **Node size**: proportional to read count. Toggle scale in toolbar: Linear / Sqrt / Log.
-- **Node colour**: default = evidence tier, a 6-level scale (green=highest → blue → gold →
-  orange → blue-grey=minimal evidence → red=flagged/unauthenticated). See Tree badges below.
+- **Node colour**: default = evidence tier, a 6-level scale in the same colours as the tier symbol (gold=highest →
+  silver → sky blue → purple → grey=minimal evidence → red=flagged/unauthenticated). See Tree badges below.
   Change via toolbar **Color by** → Damage / Breadth / Reads / Kingdom / Tier.
 - **Click**: selects a node; detail panels on the right update.
 - **Right-click** a node for context menu:
   - **Inspect reads** → opens alignment inspector for that taxon
-  - **Mark as Contaminant** → tags the taxon with a purple C badge
+  - **Mark as Contaminant** → tags the taxon with a violet C review tag in the node's badge strip
   - **Expand subtree / Collapse subtree**
 - **Ctrl+click**: multi-select (for overlay damage/coverage panels).
 - **Scroll wheel**: zoom in/out; middle-click drag to pan.
@@ -796,32 +805,15 @@ The GUI can also open old `.viewer.sqlite` files for backward compatibility.
 
 #### Tree badges
 
-The evidence tier (`authenticity_tier`, 1–6; shown as "T#" with "n/N evidence lines") is a yes/no tally of the
-evidence lines that can be assessed for each taxon, one per spider-chart spoke (Damage, Coverage with its stacking
-check, Posterior, Direct reads, Blank ctrl, Robustness, and Identity at species rank) plus ecological plausibility. A line
-that cannot be assessed (for example no blank control) is left out, never held against the taxon. Tier 1 is the
-strongest evidence of being ancient and needs every assessable line met and at least five lines assessable; tier 6
-means flagged. It is separate from and coarser than the spider chart's C and A scores, and it is NOT an
-authenticity verdict. The scheme (`c6`) is provisional until validated on real data. In the simulated benchmark
-tier 1 held about a third of the taxa (35.3%) and 50.5% of the direct reads over the twelve libraries (tier 2: 18.6% of taxa, 17.2% of reads; tier 3: 45.6%, 32.2%). 1 of 361 tier-1 taxa was a false positive (a sister-species call, East Africa, with every assessable line met), none of 190 in tier 2 and 3 of 467 in tier 3; in the nine libraries used for calibration the counts were 0 of 235, 0 of 147 and 1 of 308 (in-sample), and in the two libraries not used for tuning (New Zealand, East Africa) tier 1 had 1 of 88. A tier cannot catch a near-identical sister-species call: tier 1 is strongly supported, not a guarantee (tiers describe called taxa after the classifier's gates, and lower tiers, T3-T5, are not an FP-free guarantee); none reach tier 1
-in an undamaged or UDG-treated library, where tier 2 is the ceiling. Tier 2 tolerates only a
-moderate Coverage shortfall; any other unmet line gives tier 3. A stacking warning (stacked-locus or high-SES warning) never gives tier 1 and lowers the displayed Coverage value; at species rank and below it also excludes tier 2, but above species rank (genus, family, order and higher) it is allowed in tier 2 when it is the only shortfall (capped at T2). A mild depth unevenness lowers the Coverage value a little for any taxon. Plain meanings: T1 strongly supported, T2 very likely
-present, T3 likely present (T2 and T3 can also be set by the damage gate, so the actual reason is shown beside the
-label, for example "capped at T2: undamaged library" or "unmet: Coverage 0.31 < 0.4"), T4 potentially present, T5 possibly
-present (interpret cautiously), T6 flagged as likely contamination or blank-associated. Files from older versions keep their own scheme: `c5`
-(flagged = tier 0) or a legacy seven-line count ("n/7"); the GUI quotes each file's own scheme:
+Each node carries a small badge strip beside it, in four families: the evidence tier (a T1 to T6 symbol), your own review
+mark, ecological context and read caveats. The tier is a yes/no tally of independent lines of evidence (the spider-chart
+spokes plus ecological plausibility); lines that cannot be assessed are never held against a taxon. T1 means
+strongly supported, not a guarantee, and in an undamaged or UDG-treated library T2 is the ceiling. In the simulated
+benchmark, 1 of 361 T1 taxa was a false positive (a sister-species call). Display > Node badges
+switches each family on or off, and the Legend dock lists every badge with the number of nodes in the open file.
 
-| Badge | Meaning |
-|-------|---------|
-| ★ green | Evidence tier 1 (strongly supported): every assessable evidence line met (at least 5 lines assessed) |
-| ● blue | Evidence tier 2 (very likely present): at least three met, nothing unmet except possibly a moderate Coverage shortfall; also the ceiling in an undamaged or UDG-treated library |
-| ◆ gold | Evidence tier 3 (likely present): at most two lines unmet, at least two met; also the ceiling when damage is inconclusive |
-| ▲ orange | Evidence tier 4: at least one line met |
-| ○ blue-grey | Evidence tier 5: no evidence line met |
-| ✕ red | Evidence tier 6 (tier 0 in c5/legacy files): flagged (blank_fraction > 0.5, blank rate ratio ≥ 3 with ≥ 3 blank reads, or manually marked contaminant) |
-| Amber `~` | High direct_conflicted_fraction (≥50%) — cross-species artifact risk |
-| Purple C | Manually marked as contaminant (separate overlay badge, also forces the flagged tier, 6) |
-| Green leaf | Ecological plausibility confirmed (eco_support = TRUE) |
+The canonical tier table (symbols, colours, plain meanings, rules) and the badge table are in
+[READING_RESULTS.md](READING_RESULTS.md); benchmark precision is in [FILLET_MANUAL.md section 9.3](../FILLET_MANUAL.md#93-the-evidence-tier-t1-t6).
 
 #### The virtual unclassified branch
 
@@ -908,25 +900,22 @@ or damage. Export the read list as TSV or FASTA for downstream analysis.
 
 ### Analysis tab (View → Analyze, or shortcut **A**)
 
-The Analysis tab has four sub-tabs:
+The Analysis tab has three sub-tabs: Exploratory charts, Assembly Candidates and Read Fate.
 
 #### Exploratory charts
-17 chart types including heatmap, PCoA, alpha diversity, damage vs reads, rarefaction curves.
-Select from the left panel; samples/taxa filters on the left; global options (log/linear scale,
-font size, figure dimensions) at the bottom. Export as PNG, SVG, or CSV.
+Choose a chart (heatmap, bubble plot, bar chart, damage vs reads and more) from the left panel; samples/taxa filters on the left;
+global options (log/linear scale, font size, figure dimensions and the Reads option) in the bar at the top. Export as PNG, SVG, or CSV.
 
-#### Community Analysis (detached for v1)
-> **Not available in v1.** The Community Analysis tab is hidden in v1 until it has been tested and
-> verified; the code is retained and it will be re-enabled in a later release. (Developers: set
-> `FILLET_ENABLE_COMMUNITY=1`.) Use the Exploratory tab for composition charts. Planned suite:
->
-Full community ecology suite (Horn-Morisita distance by default for aDNA):
-- **PCoA / NMDS / PCA**: ordination with group ellipses and convex hulls
-- **Alpha diversity**: Shannon H′, Simpson 1-D, Chao1, Pielou J′, Fisher α, Good's coverage
-- **SIMPER**: taxa driving between-group differences
-- **PERMANOVA / ANOSIM / betadisper**: significance tests
-- **Envfit**: environmental vector overlays
-Set scope (kingdom/rank/authenticity threshold) in the Scope wizard on the left.
+- **Reads: Clade or Direct.** The charts include taxa at genus, family and higher ranks. Selecting a higher-rank node in the tree
+  aggregates its whole subtree (Clade reads); Direct counts only reads assigned exactly at the taxon. Proportion, diversity and
+  ordination charts switch to Direct automatically if a taxon and one of its descendants are both selected, and the figure says so.
+- **Samples.** Charts, the CSV and the R export all use the ticked samples only, so the numbers on screen equal the export. Blank
+  (negative-control) samples carry a "[blank]" badge and start unticked.
+- **Exploratory charts.** Diversity, rarefaction, PCoA, PCA and sample-correlation charts are headed "(exploratory)": they use raw read
+  counts (not rarefied, no library-size correction) and are not for statistical inference.
+- **Damage charts** plot the mean per-read damage score (diluted), a different quantity from the pooled terminal C to T shown in the
+  Authentication panel. No fixed value separates genuine from modern DNA, so the charts draw a dashed median line instead of cut-offs.
+- Nothing is drawn, and nothing is written, when no taxon or sample is selected; the figure says "nothing to plot".
 
 #### Assembly Candidates
 See [Section 10](#10-assembly-readiness).
@@ -962,8 +951,8 @@ without manually decompressing.
 
 ### Reproducible code export
 
-**Edit → Copy analysis code**: generates a Python snippet that reproduces the current chart
-programmatically (useful for publication-ready figure refinement).
+**Analysis tab → Export reproducible code as ZIP**: writes `data.csv`, a standalone `plot.R` (ggplot2) that redraws the
+chart, and a README. Run `Rscript plot.R` in that folder to refine the figure for publication.
 
 ---
 
@@ -972,7 +961,7 @@ programmatically (useful for publication-ready figure refinement).
 `fillet plausibility` queries GBIF (occurrence records) and palaeontological databases
 (Neotoma/PBDB via **FlyGuide**) to build a weighted list of taxa that are known from your
 site's geographic region and time period. Taxa confirmed by this database get an
-`eco_support = TRUE` flag and a green leaf badge in the GUI.
+`eco_support = TRUE` flag and a teal ecological-context badge (circle with grid lines) in the GUI.
 
 The prior works by scaling each hit's score by a plausibility weight (native 1.25, nearby
 0.875, broad 0.55, raised to the power 0.5), so RELIC-LCA mildly prefers plausible taxa over
@@ -996,7 +985,7 @@ output — it is a soft nudge, not a hard filter.
 # --bbox: WGS84 minLon,minLat,maxLon,maxLat. --age-years: sample age in years BP -- search
 # radius scales automatically with age (see below).
 fillet plausibility \
-    --bbox      -130,48,-120,55 \
+    --bbox=-130,48,-120,55 \
     --age-years 14000 \
     --taxa      animals plants fungi \
     --out       plausibility/site_taxa.tsv
@@ -1032,13 +1021,13 @@ fillet plausibility \
 **Geographic bbox examples:**
 ```bash
 # Vancouver Island, BC:
---bbox -130,48,-120,55
+--bbox=-130,48,-120,55
 
 # Scotland:
---bbox -8,54,0,61
+--bbox=-8,54,0,61
 
 # Scandinavia:
---bbox 3,55,32,72
+--bbox=3,55,32,72
 
 # Tip: use https://boundingbox.klokantech.com/ to draw a box on a map and copy the CSV
 ```
@@ -1100,7 +1089,7 @@ fillet batch ... \
     --regional-prior-weight 1.0
 ```
 
-In the GUI: confirmed taxa show a green leaf badge in the tree. The Authentication panel
+In the GUI: confirmed taxa show a teal ecological-context badge in the strip beside the node. The Authentication panel
 shows `eco_support = TRUE/FALSE` for the selected taxon. Unconfirmed taxa are still fully
 shown — the prior never hides them.
 
@@ -1434,8 +1423,18 @@ fillet plot \
     --out figures/heatmap.png
 ```
 
-All chart types also work interactively in the GUI under **View → Analyze** with live
-controls and one-click export.
+The evidence heatmap draws taxa by samples from `.fillet` files, with each cell's evidence-tier symbol:
+
+```bash
+# Evidence heatmap: read counts with each cell's evidence-tier symbol (reads .fillet files)
+fillet plot --type evidence-heatmap -i results/Libraries/ -o figures/evidence_heatmap --tier-filter 1-3 --top-n 30
+# writes evidence_heatmap.pdf (editable text), .svg, .png and .tsv (the numbers)
+```
+
+All chart types also work interactively in the GUI under **View → Analyze** with live controls and one-click export. In the
+GUI, the evidence heatmap is under Analysis > Quick chart > Evidence heatmap. The "Tier symbols" toggle above the chart options
+draws the tier symbols on the Heatmap, Bubble, Bar and Damage vs Reads / Breadth charts (off by default). See
+[READING_RESULTS.md](READING_RESULTS.md) for what the symbols mean.
 
 ---
 
@@ -1742,7 +1741,7 @@ fillet metagenome --sample-id S1 --outdir results/S1 \
     --min-composite-authenticity 0.25 --yes
 
 # Plausibility:
-fillet plausibility --bbox -130,48,-120,55 --age-years 14000 \
+fillet plausibility --bbox=-130,48,-120,55 --age-years 14000 \
     --taxa animals plants --out plausibility.tsv
 
 # Assembly candidates:

@@ -220,7 +220,8 @@ class TestWording:
             assert S.TIER_WORDING_C6[k] in t, k
         leg = get("tier.legend").all_text()
         for k in (1, 2, 3, 4, 5, 6):
-            assert S.TIER_SHORT[k] in leg and S.TIER_GLYPHS[k] in leg
+            from fillet.tier_symbols import SHAPE_NAMES   # the explainer tables use plain shape names, not glyphs
+            assert S.TIER_SHORT[k] in leg and SHAPE_NAMES[k] in leg
         for i in all_ids():
             if i.startswith("tier."):
                 # W72: the only sanctioned percentages on the tier pages are those of the single measured-share constant
@@ -285,7 +286,11 @@ class TestCodeSync:
     def test_tier_colours_and_glyphs_match_the_gui_tables(self):
         cols = EX.tier_colours()
         assert set(cols) >= {0, 1, 2, 3, 4, 5, 6}
-        names = {"#50b840": "green", "#3498e0": "blue", "#c8a010": "gold", "#e08028": "orange", "#7890a0": "blue-grey", "#e03838": "red"}
+        names = {"#f5c400": "gold", "#d9dee4": "silver", "#56b4e9": "sky blue", "#cc79a7": "purple", "#8c8c8c": "grey",
+                 "#d62728": "red"}
+        from fillet import tier_symbols as ts
+        for k in (1, 2, 3, 4, 5):   # tier colours are the tier-symbol palette (tree fill == symbol)
+            assert cols[k] == ts.fill_colour(k).lower()
         leg = get("tier.legend").all_text()
         for k in (1, 2, 3, 4, 5, 6):
             assert names[cols[k]] in leg, (k, cols[k])
@@ -322,10 +327,14 @@ class TestCodeSync:
 
     def test_review_marks_and_badge_facts(self):
         src = (SRC / "gui" / "tree_graphics.py").read_text(encoding="utf-8")
-        for lit in ('"reviewed"', '"uncertain"', '"rejected"', '"contaminant"', "Evidence tier badge (bottom-left of node)",
-                    "Deconvolution badge (top-left of node)", "Fossil support badge (bottom-right of node)",
-                    "Review mark badge (top-right of node)", "self._conflicted_fraction >= 0.50"):
+        for lit in ('"reviewed"', '"uncertain"', '"rejected"', '"contaminant"', "_BadgeStripItem", "ItemIgnoresTransformations"):
             assert lit in src, lit
+        bsrc = (SRC / "badges.py").read_text(encoding="utf-8")
+        assert "CONFLICTED_THRESHOLD = 0.50" in bsrc and '"both"' in bsrc
+        t = get("tree.badges").all_text()
+        for word in ("Evidence tier", "Your review", "Ecological context", "Read caveats", "9 to 20"):
+            assert word in t, word
+        assert "globe" not in t.lower() and "leaf" not in t.lower()
 
     def test_top_taxa_facts(self):
         src = (SRC / "gui" / "top_taxa_panel.py").read_text(encoding="utf-8")

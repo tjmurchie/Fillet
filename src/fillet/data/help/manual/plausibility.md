@@ -11,7 +11,7 @@ offline database of fossil, pollen and archaeological records that works without
 
 It is a soft nudge, never a hard filter. No taxon is removed from the output because of it, a taxon
 with no useful records stays neutral, and a genuinely novel finding can still win when the rest of
-the evidence is strong. Confirmed taxa get a green leaf badge in the viewer.
+the evidence is strong. Confirmed taxa get a teal ecological-context badge beside the node in the viewer.
 
 **How a site is described.** Draw a point and pick a precision, or draw a box; give the sample age;
 and choose the organism groups (animals and plants by default). The precision sets the search

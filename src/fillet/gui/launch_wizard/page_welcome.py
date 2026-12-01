@@ -30,13 +30,13 @@ CHECKLIST = (
     ("NCBI nt BLAST database (reference sequences)", "RefKing takes the reference sequences from it. It is very large; Set up databases can download it."),
     ("NCBI taxonomy (nodes.dmp and names.dmp)", "Gives taxon names and the tree. Set up databases can download it."),
     ("KrakenUniq screening database", "Used for the fast first pass. Set up databases can build it."),
-    ("Plausibility table for your site (strongly recommended)",
-     "Takes biogeography and sample age into account. Built per site after your sample metadata is loaded."),
+    ("Optional: a regional plausibility table for your site",
+     "Per-sample tables are built automatically when the run starts; a regional table is for offline or repeatable runs."),
 )
 FLYGUIDE_TIP = ("FlyGuide fetches modern GBIF records for the per-sample plausibility table (it also needs network access "
                 "when the run starts). Optional: without it the tables use fossil and pollen records only. Set the "
                 "FLYGUIDE_DIR environment variable to its folder (the one holding gbif_query.py) if it is not found.")
-NO_DATABASES_NOTE ="No databases yet? Choose Set up databases on the next page."
+NO_DATABASES_NOTE = "No databases yet? Choose Set up databases on the Pre-setup page or the next page."
 
 
 def _intro_markdown() -> str:
@@ -59,6 +59,7 @@ class WelcomePage(WizardPageBase):
         self._state: Any = None
         self._tasks = TaskRunner(self)
         self.statuses: List[helpcore.ToolStatus] = []
+        self._flyguide_found: Any = None
         self.versions: Dict[str, str] = {}
         self._tool_rows: Dict[str, Dict[str, QLabel]] = {}
         lay = self.content_layout()
@@ -176,7 +177,7 @@ class WelcomePage(WizardPageBase):
         self.check_button = QPushButton("Check tools again")
         self.check_button.setToolTip("Look for the tools on this computer again")
         self.check_button.setAutoDefault(False)
-        self.check_button.clicked.connect(self.refresh_tools)
+        self.check_button.clicked.connect(lambda _checked=False: self.refresh_tools_async())
         self.versions_button = QPushButton("Show versions")
         self.versions_button.setToolTip("Ask each tool for its version (runs the tools briefly)")
         self.versions_button.setAutoDefault(False)
@@ -243,8 +244,58 @@ class WelcomePage(WizardPageBase):
     # ------------------------------------------------------------------ tools
 
     def refresh_tools(self) -> List[helpcore.ToolStatus]:
-        """Look the tools up on PATH (instant) and redraw the list."""
-        self.statuses = helpcore.detect_tools()
+        """Look the tools up and redraw the list (synchronous: for callers that need the result at once).
+        The page itself uses :meth:`refresh_tools_async`, which keeps the GUI thread free."""
+        self._apply_statuses(helpcore.detect_tools(), self._lookup_flyguide())
+        return self.statuses
+
+    def refresh_tools_async(self) -> None:
+        """Look the tools (and the FlyGuide folder) up in a worker thread, then redraw the list."""
+        self.check_button.setEnabled(False)
+        self._tasks.submit("tools", lambda: (helpcore.detect_tools(), self._lookup_flyguide()), self._on_tools_detected)
+
+    def _on_tools_detected(self, result: Any, error: Optional[str]) -> None:
+        self.check_button.setEnabled(True)
+        if error or not isinstance(result, tuple):
+            self.tools_summary.setText("%s Tools could not be looked up%s" % (GLYPH_ERROR, (": " + error) if error else "."))
+            return
+        self._apply_statuses(result[0], result[1])
+
+    @staticmethod
+    def _lookup_flyguide() -> Any:
+        try:
+            from fillet.wizard import sitegeo
+            return sitegeo.flyguide_dir()
+        except Exception:                                  # a broken lookup must not break the Welcome page
+            return None
+
+    def _needed_missing(self) -> List[str]:
+        """Tools this run needs that were not found. With a run state this uses the same rule as the readiness
+        checks (``helpcore.tool_needed``); fastp is only missing for good when AdapterRemoval is absent too."""
+        state = self._state
+        if state is None:
+            return helpcore.missing_required(self.statuses)
+        workflow = getattr(state, "workflow", "batch")
+
+        def option(key: str) -> Any:
+            try:
+                return state.get_option(key)
+            except Exception:                              # noqa: BLE001 - an unknown id is simply "not set"
+                return (getattr(state, "options", None) or {}).get(key)
+
+        found = {s.name for s in self.statuses if s.found}
+        out = []
+        for st in self.statuses:
+            if st.found or not helpcore.tool_needed(st.name, workflow, option):
+                continue
+            if st.name == "fastp" and "AdapterRemoval" in found:
+                continue
+            out.append(st.name)
+        return out
+
+    def _apply_statuses(self, statuses: List[helpcore.ToolStatus], flyguide: Any) -> None:
+        self.statuses = list(statuses)
+        self._flyguide_found = flyguide
         for st in self.statuses:
             if not st.found:
                 self.versions.pop(st.name, None)
@@ -253,44 +304,39 @@ class WelcomePage(WizardPageBase):
                 continue
             if st.found:
                 row["glyph"].setText(GLYPH_OK)
-                detail = self.versions.get(st.name) or ""
+                detail = self.versions.get(st.name) or (st.purpose[:1].upper() + st.purpose[1:])
                 row["detail"].setText(detail)
                 row["detail"].setToolTip("%s\n%s" % (st.path, st.purpose))
                 set_property(row["glyph"], "role", "")
             else:
+                text = helpcore.fallback_text(st.name, self.statuses)
                 row["glyph"].setText(GLYPH_ERROR)
-                row["detail"].setText("not found (%s)" % st.level_text)
+                row["detail"].setText("not found: %s" % text)
                 row["detail"].setToolTip(st.purpose[:1].upper() + st.purpose[1:] + ".")
-                set_property(row["glyph"], "role", "error" if st.required else "dim")
+                set_property(row["glyph"], "role", "error" if st.name in self._needed_missing() else "dim")
             row["glyph"].setAccessibleName("%s %s" % (st.name, "found" if st.found else "not found"))
-        self._refresh_flyguide()
-        missing = helpcore.missing_required(self.statuses)
+        self._refresh_flyguide(flyguide)
+        missing = self._needed_missing()
         if missing:
             self.tools_summary.setText("%s Not found, but needed to run: %s. You can still prepare a run here; "
                                        "install them on the computer that will run it." % (GLYPH_ERROR, ", ".join(missing)))
             set_property(self.tools_summary, "role", "warn")
         else:
-            self.tools_summary.setText("%s Every tool needed to run Fillet was found." % GLYPH_OK)
+            self.tools_summary.setText("%s Every tool needed for this run was found." % GLYPH_OK)
             set_property(self.tools_summary, "role", "dim")
-        return self.statuses
 
-    def _refresh_flyguide(self) -> None:
-        """The FlyGuide row: found (with its folder) or an optional-but-recommended warning. Never raises."""
+    def _refresh_flyguide(self, found: Any = None) -> None:
+        """The FlyGuide row: found (with its folder) or what happens without it. Never raises."""
         row = getattr(self, "_flyguide_row", None)
         if row is None:
             return
-        try:
-            from fillet.wizard import sitegeo
-            found = sitegeo.flyguide_dir()
-        except Exception:                                  # a broken lookup must not break the Welcome page
-            found = None
         if found:
             row["glyph"].setText(GLYPH_OK)
             row["detail"].setText(str(found))
             set_property(row["glyph"], "role", "")
         else:
             row["glyph"].setText(GLYPH_ERROR)
-            row["detail"].setText("not found (optional; needed for modern GBIF records in per-sample plausibility)")
+            row["detail"].setText("not found: %s" % helpcore.fallback_text("FlyGuide", self.statuses))
             set_property(row["glyph"], "role", "dim")
         row["glyph"].setAccessibleName("FlyGuide %s" % ("found" if found else "not found"))
 
@@ -313,7 +359,7 @@ class WelcomePage(WizardPageBase):
             self.tools_summary.setText("Versions could not be read%s" % ((": " + error) if error else "."))
             return
         self.versions = dict(result)
-        self.refresh_tools()
+        self._apply_statuses(self.statuses, self._flyguide_found)
 
     # ------------------------------------------------------------------ profiles
 
@@ -398,14 +444,18 @@ class WelcomePage(WizardPageBase):
         self.diagram.set_workflow(getattr(state, "workflow", "batch"), getattr(state, "options", None))
         self.refresh_recent()
         if not self.statuses:
-            self.refresh_tools()
+            self.refresh_tools_async()
+        else:
+            self._apply_statuses(self.statuses, self._flyguide_found)       # the run may now need other tools
 
     def get_state(self, state: Any) -> None:
         self._state = state
 
     def showEvent(self, event: Any) -> None:  # noqa: N802
         super().showEvent(event)
+        if self.in_transit():
+            return
         if self._state is not None:
             self.diagram.set_workflow(getattr(self._state, "workflow", "batch"), getattr(self._state, "options", None))
         if not self.statuses:
-            self.refresh_tools()
+            self.refresh_tools_async()

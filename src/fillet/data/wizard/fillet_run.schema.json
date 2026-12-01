@@ -448,6 +448,21 @@
           },
           "type": "object"
         },
+        "runtime": {
+          "additionalProperties": true,
+          "description": "Scoring settings that differ from default_config.toml (runtime).",
+          "properties": {
+            "prewarm_last_db": {
+              "description": "off, on or auto: whether to read the alignment (LAST) database into the file cache before alignment starts.",
+              "type": "string"
+            },
+            "release_kraken_cache": {
+              "description": "Asks the operating system to drop the screening (Kraken) database from its file cache once every library has been screened.",
+              "type": "boolean"
+            }
+          },
+          "type": "object"
+        },
         "summary": {
           "additionalProperties": true,
           "description": "Scoring settings that differ from default_config.toml (summary).",
@@ -920,7 +935,7 @@
           "type": "boolean"
         },
         "anchor-pull": {
-          "description": "Pull back a small, bounded anchor reference set for seeds --max-seed-rank drops entirely (default: off). Real spot-check validation (2026-09-04) recovered 54.1% of previously-orphaned reads to the correct clade with 12.1% cross-clade contamination at the default settings below...",
+          "description": "Pull back a small, bounded anchor reference set for seeds --max-seed-rank drops entirely (default: off). In one real spot-check, this recovered 54.1% of previously-orphaned reads to the correct clade with 12.1% cross-clade contamination at the default settings below -- one rea...",
           "type": "boolean"
         },
         "anchor-pull-max-descendants": {
@@ -1019,6 +1034,10 @@
         },
         "keep-chunk-mafs": {
           "description": "Delete per-chunk MAF files after merging.",
+          "type": "boolean"
+        },
+        "keep-kraken-cached": {
+          "description": "Leaves the screening (Kraken) database in the computer's file cache after screening has finished, instead of releasing it.",
           "type": "boolean"
         },
         "last-m": {
@@ -1268,6 +1287,15 @@
             "auto",
             "fastp",
             "AdapterRemoval"
+          ],
+          "type": "string"
+        },
+        "prewarm-last-db": {
+          "description": "Reads the alignment (LAST) database into the computer's file cache in one sequential pass, in the background, before alignment starts.",
+          "enum": [
+            "auto",
+            "on",
+            "off"
           ],
           "type": "string"
         },

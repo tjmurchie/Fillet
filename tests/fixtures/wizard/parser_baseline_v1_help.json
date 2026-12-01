@@ -1151,6 +1151,20 @@
     "type": "float"
    },
    {
+    "action": "_StoreTrueAction",
+    "choices": null,
+    "default": "False",
+    "dest": "keep_kraken_cached",
+    "group": "Stage 1: Taxonomic screening",
+    "help": "Keep the Kraken screening database in the operating system's page cache after screening has finished (default: it is released, so the memory is free for the alignment database; Linux only, no effect elsewhere). Does not change any result. Config key: [runtime] release_kraken_cache.",
+    "nargs": 0,
+    "option_strings": [
+     "--keep-kraken-cached"
+    ],
+    "required": false,
+    "type": ""
+   },
+   {
     "action": "_StoreAction",
     "choices": null,
     "default": "None",
@@ -1254,7 +1268,7 @@
     "default": "False",
     "dest": "anchor_pull",
     "group": "Stage 2: Subset LAST database",
-    "help": "Pull back a small, bounded anchor reference set for seeds --max-seed-rank drops entirely (default: off). Real spot-check validation (2026-09-04) recovered 54.1%% of previously-orphaned reads to the correct clade with 12.1%% cross-clade contamination at the default settings below -- one real data point, opt-in pending broader validation.",
+    "help": "Pull back a small, bounded anchor reference set for seeds --max-seed-rank drops entirely (default: off). In one real spot-check, this recovered 54.1%% of previously-orphaned reads to the correct clade with 12.1%% cross-clade contamination at the default settings below -- one real data point, opt-in pending broader validation.",
     "nargs": 0,
     "option_strings": [
      "--anchor-pull"
@@ -1637,6 +1651,24 @@
     ],
     "required": false,
     "type": "int"
+   },
+   {
+    "action": "_StoreAction",
+    "choices": [
+     "'auto'",
+     "'on'",
+     "'off'"
+    ],
+    "default": "None",
+    "dest": "prewarm_last_db",
+    "group": "Stage 3: LAST alignment",
+    "help": "Read the LAST alignment database into memory with one sequential pass (in a background thread) before alignment: off, on, or auto (on only when the database folder is on a network file system and less than about 90%% resident). Helps when the database is memory-mapped from network storage. Does not change any result (default: off). Config key: [runtime] prewarm_last_db.",
+    "nargs": null,
+    "option_strings": [
+     "--prewarm-last-db"
+    ],
+    "required": false,
+    "type": ""
    },
    {
     "action": "_StoreAction",
@@ -5142,7 +5174,7 @@
     "default": "'server'",
     "dest": "build_tier",
     "group": "options",
-    "help": "Resource tier controlling krakenuniq-build's --max-db-size k-mer-set shrink and the preflight disk-space check (default: server). workstation: --max-db-size 180GB, ~400GB free disk needed, for a single machine (a few hundred GB RAM). server: --max-db-size 700GB, ~1.4TB free disk needed, for a lab server (~1TB RAM). hpc: no shrink (full-resolution DB), ~1.5TB free disk needed, peak RAM roughly equal to the final (unshrunk) k-mer database size. NOTE: 'no shrink' does NOT mean full-unfiltered-NT scale -- this tool always builds the reduced kraken-screening library (excludes eukaryote nuclear genomes/ predicted sequences/synthetic constructs) regardless of tier; a real completed production build (2026-09-09) confirmed that unshrunk library is ~738GB, not tens of TB, so hpc is now a practical default for any ~1TB+-RAM/~1.5TB+-free-disk host, not a rare special-infrastructure-only choice (server's own 700GB shrink target barely differs from hpc's real unshrunk size now). Wall-clock time: that same production build (work_on_disk=False) finished its set_lcas step in ~7h15m for 3,273,146 sequences -- krakenuniq-build's own reported total was 19h41m30s, Fillet's wrapper total 23.31h. workstation/server's own shrunk scale is not independently timed yet -- budget generously there. See FILLET_MANUAL.md §6.10.1 for the full derivation and the still-open work_on_disk RAM-fit caveat.",
+    "help": "Resource tier controlling krakenuniq-build's --max-db-size k-mer-set shrink and the preflight disk-space check (default: server). workstation: --max-db-size 180GB, ~400GB free disk needed, for a single machine (a few hundred GB RAM). server: --max-db-size 700GB, ~1.4TB free disk needed, for a lab server (~1TB RAM). hpc: no shrink (full-resolution DB), ~1.5TB free disk needed, peak RAM roughly equal to the final (unshrunk) k-mer database size. NOTE: 'no shrink' does NOT mean full-unfiltered-NT scale -- this tool always builds the reduced kraken-screening library (excludes eukaryote nuclear genomes/ predicted sequences/synthetic constructs) regardless of tier; a real completed build confirmed that the unshrunk library is ~738GB, not tens of TB, so hpc is now a practical default for any ~1TB+-RAM/~1.5TB+-free-disk host, not a rare special-infrastructure-only choice (server's own 700GB shrink target barely differs from hpc's real unshrunk size now). Wall-clock time: that same production build (work_on_disk=False) finished its set_lcas step in ~7h15m for 3,273,146 sequences -- krakenuniq-build's own reported total was 19h41m30s, Fillet's wrapper total 23.31h. workstation/server's own shrunk scale is not independently timed yet -- budget generously there. See FILLET_MANUAL.md §6.10.1 for the full derivation and the still-open work_on_disk RAM-fit caveat.",
     "nargs": null,
     "option_strings": [
      "--build-tier"
@@ -5170,7 +5202,7 @@
     "default": "True",
     "dest": "work_on_disk",
     "group": "options",
-    "help": "Let krakenuniq-build use its default RAM-resident (-M) mode instead of --work-on-disk. Default: --work-on-disk (disk-backed) stays on, matching prior behavior -- NOT flipped by default despite favorable evidence below, since that evidence doesn't cover the case where the k-mer database doesn't comfortably fit in host RAM. A real production build (2026-09-09) with this flag set found its set_lcas step ran ~66x faster per-sequence than the disk-backed default, when the resulting ~730GB k-mer database comfortably fit a ~2TB-RAM host -- worth trying if your host RAM clearly exceeds your target database size (see FILLET_MANUAL.md §6.10.2 for the full numbers).",
+    "help": "Let krakenuniq-build use its default RAM-resident (-M) mode instead of --work-on-disk. Default: --work-on-disk (disk-backed) stays on, matching prior behavior -- NOT flipped by default despite favorable evidence below, since that evidence doesn't cover the case where the k-mer database doesn't comfortably fit in host RAM. In one measured build with this flag set, we found its set_lcas step ran ~66x faster per-sequence than the disk-backed default, when the resulting ~730GB k-mer database comfortably fit a ~2TB-RAM host -- worth trying if your host RAM clearly exceeds your target database size (see FILLET_MANUAL.md §6.10.2 for the full numbers).",
     "nargs": 0,
     "option_strings": [
      "--no-work-on-disk"
@@ -5323,7 +5355,7 @@
     "default": "None",
     "dest": "packrat_data_dir",
     "group": "options",
-    "help": "Use an already-downloaded USGS Packrat Midden DB CSV-tables directory instead of auto-downloading it. Currently the ONLY reliable way to include this source: ScienceBase's public item API (which auto-download depends on) is confirmed blocked by a Cloudflare bot-challenge as of 2026-09-21 -- download the '..._csv_data_tables' folder manually from https://www.sciencebase.gov/catalog/item/5f723cbb82cef8d183971808 in a real browser and point this at it.",
+    "help": "Use an already-downloaded USGS Packrat Midden DB CSV-tables directory instead of auto-downloading it. Currently the ONLY reliable way to include this source: ScienceBase's public item API (which auto-download depends on) is confirmed blocked by a Cloudflare bot-challenge when last tested -- download the '..._csv_data_tables' folder manually from https://www.sciencebase.gov/catalog/item/5f723cbb82cef8d183971808 in a real browser and point this at it.",
     "nargs": null,
     "option_strings": [
      "--packrat-data-dir"
@@ -8450,6 +8482,20 @@
     "type": ""
    },
    {
+    "action": "_StoreTrueAction",
+    "choices": null,
+    "default": "False",
+    "dest": "keep_kraken_cached",
+    "group": "Stage 1: Taxonomic screening",
+    "help": "Keep the Kraken screening database in the operating system's page cache after screening has finished (default: it is released, so the memory is free for the alignment database; Linux only, no effect elsewhere). Does not change any result. Config key: [runtime] release_kraken_cache.",
+    "nargs": 0,
+    "option_strings": [
+     "--keep-kraken-cached"
+    ],
+    "required": false,
+    "type": ""
+   },
+   {
     "action": "_StoreAction",
     "choices": null,
     "default": "None",
@@ -8553,7 +8599,7 @@
     "default": "False",
     "dest": "anchor_pull",
     "group": "Stage 2: Subset LAST database",
-    "help": "Pull back a small, bounded anchor reference set for seeds --max-seed-rank drops entirely (default: off). Those seeds otherwise get ZERO reference representation, which can orphan real reads whose true source sits under them. Real spot-check validation (2026-09-04) recovered 54.1%% of previously-orphaned reads to the correct clade with 12.1%% cross-clade contamination at the default settings below -- one real data point, opt-in pending broader validation. NOT SUPPORTED on this single-sample 'fillet metagenome' path (hard error if passed) -- use 'fillet batch' instead, which builds the shared DB anchor-pull needs. 'fillet batch-metagenome' does not support it either (separate pipeline engine, no anchor-pull implementation) -- this is a documented scope limit, not an oversight.",
+    "help": "Pull back a small, bounded anchor reference set for seeds --max-seed-rank drops entirely (default: off). Those seeds otherwise get ZERO reference representation, which can orphan real reads whose true source sits under them. In one real spot-check, this recovered 54.1%% of previously-orphaned reads to the correct clade with 12.1%% cross-clade contamination at the default settings below -- one real data point, opt-in pending broader validation. NOT SUPPORTED on this single-sample 'fillet metagenome' path (hard error if passed) -- use 'fillet batch' instead, which builds the shared DB anchor-pull needs. 'fillet batch-metagenome' does not support it either (separate pipeline engine, no anchor-pull implementation) -- this is a documented scope limit, not an oversight.",
     "nargs": 0,
     "option_strings": [
      "--anchor-pull"
@@ -8746,7 +8792,7 @@
     "default": "'organelles-prokaryotes'",
     "dest": "ref_mode",
     "group": "Stage 2: Subset LAST database",
-    "help": "Two-pass tier-sorted reference selection mode [default: organelles-prokaryotes]. Sequences are classified into priority tiers before extraction: (1) organelle genomes (mito/chloroplast), (2) RefSeq complete chromosomes/bacterial genomes, (3) RefSeq transcripts (NM_/NR_), (4) barcoding markers (COI/ITS/16S/rbcL/matK/cytb), (5) long GenBank (≥1kb), (6) predicted sequences (XM_/XR_, capped). organelles-prokaryotes: like organelles-markers but adds nuclear_chrom_cap=1 with max 15 Mb — admits complete bacterial/archaeal genomes while blocking large eukaryote chromosomes. organelles-prokaryotes-no-plant-mito: identical to organelles-prokaryotes except plant mitochondrial references are excluded (plant chloroplast references are unaffected; other kingdoms are unaffected). NOT RECOMMENDED -- validated 2026-09-17 to measurably INCREASE false positives in plant taxa (+22.6%% aggregate FP), even in samples with no true plant-mitochondrial reads at all, because plant mitochondrial genomes commonly carry chloroplast-derived 'promiscuous DNA' that lets a genuine chloroplast read also hit a related species' plant-mito reference; that competing hit is what keeps Fillet's LCA at a safe higher rank instead of committing to one wrong species. Kept only as an explicit opt-in for cases needing to test/exclude plant-mito coverage specifically, never recommended as a default. See project docs / phase15_vs_15.5_comparison.md for the full validation. Scaffold/unplaced contigs are excluded in all modes. 'full': all tiers with per-type sub-caps (best for complex samples). 'organelles-markers': organelle genomes + barcode markers only (smaller DB, good for aDNA with expected organelle coverage). 'organelles-only': organelle genomes only (minimal DB, fastest build). When --ref-mode is set, it replaces --ref-scope filtering.",
+    "help": "Two-pass tier-sorted reference selection mode [default: organelles-prokaryotes]. Sequences are classified into priority tiers before extraction: (1) organelle genomes (mito/chloroplast), (2) RefSeq complete chromosomes/bacterial genomes, (3) RefSeq transcripts (NM_/NR_), (4) barcoding markers (COI/ITS/16S/rbcL/matK/cytb), (5) long GenBank (≥1kb), (6) predicted sequences (XM_/XR_, capped). organelles-prokaryotes: like organelles-markers but adds nuclear_chrom_cap=1 with max 15 Mb — admits complete bacterial/archaeal genomes while blocking large eukaryote chromosomes. organelles-prokaryotes-no-plant-mito: identical to organelles-prokaryotes except plant mitochondrial references are excluded (plant chloroplast references are unaffected; other kingdoms are unaffected). NOT RECOMMENDED -- validated on simulated data to INCREASE false positives in plant taxa (about +23%% aggregate FP), even in samples with no true plant-mitochondrial reads at all, because plant mitochondrial genomes commonly carry chloroplast-derived 'promiscuous DNA' that lets a genuine chloroplast read also hit a related species' plant-mito reference; that competing hit is what keeps Fillet's LCA at a safe higher rank instead of committing to one wrong species. Kept only as an explicit opt-in for cases needing to test/exclude plant-mito coverage specifically, never recommended as a default. See FILLET_MANUAL.md section 6.3. Scaffold/unplaced contigs are excluded in all modes. 'full': all tiers with per-type sub-caps (best for complex samples). 'organelles-markers': organelle genomes + barcode markers only (smaller DB, good for aDNA with expected organelle coverage). 'organelles-only': organelle genomes only (minimal DB, fastest build). When --ref-mode is set, it replaces --ref-scope filtering.",
     "nargs": null,
     "option_strings": [
      "--ref-mode"
@@ -8964,6 +9010,24 @@
     ],
     "required": false,
     "type": "int"
+   },
+   {
+    "action": "_StoreAction",
+    "choices": [
+     "'auto'",
+     "'on'",
+     "'off'"
+    ],
+    "default": "None",
+    "dest": "prewarm_last_db",
+    "group": "Stage 3: LAST alignment",
+    "help": "Read the LAST alignment database into memory with one sequential pass (in a background thread) before alignment: off, on, or auto (on only when the database folder is on a network file system and less than about 90%% resident). Helps when the database is memory-mapped from network storage. Does not change any result (default: off). Config key: [runtime] prewarm_last_db.",
+    "nargs": null,
+    "option_strings": [
+     "--prewarm-last-db"
+    ],
+    "required": false,
+    "type": ""
    },
    {
     "action": "_StoreTrueAction",
@@ -10769,7 +10833,7 @@
     "default": "None",
     "dest": "input",
     "group": "options",
-    "help": "One or more taxon_summary.tsv files (from fillet classify).",
+    "help": "One or more taxon_summary.tsv files (from fillet classify). For --type evidence-heatmap: .fillet files and/or a folder holding them (every sample becomes a column).",
     "nargs": "+",
     "option_strings": [
      "--input",
@@ -10787,12 +10851,13 @@
      "'heatmap'",
      "'strat'",
      "'strat-climate'",
-     "'damage'"
+     "'damage'",
+     "'evidence-heatmap'"
     ],
     "default": "'bar'",
     "dest": "plot_type",
     "group": "options",
-    "help": "Plot type: bar, stacked (bar), bubble, heatmap, strat (stratigraphic), strat-climate (strat + climate proxy), damage. Default: bar.",
+    "help": "Plot type: bar, stacked (bar), bubble, heatmap, strat (stratigraphic), strat-climate (strat + climate proxy), damage, evidence-heatmap (taxa x samples, one number per cell, each cell marked with its evidence tier; reads .fillet files). Default: bar.",
     "nargs": null,
     "option_strings": [
      "--type"
@@ -10806,13 +10871,44 @@
     "default": "None",
     "dest": "out",
     "group": "options",
-    "help": "Output file path. Extension determines format: .png or .svg.",
+    "help": "Output file path. Extension determines format: .png or .svg. For evidence-heatmap the extension is dropped and PDF (editable text), SVG, PNG and the TSV of the plotted numbers are all written next to each other.",
     "nargs": null,
     "option_strings": [
      "--out",
      "-o"
     ],
     "required": true,
+    "type": ""
+   },
+   {
+    "action": "_StoreAction",
+    "choices": null,
+    "default": "None",
+    "dest": "tier_filter",
+    "group": "options",
+    "help": "evidence-heatmap only: show only taxa that reach one of these evidence tiers in at least one sample, and symbols only for those tiers (e.g. 1,2,3 or 1-3). Default: all tiers.",
+    "nargs": null,
+    "option_strings": [
+     "--tier-filter"
+    ],
+    "required": false,
+    "type": ""
+   },
+   {
+    "action": "_StoreAction",
+    "choices": [
+     "'direct'",
+     "'cumulative'"
+    ],
+    "default": "'direct'",
+    "dest": "cells",
+    "group": "options",
+    "help": "evidence-heatmap only: the number in each cell: reads assigned directly to the taxon (default) or reads of the taxon and its descendants.",
+    "nargs": null,
+    "option_strings": [
+     "--cells"
+    ],
+    "required": false,
     "type": ""
    },
    {

@@ -534,10 +534,8 @@ class TestSpiderNodeNaNRadiusIsNeutralNotTheFloor:
 
 
 class TestEcoSupportBadge:
-    """2026-07 audit finding: eco_support (GBIF/palaeo regional-taxa confirmation)
-    was correctly computed with cross-sample fallback (_LayoutNode.eco_support)
-    and copied onto _NodeItem (self._eco_support) but never actually drawn --
-    no badge anywhere in the tree, unlike fos_support's fossil badge."""
+    """eco_support (GBIF/palaeo regional-taxa confirmation) is carried by the node's badge strip as the
+    "context: regional" badge (badges.py). It used to be an emoji in a font that does not exist on Linux."""
 
     def _node_item(self, eco_support):
         data = {
@@ -547,27 +545,25 @@ class TestEcoSupportBadge:
         layout_node = _LayoutNode(data, depth=0, parent=None)
         return _NodeItem(layout_node, radius=10.0, color=QColor("#888888"), sample_colors={})
 
-    def test_eco_support_true_draws_globe_badge(self):
+    def test_node_paint_draws_no_text_or_emoji(self):
         item = self._node_item(eco_support=True)
         painter = MagicMock()
         item._paint_impl(painter)
-        texts = [c.args[-1] for c in painter.drawText.call_args_list]
-        assert "\U0001F30D" in texts
+        assert painter.drawText.call_count == 0
 
-    def test_eco_support_false_draws_no_globe_badge(self):
+    def test_eco_support_true_gives_regional_context_badge(self):
+        item = self._node_item(eco_support=True)
+        assert [b.key for b in item.badge_list()] == [("context", "regional")]
+
+    def test_eco_support_false_gives_no_context_badge(self):
         item = self._node_item(eco_support=False)
-        painter = MagicMock()
-        item._paint_impl(painter)
-        texts = [c.args[-1] for c in painter.drawText.call_args_list]
-        assert "\U0001F30D" not in texts
+        assert item.badge_list() == []
 
 
 class TestEcoGateFlagBadge:
-    """Phase 4 of the graduated-plausibility plan: extend the eco badge to also
-    draw (in a different color) when eco_implausibility_flag/organelle_gap_flag
-    fired -- these are mutually exclusive with eco_support=True (the flag only
-    fires when eco_support is confidently False), so this is a 3-state badge:
-    green (eco_support), red (gate flagged), or absent (neither)."""
+    """Phase 4 of the graduated-plausibility plan: eco_implausibility_flag / organelle_gap_flag are mutually
+    exclusive with eco_support=True (the flag only fires when eco_support is confidently False). On the tree they
+    are the "context: flagged" badge (hollow warning ring); eco_support is "context: regional"."""
 
     def _node_item(self, metrics):
         data = {
@@ -612,34 +608,26 @@ class TestEcoGateFlagBadge:
         assert layout_node.eco_implausibility_flag is True
         assert layout_node.eco_gate_weight == pytest.approx(0.4)
 
-    def test_gate_flagged_draws_globe_badge_when_eco_support_false(self):
-        item = self._node_item({
-            "eco_support": False, "eco_implausibility_flag": True,
-            "eco_implausibility_weight": 0.5,
-        })
-        painter = MagicMock()
-        item._paint_impl(painter)
-        texts = [c.args[-1] for c in painter.drawText.call_args_list]
-        assert "\U0001F30D" in texts
+    def test_gate_flagged_gives_flagged_context_badge_when_eco_support_false(self):
+        item = self._node_item({"eco_support": False, "eco_implausibility_flag": True,
+                                "eco_implausibility_weight": 0.5})
+        assert [b.key for b in item.badge_list()] == [("context", "flagged")]
 
-    def test_eco_support_true_takes_precedence_over_gate_flag(self):
-        """Shouldn't happen in practice (mutually exclusive upstream), but the
-        badge logic itself must not draw the globe twice if both are somehow set."""
-        item = self._node_item({
-            "eco_support": True, "eco_implausibility_flag": True,
-            "eco_implausibility_weight": 0.5,
-        })
-        painter = MagicMock()
-        item._paint_impl(painter)
-        texts = [c.args[-1] for c in painter.drawText.call_args_list]
-        assert texts.count("\U0001F30D") == 1
+    def test_gate_flag_takes_precedence_over_eco_support(self):
+        """Per sample the two are mutually exclusive upstream, but a multi-sample node can be flagged in one sample
+        and regional-listed in another: the badge logic gives ONE context badge and the warning wins (flagged >
+        fossil > regional)."""
+        item = self._node_item({"eco_support": True, "eco_implausibility_flag": True,
+                                "eco_implausibility_weight": 0.5})
+        assert [b.key for b in item.badge_list()] == [("context", "flagged")]
 
-    def test_neither_flag_draws_no_globe_badge(self):
+    def test_organelle_gap_flag_also_gives_flagged_badge(self):
+        item = self._node_item({"organelle_gap_flag": True, "organelle_gap_weight": 0.3})
+        assert [b.key for b in item.badge_list()] == [("context", "flagged")]
+
+    def test_neither_flag_gives_no_context_badge(self):
         item = self._node_item({"eco_support": False})
-        painter = MagicMock()
-        item._paint_impl(painter)
-        texts = [c.args[-1] for c in painter.drawText.call_args_list]
-        assert "\U0001F30D" not in texts
+        assert item.badge_list() == []
 
 
 class TestForceShowLabelOverride:

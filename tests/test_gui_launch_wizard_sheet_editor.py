@@ -376,7 +376,7 @@ def test_new_blank_sheet_kinds(tmp_path):
     page.set_state(WizardState(workflow="batch", name="demo"))
     page.new_blank_sheet("Ecology")
     sheet = page.model().sheet()
-    assert sheet.columns == sheetedit.template_columns("Ecology") and sheet.rows == [] and page.edited_sheet() is sheet
+    assert sheet.columns == sheetedit.template_columns("Ecology") and len(sheet.rows) == 1 and not any(sheet.rows[0]) and page.edited_sheet() is sheet
     assert "latitude" in sheet.columns and page.column_set.currentText() == "All"
     QApplication.clipboard().setText("lib1\ts1")
     assert page.paste_cells() and values(page, "library_id") == ["lib1"] and values(page, "sample_id") == ["s1"]

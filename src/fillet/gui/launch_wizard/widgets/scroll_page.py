@@ -18,12 +18,12 @@ from __future__ import annotations
 
 from typing import Any, Dict, Iterable, List, Optional, Sequence
 
-from qtpy.QtCore import QSettings, Qt, Signal
+from qtpy.QtCore import QEvent, QSettings, Qt, Signal
 from qtpy.QtGui import QPainter, QPalette
 from qtpy.QtWidgets import (QFrame, QLabel, QScrollArea, QSizePolicy, QSplitter, QSplitterHandle, QToolButton,
                             QVBoxLayout, QWidget, QWizardPage)
 
-from ..style import SPACE_L, SPACE_M, SPACE_S, escape_amp
+from ..style import SPACE_L, SPACE_M, SPACE_S, escape_amp, set_property
 from .help_panel import HelpPanel
 
 SETTINGS_GROUP = "launchWizard"
@@ -32,6 +32,14 @@ MIN_HELP_WIDTH = 220
 MIN_CENTRAL_WIDTH = 460         # the page keeps at least this much room while the help panel is docked beside it
 OVERLAY_MARGIN = 80             # in overlay mode this much of the page stays visible (dimmed) next to the panel
 OVERLAY_HINT = "Close panel to see the full page"
+
+
+def widget_in_transit(widget: QWidget) -> bool:
+    """True while a step-list jump walks past the wizard page that contains *widget* (show-time side work is skipped)."""
+    parent: Optional[QWidget] = widget
+    while parent is not None and not isinstance(parent, WizardPageBase):
+        parent = parent.parentWidget()
+    return bool(parent is not None and parent.in_transit())
 
 
 class _GripHandle(QSplitterHandle):
@@ -89,6 +97,7 @@ class WizardPageBase(QWizardPage):
 
     def __init__(self, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
+        self._polish_dirty = True
         self._fields: Dict[str, QWidget] = {}
         self._help_collapsed = False
         self._help_width = DEFAULT_HELP_WIDTH
@@ -144,6 +153,8 @@ class WizardPageBase(QWizardPage):
         self._footer.setVisible(False)
         left_lay.addWidget(self._footer)
         self._splitter.addWidget(self._left)
+        self._content.installEventFilter(self)
+        self._footer.installEventFilter(self)
 
         self.help_panel = HelpPanel()
         self.help_panel.setMinimumWidth(MIN_HELP_WIDTH)     # lets the page (and the window) get narrow enough for the overlay
@@ -217,6 +228,7 @@ class WizardPageBase(QWizardPage):
 
     def register_field(self, field_id: str, widget: QWidget) -> None:
         self._fields[field_id] = widget
+        self._polish_dirty = True
 
     def field_ids(self) -> List[str]:
         return list(self._fields)
@@ -248,14 +260,25 @@ class WizardPageBase(QWizardPage):
     def _settings(self) -> QSettings:
         return QSettings("TackleBox", "Fillet")
 
+    def _help_cache(self) -> Optional[Dict[str, Any]]:
+        """The window's in-memory copy of the help settings (None for a page that is not in a wizard window)."""
+        cache = getattr(self.wizard(), "help_settings_cache", None)
+        return cache if isinstance(cache, dict) else None
+
     def _load_help_settings(self) -> None:
-        s = self._settings()
-        collapsed = s.value(SETTINGS_GROUP + "/helpCollapsed", False)
-        self._help_collapsed = str(collapsed).lower() in ("true", "1")
-        try:
-            self._help_width = max(MIN_HELP_WIDTH, int(s.value(SETTINGS_GROUP + "/helpWidth", DEFAULT_HELP_WIDTH)))
-        except (TypeError, ValueError):
-            self._help_width = DEFAULT_HELP_WIDTH
+        cache = self._help_cache()
+        if cache is not None and "collapsed" in cache:          # read the settings once per window, not on every page show
+            self._help_collapsed, self._help_width = bool(cache["collapsed"]), int(cache["width"])
+        else:
+            s = self._settings()
+            collapsed = s.value(SETTINGS_GROUP + "/helpCollapsed", False)
+            self._help_collapsed = str(collapsed).lower() in ("true", "1")
+            try:
+                self._help_width = max(MIN_HELP_WIDTH, int(s.value(SETTINGS_GROUP + "/helpWidth", DEFAULT_HELP_WIDTH)))
+            except (TypeError, ValueError):
+                self._help_width = DEFAULT_HELP_WIDTH
+            if cache is not None:
+                cache.update(collapsed=self._help_collapsed, width=self._help_width)
         self.help_panel.setVisible(not self._help_collapsed)
         self._sync_toggle()
 
@@ -263,6 +286,9 @@ class WizardPageBase(QWizardPage):
         s = self._settings()
         s.setValue(SETTINGS_GROUP + "/helpCollapsed", self._help_collapsed)
         s.setValue(SETTINGS_GROUP + "/helpWidth", self._help_width)
+        cache = self._help_cache()
+        if cache is not None:
+            cache.update(collapsed=self._help_collapsed, width=self._help_width)
 
     def help_collapsed(self) -> bool:
         return self._help_collapsed
@@ -347,6 +373,10 @@ class WizardPageBase(QWizardPage):
         if want_overlay and not self._help_overlay:
             self.help_panel.setParent(self)
             self._help_overlay = True
+            self._help_collapsed = True        # a floating panel covers half the page: start closed (the ? toggle opens it)
+            cache = self._help_cache()         # in this window only; the saved preference for a wide window is untouched
+            if cache is not None:
+                cache.update(collapsed=True, width=self._help_width)
         elif not want_overlay and self._help_overlay:
             self._splitter.addWidget(self.help_panel)
             self._help_overlay = False
@@ -363,7 +393,6 @@ class WizardPageBase(QWizardPage):
             if show_scrim:
                 self._help_scrim.raise_()
                 self.help_panel.raise_()
-        self._toggle.setProperty("overlay", bool(show_scrim))
         self._sync_toggle()
 
     def _sync_toggle(self) -> None:
@@ -371,11 +400,10 @@ class WizardPageBase(QWizardPage):
         self._toggle.setText("< Help" if collapsed else "Hide help >")
         self._toggle.setToolTip("Show the help panel" if collapsed
                                 else "Hide the help panel to give the page the full width")
-        strong = self._help_overlay and not collapsed
-        self._toggle.setStyleSheet(
-            "QToolButton#helpToggle { background: palette(highlight); color: palette(highlighted-text); "
-            "border: %dpx solid palette(highlighted-text); border-radius: 4px; padding: 3px 8px; font-weight: 600; }"
-            % (3 if strong else 1))
+        # The look comes from the wizard style sheet (``QToolButton#helpToggle`` and its ``[overlay="true"]`` variant);
+        # only the dynamic property is set here, and only when it changed (no style-sheet parse per page show).
+        strong = bool(self._help_overlay and not collapsed)
+        set_property(self._toggle, "overlay", strong)
         self._place_toggle()
 
     def _place_toggle(self) -> None:
@@ -422,6 +450,8 @@ class WizardPageBase(QWizardPage):
         Returns the number of labels changed."""
         changed = 0
         for label in self._content.findChildren(QLabel):
+            if label.property("noWrap"):
+                continue                        # badges and counters that must stay on one line
             if not label.wordWrap() and len(label.text()) >= min_chars and label.pixmap() is None:
                 label.setWordWrap(True)
                 changed += 1
@@ -432,20 +462,38 @@ class WizardPageBase(QWizardPage):
         from .control_tips import apply_control_tips
         return apply_control_tips(self)
 
+    def mark_polish_dirty(self) -> None:
+        """Say that widgets were added (or changed) since the last :meth:`polish_content`, so the next call does its work."""
+        self._polish_dirty = True
+
+    def eventFilter(self, obj: Any, event: Any) -> bool:  # noqa: N802
+        # A widget added straight to the content or footer area marks the page dirty (no tree walk to find out).
+        if event.type() == QEvent.Type.ChildAdded and (obj is self._content or obj is self._footer):
+            self._polish_dirty = True
+        return super().eventFilter(obj, event)
+
     def polish_content(self) -> bool:
-        """Apply the control tooltips and label wrapping; skipped when no widget was added since the last call.
+        """Apply the control tooltips and label wrapping; skipped when nothing was added since the last call
+        (a dirty flag set by ``make_row``, ``register_field``, ``set_state`` and child-added events: no widget-tree walk).
         Returns True when it did the work."""
-        count = len(self._content.findChildren(QWidget)) + len(self._footer.findChildren(QWidget))
-        if count == getattr(self, "_polished_count", -1):
+        if not self._polish_dirty:
             return False
-        self._polished_count = count
         self.apply_control_tips()
         self.wrap_long_labels()
+        self._polish_dirty = False
         return True
+
+    def in_transit(self) -> bool:
+        """True while a step-list jump merely walks past this page (it is not where the jump ends): skip show work."""
+        fn = getattr(self.wizard(), "is_transit_page", None)
+        return bool(fn(self)) if fn is not None else False
 
     def showEvent(self, event: Any) -> None:  # noqa: N802
         super().showEvent(event)
-        self.polish_content()
+        if self.in_transit():
+            return
+        if self._polish_dirty:                  # (a page is shown twice per step; the second show has nothing to polish)
+            self.polish_content()
         self._load_help_settings()         # the open state and width are shared by every page
         self._update_help_mode()
         self._apply_splitter_sizes()

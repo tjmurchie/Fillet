@@ -8,7 +8,8 @@ from __future__ import annotations
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 from qtpy.QtCore import QEvent, QObject, Qt, QTimer, Signal
-from qtpy.QtWidgets import QLabel, QLineEdit, QListWidget, QListWidgetItem, QPushButton, QVBoxLayout, QWidget
+from qtpy.QtWidgets import (QFrame, QLabel, QLineEdit, QListWidget, QListWidgetItem, QPushButton, QScrollArea, QSizePolicy,
+                            QVBoxLayout, QWidget)
 
 from fillet.wizard import controltips
 
@@ -22,6 +23,13 @@ SIDE_WIDTH = 260
 LOGO_HEIGHT = 56
 SEARCH_DELAY_MS = 150
 SEARCH_LIST_HEIGHT = 260
+STEPS_MIN_HEIGHT = 120
+
+
+def version_text() -> str:
+    """``Fillet 1.1.0 - Launch wizard``."""
+    from fillet import __version__
+    return "Fillet %s - Launch wizard" % __version__
 
 
 class Stepper(QWidget):
@@ -56,6 +64,13 @@ class Stepper(QWidget):
             lay.addWidget(self.logo)
         else:
             self.logo.setVisible(False)
+        # "Fillet <version> - Launch wizard", the same identification line the main GUI splash shows
+        self.version_label = QLabel(version_text())
+        self.version_label.setObjectName("stepperVersion")
+        self.version_label.setProperty("role", "dim")
+        self.version_label.setAccessibleName("Fillet version")
+        self.version_label.setWordWrap(False)
+        lay.addWidget(self.version_label)
         self._build_search(lay)
         self.heading = QLabel("STEPS")
         self.heading.setProperty("role", "dim")
@@ -67,13 +82,36 @@ class Stepper(QWidget):
         self.return_button.setVisible(False)
         self.return_button.clicked.connect(lambda _checked=False: self.return_requested.emit())
         lay.addWidget(self.return_button)
-        self._steps_layout = QVBoxLayout()
+        # The step buttons live in a vertical-only scroll area so a short window scrolls them instead of squashing them.
+        self._steps_scroll = QScrollArea()
+        self._steps_scroll.setObjectName("stepperSteps")
+        self._steps_scroll.setWidgetResizable(True)
+        self._steps_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self._steps_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self._steps_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self._steps_scroll.setMinimumHeight(STEPS_MIN_HEIGHT)
+        self._steps_scroll.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Preferred)
+        self._steps_scroll.setAccessibleName("Steps")
+        self._steps_body = QWidget()
+        self._steps_body.setObjectName("stepperStepsBody")
+        self._steps_layout = QVBoxLayout(self._steps_body)
+        self._steps_layout.setContentsMargins(0, 0, 0, 0)
         self._steps_layout.setSpacing(2)
-        lay.addLayout(self._steps_layout)
+        self._steps_layout.addStretch(1)
+        self._steps_scroll.setWidget(self._steps_body)
+        self._steps_scroll.viewport().setAutoFillBackground(False)      # the sidebar colour shows through (not white)
+        self._steps_body.setAutoFillBackground(False)
+        lay.addWidget(self._steps_scroll)
         lay.addSpacing(SPACE_M)
         self.validation = ValidationBar(page_titles)
         lay.addWidget(self.validation)
+        self._outer = lay
+        self._idx_steps = lay.indexOf(self._steps_scroll)
+        self._idx_validation = lay.indexOf(self.validation)
         lay.addStretch(1)
+        self._idx_tail = lay.count() - 1
+        self._apply_list_stretch(False)
+        self.validation._toggle.toggled.connect(self._apply_list_stretch)
         self.draft_label = QLabel("")
         self.draft_label.setObjectName("sideDraft")
         self.draft_label.setProperty("role", "dim")
@@ -88,6 +126,15 @@ class Stepper(QWidget):
         self._log.setAccessibleName("Session log path")
         lay.addWidget(self._log)
         self.set_log_path(None)
+
+    def _apply_list_stretch(self, list_open: bool) -> None:
+        """With the findings list open it gets twice the share of the step list (both scroll); closed, spare height is
+        left empty below the validation summary."""
+        lay = self._outer
+        lay.setStretch(self._idx_steps, 1)
+        lay.setStretch(self._idx_validation, 2 if list_open else 0)
+        lay.setStretch(self._idx_tail, 0)
+        self.logo.setVisible(bool(self.logo.pixmap() and not self.logo.pixmap().isNull()) and not list_open)
 
     # ------------------------------------------------------------------ settings search
 
@@ -226,7 +273,7 @@ class Stepper(QWidget):
             button.setFocusPolicy(Qt.FocusPolicy.TabFocus)
             button.clicked.connect(lambda _checked=False, p=pid: self.jump_requested.emit(p))
             self._buttons[pid] = button
-            self._steps_layout.addWidget(button)
+            self._steps_layout.insertWidget(self._steps_layout.count() - 1, button)
             self._states.setdefault(pid, "unvisited")
             self._refresh_button(pid)
 

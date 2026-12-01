@@ -176,9 +176,12 @@ def summarise(sheet: Sheet) -> str:
     platforms = sorted({cell(sheet, r, "platform") for r in rows if cell(sheet, r, "platform")})
     groups = {cell(sheet, r, "merged_sample") or cell(sheet, r, "library_id") for r in rows}
     n_lib = len(rows)
-    return "%d %s, %d control%s, %s, %d merged group%s" % (
+    text = "%d %s, %d control%s, %s" % (
         n_lib, "library" if n_lib == 1 else "libraries", controls, "" if controls == 1 else "s",
-        ("platform %s" % ", ".join(platforms)) if platforms else "no platform set", len(groups), "" if len(groups) == 1 else "s")
+        ("platform %s" % ", ".join(platforms)) if platforms else "no platform set")
+    if len(groups) < n_lib:                       # only when several libraries are merged into one sample
+        text += ", %d merged group%s" % (len(groups), "" if len(groups) == 1 else "s")
+    return text
 
 
 # ------------------------------------------------------------------------------------ edit helpers

@@ -407,6 +407,7 @@ def test_detect_tools_uses_the_lookup_and_flags_required_ones():
 
 
 def test_detect_tools_default_lookup_is_shutil_which(monkeypatch):
+    monkeypatch.setattr(helpcore, "extra_bin_dirs", lambda: [])
     monkeypatch.setattr(shutil, "which", lambda name: "/fake/" + name if name == "fastp" else None)
     by = {s.name: s for s in helpcore.detect_tools()}
     assert by["fastp"].path == "/fake/fastp" and by["lastal"].path is None

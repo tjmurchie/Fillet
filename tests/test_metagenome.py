@@ -2805,7 +2805,7 @@ class TestPrintPreprocessStats:
         out = capsys.readouterr().out
         assert "[garg_up_bac_euk]   Input reads:         2,300,000" in out
         assert "Adapter-trimmed:     2,299,997" in out
-        assert "Merged (PE overlap): 1,149,834  (+ 332 unmerged pairs kept)" in out
+        assert "Merged (PE overlap): 1,149,834  (+ 332 unmerged mates kept (2 per pair))" in out
         assert "After dedup:         939,334  (dropped 202,084 duplicates)" in out
 
     def test_missing_fields_are_skipped_not_crashed(self, capsys):

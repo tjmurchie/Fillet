@@ -1,9 +1,8 @@
-"""Explainer content, part B (W37 B3): display options, presets and marks, samples, Top Taxa, damage / coverage /
+"""Explainer content, part B: display options, presets and marks, samples, Top Taxa, damage / coverage /
 alignment, assembly readiness, read fate, plausibility audit, export.
 
 Same rules as part A: every claim checked against the code cited in ``source`` (internal); plain language; live constants
-read at render time where the text quotes a threshold.  Damage and coverage pages describe the panels as of 2026-11-26 and
-were re-checked on 2026-11-26 after W34 (W48).
+read at render time where the text quotes a threshold.  Damage and coverage pages describe the panels as currently drawn.
 """
 from __future__ import annotations
 
@@ -119,8 +118,8 @@ register(Explainer(
     short=("Right-click a node and choose Mark as to tag it: reviewed, uncertain, rejected or contaminant. The tag is a note to yourself, "
            "drawn as a small badge on the tree and shown in the table. It does not change the classification or the evidence tier."),
     learn_more=(
-        "- The badge sits at the top-right of the node: a green check, a gold question mark, a red cross, or a purple C. "
-        "See {{#tree.badges|Node badges}}.",
+        "- The mark is drawn as a small rounded tag in the badge strip beside the node: a green check, a grey question mark, a red "
+        "cross, or a violet open C. See {{#tree.badges|Node badges}}; the Legend lists them with the number of marks in the open file.",
         "- Marks are remembered on this computer for this file, and are included when you save a Fillet project file, so you can reopen "
         "the file later with your marks.",
         "- To remove one, right-click the node and choose Clear mark.",
@@ -644,7 +643,8 @@ register(Explainer(
         "- Suppressed: whether the taxon was finally removed from the output by a later hard filter, for example a minimum composite "
         "evidence score.",
         "## Where else it shows",
-        "A red globe on a tree node points here: see {{#tree.badges|Node badges}}. A teal globe means regional support instead.",
+        "A hollow orange ring with an exclamation mark in the badge strip of a tree node points here: see {{#tree.badges|Node badges}}. "
+        "A teal disc means regional or fossil support instead.",
         "The strip at the top gives the totals: Flagged, Suppressed and Surviving.",
     ),
     limits=("Both checks are experimental and off by default because they can wrongly doubt real taxa when the regional table is thin; "
@@ -671,4 +671,46 @@ register(Explainer(
     ),
     related=("damage.plot",),
     source=("src/fillet/export_theme.py:1-20", f"{_MAIN}:7057-7071", "src/fillet/export_theme.py:67-72"),
+))
+
+
+# ── evidence heatmap and tier overlay ───────────────────────────────────────────────────────────────────────────────
+
+register(Explainer(
+    id="tier.heatmap", area="tier", level="medium",
+    title="Evidence heatmap",
+    tooltip="Taxa by samples, one read count per cell, with each cell's evidence-tier symbol in the corner.",
+    short=("The evidence heatmap shows which taxa were found in which samples and how many reads each has, with a small symbol in each "
+           "cell for the taxon's evidence tier in that sample. Use it to see at a glance which detections are well supported."),
+    learn_more=(
+        "- In the GUI: Analysis > Quick chart > Evidence heatmap. Analysis > Export evidence heatmap files writes a PDF with editable "
+        "text, an SVG, a PNG and a TSV of the numbers.",
+        "- On the command line: the fillet plot command with the evidence-heatmap chart type, given the files or the folder that holds them. Options choose how "
+        "many taxa, the rank, a minimum read count and which tiers to mark.",
+        "- Each cell holds one number, the reads assigned directly to the taxon (or the reads including descendants if you choose "
+        "cumulative). Colour bins run from few reads to many.",
+        "- The symbols are the same shapes and colours as on the tree; see {{#tier.legend|The tier legend and badges}}. Tiers are read "
+        "from the files and never recomputed.",
+    ),
+    limits="A symbol is a tally of evidence lines, not a probability; see the limits on the Evidence tier page.",
+    related=("tier.legend", "tier.evidence"),
+    source=("src/fillet/evidence_heatmap.py:1-60", "src/fillet/tier_symbols.py:1-30"),
+))
+
+register(Explainer(
+    id="tier.overlay", area="tier", level="medium",
+    title="Tier symbols on the charts",
+    tooltip="An optional toggle that draws each taxon's evidence-tier symbol on the Analysis charts; off by default.",
+    short=("The Tier symbols toggle above the chart options draws the evidence-tier symbol on the Heatmap, Bubble, Bar and Damage vs "
+           "Reads / Breadth charts. It is off by default and only draws: no tier is changed."),
+    learn_more=(
+        "- Switch it on above the chart options. You can set the symbol size, the colour intensity, whether filled symbols get a "
+        "black outline, and which tiers to show.",
+        "- On the Heatmap and Bubble charts the symbol is drawn per taxon and sample; on the Bar chart at the end of each bar; on the "
+        "Damage charts beside each point.",
+        "- Exported charts (PNG, SVG, PDF and clipboard) carry the symbols. The choices are remembered between sessions.",
+        "See {{#tier.legend|The tier legend and badges}} for what each symbol means.",
+    ),
+    related=("tier.legend", "tier.heatmap"),
+    source=("src/fillet/tier_overlay.py:1-40", "src/fillet/tier_symbols.py:1-30"),
 ))

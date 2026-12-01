@@ -74,16 +74,16 @@ class TestTierPaletteMatchesCanonicalSemantics:
     def test_tier_0_is_red_not_grey(self):
         from fillet.gui.spider_widget import _TIER_PALETTE
 
-        assert _TIER_PALETTE[0].name() == "#e03838", (
-            "tier 0 (rejected/flagged) must be red, matching "
+        assert _TIER_PALETTE[0].name().lower() == "#d62728", (
+            "tier 0 (rejected/flagged) must be red (the tier-symbol X red), matching "
             "tree_graphics.py's _AUTH_TIER_COLORS[0]"
         )
 
     def test_tier_5_is_grey_not_red(self):
         from fillet.gui.spider_widget import _TIER_PALETTE
 
-        assert _TIER_PALETTE[5].name() == "#7890a0", (
-            "tier 5 (present only, minimal evidence) must be blue-grey, "
+        assert _TIER_PALETTE[5].name().lower() == "#8c8c8c", (
+            "tier 5 (present only, minimal evidence) must be the grey of the tier-symbol palette, "
             "matching tree_graphics.py's _AUTH_TIER_COLORS[5]"
         )
 

@@ -14,6 +14,7 @@ _DEFAULT_THREADS: int = max(4, int((os.cpu_count() or 4) * 0.8))
 
 from . import __version__
 from . import palaeo_geo as _palaeo_geo
+from . import dbcache as _dbcache
 from .align import run_chunked_alignment
 from .config import load_config
 from .io import (
@@ -662,6 +663,27 @@ _PIPELINE_MAX_TARGET_SEQS_HELP = (
     "MAFs of a chunked LAST DB are merged (top N per read by score). With a single, "
     "non-chunked LAST DB (e.g. --no-chunked-db) it has no effect."
 )
+def _runtime_cache_settings(args: argparse.Namespace) -> Tuple[bool, str]:
+    """``(release_kraken_cache, prewarm_last_db)``: --keep-kraken-cached / --prewarm-last-db, else the [runtime]
+    section of the config, else release on / pre-warm off."""
+    return _dbcache.runtime_settings(
+        keep_kraken_cached=getattr(args, "keep_kraken_cached", False),
+        prewarm_last_db=getattr(args, "prewarm_last_db", None),
+        config_path=getattr(args, "config", None),
+    )
+
+
+_KEEP_KRAKEN_CACHED_HELP = (
+    "Keep the Kraken screening database in the operating system's page cache after screening has "
+    "finished (default: it is released, so the memory is free for the alignment database; Linux only, "
+    "no effect elsewhere). Does not change any result. Config key: [runtime] release_kraken_cache."
+)
+_PREWARM_LAST_DB_HELP = (
+    "Read the LAST alignment database into memory with one sequential pass (in a background thread) "
+    "before alignment: off, on, or auto (on only when the database folder is on a network file system "
+    "and less than about 90%% resident). Helps when the database is memory-mapped from network storage. "
+    "Does not change any result (default: off). Config key: [runtime] prewarm_last_db."
+)
 
 
 _LAST_M_HELP = (
@@ -686,7 +708,7 @@ Quick start:
   fillet db list                      databases registered on this computer
 
 Run 'fillet COMMAND -h' for the options of one command. Documentation: README.md, FILLET_MANUAL.md and
-docs/ (GETTING_STARTED.md, INSTALLATION.md, WIZARD.md, OPTIONS_REFERENCE.md).
+docs/ (INSTALLATION.md, GETTING_STARTED.md, WIZARD.md, READING_RESULTS.md, OUTPUT_STRUCTURE.md, OPTIONS_REFERENCE.md).
 """
 
 
@@ -1026,13 +1048,25 @@ def build_parser() -> argparse.ArgumentParser:
     # ── plot ───────────────────────────────────────────────────────────────────
     pl = sub.add_parser("plot", help="Generate publication-quality plots from taxon_summary.tsv files.")
     pl.add_argument("--input", "-i", nargs="+", required=True, metavar="TSV",
-                    help="One or more taxon_summary.tsv files (from fillet classify).")
+                    help="One or more taxon_summary.tsv files (from fillet classify). For --type evidence-heatmap: "
+                         ".fillet files and/or a folder holding them (every sample becomes a column).")
     pl.add_argument("--type", dest="plot_type", default="bar",
-                    choices=["bar", "stacked", "bubble", "heatmap", "strat", "strat-climate", "damage"],
+                    choices=["bar", "stacked", "bubble", "heatmap", "strat", "strat-climate", "damage",
+                             "evidence-heatmap"],
                     help="Plot type: bar, stacked (bar), bubble, heatmap, strat (stratigraphic), "
-                         "strat-climate (strat + climate proxy), damage. Default: bar.")
+                         "strat-climate (strat + climate proxy), damage, evidence-heatmap (taxa x samples, one "
+                         "number per cell, each cell marked with its evidence tier; reads .fillet files). "
+                         "Default: bar.")
     pl.add_argument("--out", "-o", required=True, metavar="FILE",
-                    help="Output file path. Extension determines format: .png or .svg.")
+                    help="Output file path. Extension determines format: .png or .svg. For evidence-heatmap the "
+                         "extension is dropped and PDF (editable text), SVG, PNG and the TSV of the plotted "
+                         "numbers are all written next to each other.")
+    pl.add_argument("--tier-filter", dest="tier_filter", default=None, metavar="TIERS",
+                    help="evidence-heatmap only: show only taxa that reach one of these evidence tiers in at least "
+                         "one sample, and symbols only for those tiers (e.g. 1,2,3 or 1-3). Default: all tiers.")
+    pl.add_argument("--cells", dest="cells", default="direct", choices=["direct", "cumulative"],
+                    help="evidence-heatmap only: the number in each cell: reads assigned directly to the taxon "
+                         "(default) or reads of the taxon and its descendants.")
     pl.add_argument("--metric", default="cumulative_hard_reads",
                     help="Column to use for plot values. Default: cumulative_hard_reads.")
     pl.add_argument("--rank", default=None, metavar="RANK",
@@ -1088,7 +1122,7 @@ def build_parser() -> argparse.ArgumentParser:
     g = sub.add_parser(
         "gui", help="Launch the Fillet interactive GUI viewer (requires PyQt6).",
         description="Open the interactive Fillet browser (taxonomy tree, authenticity spider chart, damage, "
-                    "coverage and community panels). Optionally open a .fillet database on startup. "
+                    "coverage, evidence heatmap and assembly-candidate panels). Optionally open a .fillet database on startup. "
                     "New analyses are prepared from File > New analysis (launch wizard), or with 'fillet wizard'.",
     )
     g.add_argument("db", nargs="?", help="Optional .fillet database to open on startup.")
@@ -1252,6 +1286,8 @@ Example:
                                  "unique k-mer was seen 20+ times on average).")
     met_screen.add_argument("--taxid-file", metavar="FILE",
                             help="Pre-computed taxid list (one per line); skips Kraken screening.")
+    met_screen.add_argument("--keep-kraken-cached", action="store_true", default=False, dest="keep_kraken_cached",
+                            help=_KEEP_KRAKEN_CACHED_HELP)
 
     met_db = met.add_argument_group("Stage 2: Subset LAST database")
     met_db.add_argument("--nodes", required=True, metavar="NODES_DMP",
@@ -1286,7 +1322,7 @@ Example:
                         help="Pull back a small, bounded anchor reference set for seeds --max-seed-rank "
                              "drops entirely (default: off). Those seeds otherwise get ZERO reference "
                              "representation, which can orphan real reads whose true source sits under "
-                             "them. Real spot-check validation (2026-09-04) recovered 54.1%% of "
+                             "them. In one real spot-check, this recovered 54.1%% of "
                              "previously-orphaned reads to the correct clade with 12.1%% cross-clade "
                              "contamination at the default settings below -- one real data point, opt-in "
                              "pending broader validation. NOT SUPPORTED on this single-sample "
@@ -1368,15 +1404,14 @@ Example:
             "organelles-prokaryotes-no-plant-mito: identical to organelles-prokaryotes except "
             "plant mitochondrial references are excluded (plant chloroplast references "
             "are unaffected; other kingdoms are unaffected). NOT RECOMMENDED -- validated "
-            "2026-09-17 to measurably INCREASE false positives in plant taxa (+22.6%% "
-            "aggregate FP), even in samples with no true plant-mitochondrial reads at all, "
+            "on simulated data to INCREASE false positives in plant taxa (about +23%% aggregate FP"
+            "), even in samples with no true plant-mitochondrial reads at all, "
             "because plant mitochondrial genomes commonly carry chloroplast-derived "
             "'promiscuous DNA' that lets a genuine chloroplast read also hit a related "
             "species' plant-mito reference; that competing hit is what keeps Fillet's LCA "
             "at a safe higher rank instead of committing to one wrong species. Kept only as "
             "an explicit opt-in for cases needing to test/exclude plant-mito coverage "
-            "specifically, never recommended as a default. See project docs / "
-            "phase15_vs_15.5_comparison.md for the full validation. "
+            "specifically, never recommended as a default. See FILLET_MANUAL.md section 6.3. "
             "Scaffold/unplaced contigs are excluded in all modes. "
             "'full': all tiers with per-type sub-caps (best for complex samples). "
             "'organelles-markers': organelle genomes + barcode markers only "
@@ -1480,6 +1515,8 @@ Example:
                            help=_PIPELINE_MAX_TARGET_SEQS_HELP)
     met_align.add_argument("--chunk-size", type=int, default=50000, metavar="N",
                            help="Reads per alignment chunk (default: 50000).")
+    met_align.add_argument("--prewarm-last-db", choices=["auto", "on", "off"], default=None, dest="prewarm_last_db",
+                           metavar="MODE", help=_PREWARM_LAST_DB_HELP)
     met_align.add_argument("--resume", action="store_true", default=True,
                            help="Resume from completed alignment chunks (default: on).")
     met_align.add_argument("--no-resume", dest="resume", action="store_false",
@@ -1999,7 +2036,7 @@ Example:
     # ── migrate-output ─────────────────────────────────────────────────────────
     mig = sub.add_parser(
         "migrate-output",
-        help="Migrate a pre-v0.9 Fillet output directory to the v0.9 directory layout.",
+        help="Migrate an output folder from Fillet 0.8 or earlier to the current layout.",
         description=(
             "Moves *.viewer.sqlite files into Libraries/ and renames them to *.fillet. "
             "Moves per-sample subdirectories into RunData/, merging away the vestigial "
@@ -2965,7 +3002,7 @@ Examples:
             "--build-tier hpc is chosen, --max-db-size to shrink the k-mer "
             "set before the expensive sort/LCA steps. --no-work-on-disk lets "
             "krakenuniq-build use its default RAM-resident (-M) mode instead "
-            "-- real evidence (2026-09-06) suggests this may be dramatically "
+            "-- measured evidence suggests this may be dramatically "
             "faster for the set_lcas step specifically, but is not yet fully "
             "validated at production scale; only use it with real host RAM "
             "sized against the resulting k-mer database. Always writes a "
@@ -3018,7 +3055,7 @@ Examples:
                            "NOT mean full-unfiltered-NT scale -- this tool always builds the "
                            "reduced kraken-screening library (excludes eukaryote nuclear genomes/ "
                            "predicted sequences/synthetic constructs) regardless of tier; a real "
-                           "completed production build (2026-09-09) confirmed that unshrunk "
+                           "completed build confirmed that the unshrunk "
                            "library is ~738GB, not tens of TB, so hpc is now a practical default "
                            "for any ~1TB+-RAM/~1.5TB+-free-disk host, not a rare special-"
                            "infrastructure-only choice (server's own 700GB shrink target barely "
@@ -3036,8 +3073,8 @@ Examples:
                            "of --work-on-disk. Default: --work-on-disk (disk-backed) stays on, "
                            "matching prior behavior -- NOT flipped by default despite favorable "
                            "evidence below, since that evidence doesn't cover the case where the "
-                           "k-mer database doesn't comfortably fit in host RAM. A real production "
-                           "build (2026-09-09) with this flag set found its set_lcas step ran "
+                           "k-mer database doesn't comfortably fit in host RAM. In one measured "
+                           "build with this flag set, we found its set_lcas step ran "
                            "~66x faster per-sequence than the disk-backed default, when the "
                            "resulting ~730GB k-mer database comfortably fit a ~2TB-RAM host -- "
                            "worth trying if your host RAM clearly exceeds your target database "
@@ -3102,7 +3139,7 @@ Examples:
                            "instead of auto-downloading it. Currently the ONLY reliable way to "
                            "include this source: ScienceBase's public item API (which "
                            "auto-download depends on) is confirmed blocked by a Cloudflare "
-                           "bot-challenge as of 2026-09-21 -- download the '..._csv_data_tables' "
+                           "bot-challenge when last tested -- download the '..._csv_data_tables' "
                            "folder manually from https://www.sciencebase.gov/catalog/item/"
                            "5f723cbb82cef8d183971808 in a real browser and point this at it.")
     bpd.add_argument("--mega14c-xlsx", default=None, dest="mega14c_xlsx", metavar="FILE",
@@ -3209,6 +3246,8 @@ Example run:
                            help="Max k-mer duplication rate (KrakenUniq only; default: no limit). "
                                 "Rejects taxa whose k-mers are highly repetitive (e.g. >20 means each "
                                 "unique k-mer was seen 20+ times on average).")
+    bt_screen.add_argument("--keep-kraken-cached", action="store_true", default=False, dest="keep_kraken_cached",
+                           help=_KEEP_KRAKEN_CACHED_HELP)
 
     bt_db = bt.add_argument_group("Stage 2: Subset LAST database")
     bt_db.add_argument("--nodes", required=False, metavar="NODES_DMP",
@@ -3238,7 +3277,7 @@ Example run:
                             "Seeds above this rank are dropped before BFS expansion.")
     bt_db.add_argument("--anchor-pull", action="store_true", default=False,
                        help="Pull back a small, bounded anchor reference set for seeds --max-seed-rank "
-                            "drops entirely (default: off). Real spot-check validation (2026-09-04) "
+                            "drops entirely (default: off). In one real spot-check, this "
                             "recovered 54.1%% of previously-orphaned reads to the correct clade with "
                             "12.1%% cross-clade contamination at the default settings below -- one real "
                             "data point, opt-in pending broader validation.")
@@ -3331,6 +3370,8 @@ Example run:
                           help=_PIPELINE_MAX_TARGET_SEQS_HELP)
     bt_align.add_argument("--chunk-size", type=int, default=50000, metavar="N",
                           help="Reads per alignment chunk (default: 50000).")
+    bt_align.add_argument("--prewarm-last-db", choices=["auto", "on", "off"], default=None, dest="prewarm_last_db",
+                          metavar="MODE", help=_PREWARM_LAST_DB_HELP)
 
     bt_clf = bt.add_argument_group("Stage 4: Classification")
     bt_clf.add_argument(
@@ -5205,6 +5246,8 @@ def cmd_batch(args: argparse.Namespace) -> int:
         comparison_name=getattr(args, "comparison_name", None),
         stop_on_error=getattr(args, "stop_on_error", False),
         use_shared_db=getattr(args, "use_shared_db", True),
+        release_kraken_cache=_runtime_cache_settings(args)[0],
+        prewarm_last_db=_runtime_cache_settings(args)[1],
         fossil_table=getattr(args, "fossil_table", None),
         uniqueness_index=getattr(args, "uniqueness_index", None),
         no_uniweight=getattr(args, "no_uniweight", False),
@@ -5318,6 +5361,8 @@ def cmd_metagenome(args: argparse.Namespace) -> int:
         [sample],
         outdir=args.outdir,
         use_shared_db=False,
+        release_kraken_cache=_runtime_cache_settings(args)[0],
+        prewarm_last_db=_runtime_cache_settings(args)[1],
         batch_bookkeeping=False,
         # A real batch keeps going after one library fails (stop_on_error=
         # False is run_pipeline's default); a single ad-hoc sample has no
@@ -5514,10 +5559,32 @@ def cmd_workflow(args: argparse.Namespace) -> int:
     return cmd_classify(classify_args)
 
 
+def _cmd_plot_evidence_heatmap(args: argparse.Namespace) -> int:
+    """``fillet plot --type evidence-heatmap``: taxa x samples from .fillet files (see fillet.evidence_heatmap)."""
+    from . import evidence_heatmap as eh
+
+    try:
+        tiers = eh.parse_tier_filter(getattr(args, "tier_filter", None))
+        paths = eh.make_evidence_heatmap(
+            args.input, args.out,
+            top_n=args.top_n, rank=args.rank, min_reads=args.min_reads, tiers=tiers,
+            metric=getattr(args, "cells", "direct") or "direct", taxa=args.taxa, samples=args.samples,
+            title=args.title or "", width=args.width, height=args.height,
+            dpi=max(args.dpi, 300) if args.dpi == 150 else args.dpi)
+    except (ValueError, FileNotFoundError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    print("Saved evidence-heatmap plot to " + ", ".join(paths[k] for k in ("pdf", "svg", "png", "tsv") if k in paths))
+    return 0
+
+
 def cmd_plot(args: argparse.Namespace) -> int:
     """Generate a publication-quality plot from taxon_summary.tsv files."""
     import matplotlib
     matplotlib.use("Agg")  # headless backend
+
+    if args.plot_type == "evidence-heatmap":
+        return _cmd_plot_evidence_heatmap(args)
 
     from .plot import (
         load_taxon_summary_tsv, bar_chart, stacked_bar_chart, bubble_plot,

@@ -123,7 +123,7 @@ doc = "FILLET_MANUAL.md"
 heading = "7. Stage 3 — Alignment with LAST"
 [[topics.stage3.sections]]
 doc = "FILLET_MANUAL.md"
-heading = "7.5 The Damage-Aware Scoring Matrix"
+heading = "7.2a Whole-Read Alignment (`lastal -T 1`, default) and Damage-Aware Scoring"
 max_paragraphs = 4
 [[topics.stage3.sections]]
 doc = "FILLET_MANUAL.md"
@@ -490,7 +490,7 @@ offline database of fossil, pollen and archaeological records that works without
 
 It is a soft nudge, never a hard filter. No taxon is removed from the output because of it, a taxon
 with no useful records stays neutral, and a genuinely novel finding can still win when the rest of
-the evidence is strong. Confirmed taxa get a green leaf badge in the viewer.
+the evidence is strong. Confirmed taxa get a teal ecological-context badge beside the node in the viewer.
 
 **How a site is described.** Draw a point and pick a precision, or draw a box; give the sample age;
 and choose the organism groups (animals and plants by default). The precision sets the search

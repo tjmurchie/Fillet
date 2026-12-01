@@ -17,7 +17,7 @@ from fillet.wizard import emit, reviewmodel as rm
 from fillet.wizard.issues import ALL_TIERS
 
 from .style import SPACE_M, SPACE_S, set_property
-from .widgets.issue_list import IssueList
+from .widgets.issue_list import IssueList, scrolled
 from .widgets.preview_box import PreviewBox
 from .widgets.scroll_page import WizardPageBase
 from .workers import LoadingOverlay, TaskRunner
@@ -76,7 +76,7 @@ class ReviewPage(WizardPageBase):
         self.issues = IssueList()
         self.issues.set_empty_text("Nothing to report.")
         self.issues.go_to.connect(self._on_go_to)
-        vlay.addWidget(self.issues)
+        vlay.addWidget(scrolled(self.issues, 320))
         lay.addWidget(self.validation_box)
 
         self.readiness_box = QGroupBox("Launch readiness")

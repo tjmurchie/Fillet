@@ -11,6 +11,10 @@ Object names and dynamic properties used by the QSS (pages and widgets set them)
   ``QLabel[role="warn"]``, ``QLabel[role="why"]`` (italic why-it-matters line), ``QLabel[role="changed"]`` (the dot that
   marks a changed value), ``QLabel[role="rowLabel"|"rowLabelKey"|"cardTitle"]``; ``QFrame[settingRow="true"]``,
   ``QFrame#keyCard``.
+* ``QLineEdit`` / ``QComboBox`` / ``QAbstractSpinBox`` carry an explicit fill (``field``), a 1 px border (``field_border``,
+  at least 3:1 against the page, the card and the zebra band) and a 2 px focus ring; ``QToolButton#rowHelp`` is the round
+  ``?`` of a setting row; ``SettingGrid`` takes its band colour from ``qproperty-zebraColor`` (``zebra``); ``QFrame#keyCard``
+  is a card (``card`` fill, ``card_border``). :func:`contrast_ratio` is the WCAG formula the contrast tests use.
 * ``QFrame#warningBox`` (amber box; labels inside inherit the colour).
 * ``QGroupBox#keyBlock`` (orange 2 px border and title), ``QGroupBox#dbBlock`` (blue border and title).
 * ``QToolButton#sectionHeader`` (collapsible section header, arrow shown by the widget itself).
@@ -127,7 +131,77 @@ def tokens(theme: Optional[str] = None) -> Dict[str, Any]:
         # Text in the logo accents is too pale on a light background; darken it (borders keep the accent).
         for key in ("ok", "warning", "error"):
             out[key] = _readable(out[key])
+    _derive_surfaces(out)
     return out
+
+
+def _channel(c: float) -> float:
+    return c / 12.92 if c <= 0.03928 else ((c + 0.055) / 1.055) ** 2.4
+
+
+def relative_luminance(hex_colour: str) -> float:
+    """WCAG relative luminance of ``#rrggbb``."""
+    h = hex_colour.lstrip("#")
+    r, g, b = (int(h[i:i + 2], 16) / 255.0 for i in (0, 2, 4))
+    return 0.2126 * _channel(r) + 0.7152 * _channel(g) + 0.0722 * _channel(b)
+
+
+def contrast_ratio(a: str, b: str) -> float:
+    """WCAG contrast ratio of two ``#rrggbb`` colours (1.0 to 21.0)."""
+    la, lb = sorted((relative_luminance(a), relative_luminance(b)), reverse=True)
+    return (la + 0.05) / (lb + 0.05)
+
+
+def _mix(a: str, b: str, t: float) -> str:
+    """``a`` moved the fraction *t* of the way to ``b`` (both ``#rrggbb``)."""
+    ha, hb = a.lstrip("#"), b.lstrip("#")
+    out = []
+    for i in (0, 2, 4):
+        va, vb = int(ha[i:i + 2], 16), int(hb[i:i + 2], 16)
+        out.append(max(0, min(255, int(round(va + (vb - va) * t)))))
+    return "#%02x%02x%02x" % tuple(out)
+
+
+def _field_border(start: str, toward: str, against: Sequence[str], minimum: float = 3.2) -> str:
+    """The first colour on the way from *start* to *toward* that reaches *minimum* contrast against every colour in
+    *against* (the field's border must stay visible on the page, the card and the zebra band)."""
+    colour = start
+    for step in range(0, 21):
+        colour = _mix(start, toward, step / 20.0)
+        if all(contrast_ratio(colour, other) >= minimum for other in against):
+            return colour
+    return colour
+
+
+def _derive_surfaces(tk: Dict[str, Any]) -> None:
+    """Add ``card``, ``zebra``, ``field``, ``field_border`` and ``focus`` to *tk* (see section 3.9 of the UX plan).
+
+    Dark themes: card = page lightened 15 %, zebra = card lightened 12 %, field = page lightened 40 %. Light themes: the
+    card is the theme's panel colour, the zebra a touch darker, the field the theme's white-ish base. The field border is
+    mixed from the theme's own border colour towards the text colour until it reaches 3.2:1 against the page, card and
+    zebra, so a field is visibly a field on every theme."""
+    from qtpy.QtGui import QColor
+    bg = QColor(tk["bg"])
+    if tk["light"]:
+        card = QColor(tk["panel"]).name()
+        zebra = QColor(card).darker(104).name()
+        field = QColor(tk["base"]).name()
+    else:
+        card = bg.lighter(115).name()
+        zebra = QColor(card).lighter(112).name()
+        field = bg.lighter(140).name()
+    border = _field_border(tk["border"], tk["text"], (tk["bg"], card, zebra, field))
+    tk.update(card=card, zebra=zebra, field=field, field_border=border, focus=tk["accent"],
+              card_border=_mix(card, tk["text"], 0.18))
+    # Marker colours for the three row states: changed (orange dot) and needs attention (amber text); readable on the card.
+    changed, attention = tk["orange"], tk["yellow"]
+    for key, colour in (("changed", changed), ("attention", attention)):
+        target = colour
+        step = 0
+        while contrast_ratio(target, card) < 3.0 and step < 12:
+            target = _mix(target, tk["text"], 0.12)
+            step += 1
+        tk[key] = target
 
 
 def _is_light(hex_colour: str) -> bool:
@@ -212,7 +286,8 @@ QRadioButton::indicator:checked {{
     background: qradialgradient(cx:0.5, cy:0.5, radius:0.5, fx:0.5, fy:0.5,
         stop:0 {accent}, stop:0.55 {accent}, stop:0.6 {base}, stop:1 {base});
 }}
-""".format(border=tk["border"], base=tk["base"], accent=tk["accent"], tick=tick_qss, dash=dash_qss)
+""".format(border=tk.get("field_border", tk["border"]), base=tk.get("field", tk["base"]), accent=tk["accent"],
+           tick=tick_qss, dash=dash_qss)
 
 
 def pill_qss(tk: Dict[str, Any]) -> str:
@@ -241,11 +316,26 @@ QLabel[role="error"] {{ color: {error}; }}
 QLabel[role="warn"] {{ color: {warning}; }}
 QLabel[role="ok"] {{ color: {ok}; }}
 QLabel[role="why"] {{ color: {dim}; font-style: italic; }}
-QLabel[role="changed"] {{ color: {key}; font-weight: 600; }}
+QLabel[role="changed"] {{ color: {changed}; font-weight: 600; }}
 QLabel[role="rowLabel"] {{ color: {text}; }}
 QLabel[role="rowLabelKey"] {{ color: {text}; font-weight: 600; }}
 QFrame[settingRow="true"] {{ background: transparent; border: none; }}
-QFrame#keyCard {{ background: transparent; border: none; border-top: 1px solid {border}; }}
+SettingGrid {{ background: transparent; border: none; qproperty-zebraColor: {zebra}; }}
+QFrame#keyCard {{ background: {card}; border: 1px solid {card_border}; border-radius: 6px; }}
+QLineEdit, QComboBox, QAbstractSpinBox {{ background: {field}; color: {body_text}; border: 1px solid {field_border};
+    border-radius: {r}px; padding: 3px 6px; selection-background-color: {accent}; selection-color: #ffffff; }}
+QLineEdit:hover, QComboBox:hover, QAbstractSpinBox:hover {{ border: 1px solid {text}; }}
+QLineEdit:focus, QComboBox:focus, QAbstractSpinBox:focus {{ border: 2px solid {focus}; padding: 2px 5px; }}
+QLineEdit:disabled, QComboBox:disabled, QAbstractSpinBox:disabled {{ background: transparent; color: {dim};
+    border: 1px dashed {field_border}; }}
+QLineEdit:read-only {{ background: {card}; }}
+QComboBox QAbstractItemView {{ background: {field}; color: {body_text}; selection-background-color: {accent};
+    selection-color: #ffffff; border: 1px solid {field_border}; }}
+QLabel[role="rowLabel"][changed="true"], QLabel[role="rowLabelKey"][changed="true"] {{ font-weight: 700; }}
+QLabel[role="dim"][status="true"] {{ font-style: italic; }}
+QToolButton#rowHelp {{ background: transparent; color: {dim}; border: 1px solid {field_border}; border-radius: 9px;
+    padding: 0px; font-size: {font_small}px; font-weight: 600; min-width: 18px; max-width: 18px; min-height: 18px; max-height: 18px; }}
+QToolButton#rowHelp:hover, QToolButton#rowHelp:focus {{ color: {text}; border: 1px solid {focus}; }}
 QLabel[role="cardTitle"] {{ color: {text}; font-weight: 600; }}
 QFrame#warningBox {{ background: {warning_bg}; border: 1px solid {warning_border}; border-radius: {r}px; }}
 QFrame#warningBox QLabel {{ color: {warning_fg}; background: transparent; }}
@@ -256,8 +346,12 @@ QGroupBox#dbBlock::title {{ subcontrol-origin: margin; left: {m}px; padding: 0 {
 QToolButton#sectionHeader {{ border: none; background: transparent; color: {text}; font-weight: 600; text-align: left;
     padding: {xs}px {s}px; }}
 QToolButton#sectionHeader:hover {{ background: {alt}; }}
+QToolButton#helpToggle {{ background: palette(highlight); color: palette(highlighted-text); border: 1px solid palette(highlighted-text);
+    border-radius: 4px; padding: 3px 8px; font-weight: 600; }}
+QToolButton#helpToggle[overlay="true"] {{ border: 3px solid palette(highlighted-text); }}
 {pills}
 QWidget#stepper {{ background: {bg}; }}
+QScrollArea#stepperSteps, QScrollArea#stepperSteps > QWidget > QWidget, QWidget#stepperStepsBody {{ background: transparent; border: none; }}
 QPushButton[stepItem="true"] {{ text-align: left; border: none; background: transparent; padding: {xs}px {s}px;
     border-radius: {r}px; color: {body_text}; }}
 QPushButton[stepItem="true"]:hover {{ background: {alt}; }}
@@ -268,6 +362,7 @@ QPushButton[stepItem="true"][stepState="ok"] {{ color: {ok}; }}
 QPushButton[stepItem="true"][stepState="unvisited"] {{ color: {dim}; }}
 QPushButton[stepItem="true"][current="true"][stepState] {{ color: #ffffff; }}
 QFrame#validationBar {{ border: 1px solid {border}; border-radius: {r}px; background: {panel}; }}
+QFrame#validationBar QScrollArea, QFrame#validationBar QScrollArea > QWidget > QWidget {{ background: transparent; border: none; }}
 QLabel#sideLog {{ color: {dim}; font-size: {font_small}px; }}
 QTextBrowser#helpBody {{ background: {panel}; border: 1px solid {border}; border-radius: {r}px; padding: {s}px; }}
 QLabel#loadingText {{ color: #ffffff; font-size: 15px; font-weight: 600; }}
@@ -277,9 +372,13 @@ QPushButton[linkButton="true"]:hover {{ color: {text}; }}
 QPushButton[primary="true"] {{ background: {accent}; color: #ffffff; font-weight: 600; border: 1px solid {accent};
     border-radius: {r}px; padding: {xs}px {m}px; }}
 QPushButton[primary="true"]:disabled {{ background: transparent; color: {dim}; border: 1px solid {border}; }}
+QPushButton:disabled, QToolButton:disabled {{ color: {dim}; border: 1px dashed {field_border}; background: transparent; }}
 QPlainTextEdit {{ background: {panel}; border: 1px solid {border}; border-radius: {r}px; }}
 QLabel[badge="recommended"] {{ background: {accent}; color: #ffffff; font-weight: 600; font-size: {font_small}px;
     border: 1px solid {accent}; border-radius: 9px; padding: 1px {m}px; }}
+QLabel[badge="card"] {{ background: transparent; color: {text}; font-size: {font_small}px;
+    border: 1px solid {accent}; border-radius: 9px; padding: 1px {m}px; }}
+QLabel[badge="card"][changed="true"] {{ color: {changed}; border: 1px solid {changed}; font-weight: 600; }}
 QRadioButton[recommended="true"] {{ font-weight: 600; }}
 QLineEdit#settingsSearch {{ padding: {xs}px {s}px; }}
 QPushButton#stepperReturn {{ text-align: left; border: 1px solid {accent}; border-radius: {r}px; padding: {s}px {m}px;
@@ -292,7 +391,8 @@ QHeaderView::section {{ padding: {s}px {m}px; font-weight: 600; }}
         r=r, s=SPACE_S, m=SPACE_M, xs=SPACE_XS, pills=pill_qss(tk),
         **{k: tk[k] for k in ("bg", "font_title", "font_body", "font_small", "text", "dim", "error", "warning", "ok", "key", "link",
                               "databases", "alt", "accent", "border", "panel", "body_text", "warning_bg",
-                              "warning_fg", "warning_border")})
+                              "warning_fg", "warning_border", "card", "card_border", "zebra", "field", "field_border",
+                              "focus", "changed")})
 
 
 def apply_to(widget: Any, theme: Optional[str] = None) -> str:
@@ -309,6 +409,10 @@ def apply_to(widget: Any, theme: Optional[str] = None) -> str:
         (QPalette.ColorRole.ButtonText, "body_text"), (QPalette.ColorRole.Highlight, "accent"),
     ):
         pal.setColor(role, QColor(tk[key]))
+    # setColor(role, ...) above sets every colour group, so without this a disabled control is drawn exactly like an
+    # enabled one. Dim the Disabled group explicitly.
+    for role in (QPalette.ColorRole.ButtonText, QPalette.ColorRole.WindowText, QPalette.ColorRole.Text):
+        pal.setColor(QPalette.ColorGroup.Disabled, role, QColor(tk["dim"]))
     pal.setColor(QPalette.ColorRole.HighlightedText, QColor("#ffffff"))
     pal.setColor(QPalette.ColorRole.Link, QColor("#4fc3f7"))
     widget.setPalette(pal)
@@ -365,6 +469,8 @@ def make_pill(status: str, parent: Any = None, text: Optional[str] = None) -> An
     label = QLabel(text if text is not None else PILL_LABELS.get(status, status), parent)
     label.setProperty("pill", status if status in PILL_COLOURS else "unwired")
     label.setToolTip("Status: %s" % PILL_LABELS.get(status, status))
+    from qtpy.QtWidgets import QSizePolicy
+    label.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)     # never stretch to the height of its row
     return label
 
 

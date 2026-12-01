@@ -1361,6 +1361,8 @@ def run_pipeline(
     skip_db_healthcheck: bool = False,
     custom_ref_fastas: Optional[List[str | Path]] = None,
     use_shared_db: bool = True,
+    release_kraken_cache: bool = True,
+    prewarm_last_db: str = "off",
     max_seed_rank: str = "family",
     max_seqs_per_taxon: Optional[int] = None,
     min_ref_length: int = 300,
@@ -1488,6 +1490,13 @@ def run_pipeline(
         hits across the whole batch, then align every library against it.
         This runs blastdbcmd exactly once per batch instead of once per library.
         Default: True.  Pass False to build a separate DB per library (old behaviour).
+    release_kraken_cache : when screening is finished (after the last library in the two-phase
+        shared-DB mode; after the only library of a single-sample run), ask the kernel to drop the
+        Kraken database pages from the page cache so the alignment database can use the memory.
+        Default: True. Never affects classification.
+    prewarm_last_db : "off" (default), "on" or "auto": read the LAST database sequentially into
+        the page cache in a background thread before alignment ("auto" = only for a network file
+        system when the database is under about 90% resident).
     last_db_prefix_base : override the base directory for the shared (or per-sample)
         LAST DB.  Default: OUTDIR/shared_last_db/
     stop_on_error : if True, halt the batch on first failure. Default: continue.
@@ -1821,6 +1830,11 @@ def run_pipeline(
         # written as each sample finishes and the run-wide files are rebuilt
         # once afterwards (_rebuild_run_exports).
         defer_combined_exports=True,
+        # Single-library per-library runs (`fillet metagenome`): release the screening database after the
+        # screening stage and optionally pre-warm the LAST database. A multi-library per-library batch
+        # screens a library at a time between alignments, so nothing is released there.
+        release_kraken_cache=bool(release_kraken_cache and not use_shared_db and n_samples == 1),
+        prewarm_last_db=(prewarm_last_db if (not use_shared_db and n_samples == 1) else "off"),
     )
     # Phase 3 (shared-DB align+classify) always supplies an already-
     # preprocessed FASTA directly and has already screened via Phase 1 --
@@ -2072,6 +2086,12 @@ def run_pipeline(
                     _finalize_benchmark_tracker(tracker, outdir, benchmark_output, verbose)
                     raise
 
+        # Screening (Phase 1) is over for every library: the screening database is not needed again,
+        # so hand its page-cache memory back before the alignment phase (opt out: --keep-kraken-cached).
+        if release_kraken_cache and kraken_db and screening_cache:
+            from .dbcache import release_kraken_db
+            release_kraken_db(str(kraken_db), screener, log=(print if verbose else (lambda _t: None)))
+
         if not all_raw_taxids:
             display.stop()
             _finalize_benchmark_tracker(tracker, outdir, benchmark_output, verbose)
@@ -2135,6 +2155,12 @@ def run_pipeline(
         union_taxid_file = db_base / "batch_union_taxids.txt"
         if not union_taxid_file.exists():
             union_taxid_file.write_text("\n".join(sorted(all_raw_taxids)) + "\n", encoding="utf-8")
+
+        # Optional (--prewarm-last-db): read the shared LAST database into the page cache in the
+        # background while the first library starts aligning. Never raises; stopped after Phase 3.
+        from .dbcache import start_prewarm
+        _prewarm_thread = start_prewarm(prewarm_last_db, str(db_build_result.get("shared_db_prefix") or shared_db_prefix),
+                                        log=(print if verbose else (lambda _t: None)))
 
         # ── Phase 3: Align + Classify each sample ──────────────────────────────
         if verbose:
@@ -2350,6 +2376,9 @@ def run_pipeline(
 
             if batch_bookkeeping:
                 _write_batch_stats(stats, outdir, stats_json)
+
+        if _prewarm_thread is not None:
+            _prewarm_thread.stop(5.0)
 
     # ═══════════════════════════════════════════════════════════════════════════
     # PER-LIBRARY DB MODE (legacy / --no-shared-db)
@@ -2841,6 +2870,8 @@ def run_batch_pipeline(
     skip_db_healthcheck: bool = False,
     custom_ref_fastas: Optional[List[str | Path]] = None,
     use_shared_db: bool = True,
+    release_kraken_cache: bool = True,
+    prewarm_last_db: str = "off",
     max_seed_rank: str = "family",
     max_seqs_per_taxon: Optional[int] = None,
     min_ref_length: int = 300,
@@ -2971,6 +3002,8 @@ def run_batch_pipeline(
         skip_db_healthcheck=skip_db_healthcheck,
         custom_ref_fastas=custom_ref_fastas,
         use_shared_db=use_shared_db,
+        release_kraken_cache=release_kraken_cache,
+        prewarm_last_db=prewarm_last_db,
         max_seed_rank=max_seed_rank,
         max_seqs_per_taxon=max_seqs_per_taxon,
         min_ref_length=min_ref_length,

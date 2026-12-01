@@ -1,10 +1,20 @@
 """``SettingRow``: one catalogue option as an editable row.
 
-The row shows the label (bold for a key option), the level, the status pill, an editor chosen by the option's type, the
-effective default and its source, an orange dot and a Reset link when the value was changed, and a ``?`` button that asks
-the page to show the option card. It writes through :func:`fillet.wizard.optionrows.set_value`, so a value equal to the
-default removes the override, and a configuration-file-only key goes to the state's config overrides. All decisions
-(editor kind, blocking, defaults text, coercion) come from the Qt-free model in :mod:`fillet.wizard.optionrows`.
+One line per setting, laid out on fixed columns so rows line up (see :mod:`.setting_grid`)::
+
+    ● | Label  (?)                 | [ control ] unit             | default 50  Reset
+      | ! one-line message (only when there is one)
+
+The label cell holds the label with its ``?`` help button directly after the text, the control cell holds the editor
+(chosen by the option's type) and its unit, and the hint cell holds the short "default" hint and the Reset link. Only
+three states are marked: unchanged (nothing), changed (dot, bold label, Reset, the default value in the hint) and needs
+attention (``!`` / ``✕`` in the dot column and a one-line message). A status that is not a validated default adds a muted
+word after the label (``opt-in``, ``provisional``, ...). The source of the default and the long explanation are in the
+tooltips and in the ``?`` card.
+
+It writes through :func:`fillet.wizard.optionrows.set_value`, so a value equal to the default removes the override, and a
+configuration-file-only key goes to the state's config overrides. All decisions (editor kind, blocking, hint text,
+coercion) come from the Qt-free model in :mod:`fillet.wizard.optionrows`.
 
 Signals: ``state_changed(option_id)`` after the state was written; ``help_requested(record)`` when ``?`` is pressed.
 """
@@ -13,19 +23,27 @@ from __future__ import annotations
 from typing import Any, Callable, List, Mapping, Optional, Sequence
 
 from qtpy.QtCore import Qt, QTimer, Signal
-from qtpy.QtWidgets import (QCheckBox, QComboBox, QFrame, QHBoxLayout, QLabel, QLineEdit, QPushButton, QToolButton,
-                            QVBoxLayout, QWidget)
+from qtpy.QtWidgets import (QCheckBox, QComboBox, QFrame, QGridLayout, QHBoxLayout, QLabel, QLineEdit, QPushButton,
+                            QSizePolicy, QToolButton, QWidget)
 
 from fillet.wizard import optionrows as rows
 from fillet.wizard.tooltips import with_note
 
-from ..style import GLYPH_ERROR, GLYPH_WARNING, SPACE_M, SPACE_S, SPACE_XS, make_pill, set_property
+from ..style import GLYPH_ERROR, GLYPH_WARNING, SPACE_XS, set_property
 from .path_field import PathField, PathListField
+from .setting_grid import COLUMN_SPACING, DOT_WIDTH, HINT_WIDTH, LABEL_WIDTH
 from .threads_editor import ThreadsEditor
 
 COMMIT_DELAY_MS = 400
-NUMBER_WIDTH = 120
+NUMBER_WIDTH = 110
+COMBO_MIN_WIDTH = 140
+HELP_SIZE = 18
 DOT = "●"
+ROW_PAD = 5                   # vertical padding of a row (row height about 34 px with one-line editors)
+
+COL_DOT, COL_LABEL, COL_EDITOR, COL_HINT = 0, 1, 2, 3
+PATH_KINDS = ("path_file", "path_dir", "path_prefix")
+WIDE_KINDS = ("threads", "path_list")       # editors too wide for the control column: they get their own line
 
 
 class _Combo(QComboBox):
@@ -48,6 +66,18 @@ class _Combo(QComboBox):
         return hint
 
 
+class _RowLabel(QLabel):
+    """The label of a row: a click on it moves the focus to the row's editor (the label is its buddy)."""
+
+    def mousePressEvent(self, event: Any) -> None:  # noqa: N802
+        buddy = self.buddy()
+        if buddy is not None and buddy.isEnabled() and event.button() == Qt.MouseButton.LeftButton:
+            buddy.setFocus(Qt.FocusReason.MouseFocusReason)
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+
 class SettingRow(QFrame):
     """See the module docstring."""
 
@@ -55,7 +85,8 @@ class SettingRow(QFrame):
     help_requested = Signal(object)
 
     def __init__(self, record: Any, state: Any, *, show_why: bool = False, defaults: Optional[Mapping[str, Any]] = None,
-                 host_fn: Optional[Callable[[], Any]] = None, parent: Optional[QWidget] = None) -> None:
+                 host_fn: Optional[Callable[[], Any]] = None, show_status: bool = True,
+                 parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
         self.record = record
         self.option_id: str = record.id
@@ -72,47 +103,79 @@ class SettingRow(QFrame):
             if builtin:
                 self.placeholder_auto = builtin
         self._editor: QWidget
+        self._message_label: Optional[QLabel] = None
+        self._why_label: Optional[QLabel] = None
+        self._commit_timer: Optional[QTimer] = None             # only the text editors need one (built lazily)
         self.setObjectName("settingRow_%s" % record.id)
         self.setProperty("settingRow", True)
         self.setProperty("option_id", record.id)
+        name = record.label or record.id
 
-        outer = QVBoxLayout(self)
-        outer.setContentsMargins(0, SPACE_XS, 0, SPACE_XS)
-        outer.setSpacing(SPACE_XS)
+        grid = QGridLayout(self)
+        grid.setContentsMargins(0, ROW_PAD, 0, ROW_PAD)
+        grid.setHorizontalSpacing(COLUMN_SPACING)
+        grid.setVerticalSpacing(SPACE_XS)
+        grid.setColumnMinimumWidth(COL_DOT, DOT_WIDTH)
+        grid.setColumnMinimumWidth(COL_LABEL, LABEL_WIDTH)
+        grid.setColumnMinimumWidth(COL_HINT, HINT_WIDTH)
+        grid.setColumnStretch(COL_EDITOR, 1)
+        self._grid = grid
+        centre = Qt.AlignmentFlag.AlignVCenter
 
-        # first line: dot, label, level, status pill, (stretch), help button (the button is created last so the tab
-        # order is editor, Reset, ?)
-        self._top = QHBoxLayout()
-        self._top.setContentsMargins(0, 0, 0, 0)
-        self._top.setSpacing(SPACE_S)
+        # column 0: the marker (changed dot, or the attention / error glyph)
         self.dot = QLabel("")
-        self.dot.setFixedWidth(14)
+        self.dot.setFixedWidth(DOT_WIDTH)
         self.dot.setProperty("role", "changed")
         self.dot.setAccessibleName("Changed marker")
-        self.label = QLabel(record.label or record.id)
+        grid.addWidget(self.dot, 0, COL_DOT, centre)
+
+        # column 1: label, status word, then (created last, so the tab order is editor, Reset, ?) the help button
+        self._label_cell = QWidget()
+        self._label_cell.setFixedWidth(LABEL_WIDTH)
+        cell = QGridLayout(self._label_cell)
+        cell.setContentsMargins(0, 0, 0, 0)
+        cell.setHorizontalSpacing(SPACE_XS)
+        cell.setVerticalSpacing(0)
+        self._label_layout = cell
+        self.label = _RowLabel(name)
         self.label.setTextFormat(Qt.TextFormat.PlainText)
         self.label.setWordWrap(True)                # a long name wraps instead of widening the page
         self.label.setProperty("role", "rowLabelKey" if record.level == "key" else "rowLabel")
-        self.label.setToolTip(rows.rich_tooltip(record))
-        self.level_tag = QLabel(rows.LEVEL_TAGS.get(record.level, record.level))
-        self.level_tag.setProperty("role", "dim")
-        self.level_tag.setAccessibleName("Level")
-        self.pill = make_pill(record.status)
-        self._top.addWidget(self.dot)
-        self._top.addWidget(self.label)
-        self._top.addWidget(self.level_tag)
-        self._top.addWidget(self.pill)
-        self._top.addStretch(1)
-        outer.addLayout(self._top)
+        self.label.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Preferred)
+        # A word-wrapped QLabel reports a narrow size hint and would wrap early: ask for the width of the text (at most the
+        # room left of the "?" and the status word), so a short label stays on one line and a long one wraps at the cell edge.
+        suffix = rows.status_suffix(record) if show_status else ""
+        status_width = self.label.fontMetrics().horizontalAdvance("·  %s" % suffix) + SPACE_XS + 6 if suffix else 0
+        bold = 1.18 if record.level == "key" else 1.0
+        text_width = int(self.label.fontMetrics().horizontalAdvance(name) * bold) + 6
+        inline = bool(suffix) and text_width + status_width + HELP_SIZE + 2 * SPACE_XS <= LABEL_WIDTH
+        room = LABEL_WIDTH - HELP_SIZE - 2 * SPACE_XS - (status_width if inline else 0)
+        self.label.setMinimumWidth(min(text_width, room))
+        summary = rows.first_sentence((record.summary or record.help or "").strip())
+        self.label.setToolTip(summary or rows.rich_tooltip(record))
+        cell.addWidget(self.label, 0, 0, Qt.AlignmentFlag.AlignVCenter)
+        self.status_label: Optional[QLabel] = None
+        self._help_col = 1
+        if suffix:
+            # "Label  ·  opt-in" on one line when it fits, else the muted word goes on a second line under the label
+            self.status_label = QLabel("·  %s" % suffix)
+            self.status_label.setProperty("role", "dim")
+            self.status_label.setProperty("status", True)
+            self.status_label.setAccessibleName("Status")
+            self.status_label.setToolTip("Status: %s" % suffix)
+            if inline:
+                self.status_label.setMinimumWidth(status_width - SPACE_XS)
+                cell.addWidget(self.status_label, 0, 1, Qt.AlignmentFlag.AlignVCenter)
+                self._help_col = 2
+            else:
+                cell.addWidget(self.status_label, 1, 0, 1, 2)
+        grid.addWidget(self._label_cell, 0, COL_LABEL, centre)
 
-        # second line: editor, unit, default text, Reset
-        line = QHBoxLayout()
-        line.setContentsMargins(14 + SPACE_S, 0, 0, 0)
-        line.setSpacing(SPACE_M)
+        # column 2: editor and unit
         self._editor_holder = QWidget()
         holder = QHBoxLayout(self._editor_holder)
         holder.setContentsMargins(0, 0, 0, 0)
-        holder.setSpacing(SPACE_S)
+        holder.setSpacing(COLUMN_SPACING)
         self._editor = self._build_editor()
         tip = rows.rich_tooltip(record)
         if rows.guarded_choices(record):
@@ -129,54 +192,97 @@ class SettingRow(QFrame):
         self.unit_label.setProperty("role", "dim")
         self.unit_label.setVisible(bool(self.unit_label.text()))
         holder.addWidget(self.unit_label)
-        line.addWidget(self._editor_holder, 1 if stretch else 0)
+        if not stretch:
+            holder.addStretch(1)
+        if self._kind in WIDE_KINDS:
+            # a big editor (the threads chooser, a file list) takes its own line under the label, across the control and
+            # hint columns, instead of widening every row of the page
+            grid.addWidget(self._editor_holder, 1, COL_LABEL, 1, COL_HINT - COL_LABEL + 1)
+        elif self._kind in PATH_KINDS:
+            # a path needs the room of the control and the hint columns; its hint moves to the line below it
+            grid.addWidget(self._editor_holder, 0, COL_EDITOR, 1, COL_HINT - COL_EDITOR + 1, centre)
+        else:
+            grid.addWidget(self._editor_holder, 0, COL_EDITOR, centre)
+        if isinstance(self._editor, QLabel) or self._editor.focusPolicy() != Qt.FocusPolicy.NoFocus:
+            self.label.setBuddy(self._editor)
+
+        # column 3: hint and Reset link
+        self._hint_cell = QWidget()
+        self._hint_cell.setFixedWidth(HINT_WIDTH)
+        hint_lay = QHBoxLayout(self._hint_cell)
+        hint_lay.setContentsMargins(0, 0, 0, 0)
+        hint_lay.setSpacing(COLUMN_SPACING)
         self.default_label = QLabel("")
         self.default_label.setProperty("role", "dim")
         self.default_label.setTextFormat(Qt.TextFormat.PlainText)
         self.default_label.setWordWrap(True)        # a long default must wrap, not widen the whole page
-        self.default_label.setMinimumWidth(120)
         self.default_label.setAccessibleName("Default value")
-        line.addWidget(self.default_label)
+        hint_lay.addWidget(self.default_label, 1)
         self.reset_button = QPushButton("Reset")
         self.reset_button.setFlat(True)
+        self.reset_button.setProperty("linkButton", True)
         self.reset_button.setAutoDefault(False)
         self.reset_button.setCursor(Qt.CursorShape.PointingHandCursor)
         self.reset_button.setToolTip("Put the default value back")
-        self.reset_button.setAccessibleName("Reset %s" % (record.label or record.id))
+        self.reset_button.setAccessibleName("Reset %s" % name)
         self.reset_button.clicked.connect(lambda _checked=False: self.reset())
-        line.addWidget(self.reset_button)
-        if not stretch:
-            line.addStretch(1)
+        hint_lay.addWidget(self.reset_button, 0)
+        if self._kind in PATH_KINDS:
+            self._hint_cell.setMinimumWidth(0)
+            self._hint_cell.setMaximumWidth(16777215)                   # on its own line it needs no fixed column width
+            self.default_label.setWordWrap(False)
+            grid.addWidget(self._hint_cell, 1, COL_EDITOR, 1, 2, Qt.AlignmentFlag.AlignLeft)
+        else:
+            grid.addWidget(self._hint_cell, 0, COL_HINT, centre)
+
+        # the help button comes last in creation order (tab order: editor, Reset, ?) but sits right after the label text
         self.help_button = QToolButton()
+        self.help_button.setObjectName("rowHelp")
         self.help_button.setText("?")
         self.help_button.setToolTip("What this setting does")
-        self.help_button.setAccessibleName("Help for %s" % (record.label or record.id))
-        self.help_button.setAutoRaise(True)
+        self.help_button.setAccessibleName("Help for %s" % name)
+        self.help_button.setFixedSize(HELP_SIZE, HELP_SIZE)
+        self.help_button.setCursor(Qt.CursorShape.PointingHandCursor)
         self.help_button.clicked.connect(lambda _checked=False: self.help_requested.emit(self.record))
-        self._top.addWidget(self.help_button)
-        outer.addLayout(line)
-
-        # third line: why it matters (key rows), then messages
-        self.why_label = QLabel("")
-        self.why_label.setWordWrap(True)
-        self.why_label.setTextFormat(Qt.TextFormat.PlainText)
-        self.why_label.setProperty("role", "why")
-        self.why_label.setContentsMargins(14 + SPACE_S, 0, 0, 0)
-        self.why_label.setVisible(False)
-        outer.addWidget(self.why_label)
-        self.message_label = QLabel("")
-        self.message_label.setWordWrap(True)
-        self.message_label.setTextFormat(Qt.TextFormat.PlainText)
-        self.message_label.setContentsMargins(14 + SPACE_S, 0, 0, 0)
-        self.message_label.setVisible(False)
-        self.message_label.setAccessibleName("Setting message")
-        outer.addWidget(self.message_label)
-
-        self._commit_timer = QTimer(self)
-        self._commit_timer.setSingleShot(True)
-        self._commit_timer.setInterval(COMMIT_DELAY_MS)
-        self._commit_timer.timeout.connect(self._commit_text)
+        cell.addWidget(self.help_button, 0, self._help_col, Qt.AlignmentFlag.AlignVCenter)
+        cell.setColumnStretch(self._help_col + 1, 1)
         self.refresh()
+
+    # ================================================================== lazy parts
+
+    @property
+    def message_label(self) -> QLabel:
+        """The one-line message under the row (created the first time it is needed or asked for)."""
+        if self._message_label is None:
+            label = QLabel("")
+            label.setWordWrap(True)
+            label.setTextFormat(Qt.TextFormat.PlainText)
+            label.setVisible(False)
+            label.setAccessibleName("Setting message")
+            self._grid.addWidget(label, 3, COL_LABEL, 1, COL_HINT - COL_LABEL + 1)
+            self._message_label = label
+        return self._message_label
+
+    @property
+    def why_label(self) -> QLabel:
+        """The "Why it matters" line (created the first time it is needed or asked for)."""
+        if self._why_label is None:
+            label = QLabel("")
+            label.setWordWrap(True)
+            label.setTextFormat(Qt.TextFormat.PlainText)
+            label.setProperty("role", "why")
+            label.setVisible(False)
+            self._grid.addWidget(label, 2, COL_LABEL, 1, COL_HINT - COL_LABEL + 1)
+            self._why_label = label
+        return self._why_label
+
+    def _timer(self) -> QTimer:
+        if self._commit_timer is None:
+            self._commit_timer = QTimer(self)
+            self._commit_timer.setSingleShot(True)
+            self._commit_timer.setInterval(COMMIT_DELAY_MS)
+            self._commit_timer.timeout.connect(self._commit_text)
+        return self._commit_timer
 
     # ================================================================== editors
 
@@ -193,6 +299,7 @@ class SettingRow(QFrame):
             return self._tag(box)
         if kind == "choice":
             combo = _Combo()
+            combo.setMinimumWidth(COMBO_MIN_WIDTH)
             notes = {str(k): str(v) for k, v in (rec.choice_notes or {}).items()}
             for i, choice in enumerate(rows.selectable_choices(rec)):
                 combo.addItem(choice, choice)
@@ -204,12 +311,13 @@ class SettingRow(QFrame):
             edit = QLineEdit()
             if kind in ("int", "float"):
                 edit.setMaximumWidth(NUMBER_WIDTH)
+                edit.setAlignment(Qt.AlignmentFlag.AlignRight)
                 hint = rows.range_hint(rec)
                 if hint:
                     edit.setToolTip("Allowed: %s" % hint)
             if kind == "str_list":
                 edit.setPlaceholderText("separate items with commas")
-            edit.textEdited.connect(lambda _text: self._commit_timer.start())
+            edit.textEdited.connect(lambda _text: self._timer().start())
             edit.editingFinished.connect(self._on_editing_finished)
             return self._tag(edit)
         if kind in ("path_file", "path_dir", "path_prefix"):
@@ -238,14 +346,14 @@ class SettingRow(QFrame):
         self.refresh(defaults)
 
     def refresh(self, defaults: Optional[Mapping[str, Any]] = None, *, keep_editor: bool = False) -> None:
-        """Redraw the row from the state: editor value, changed marker, default text, enabled state, messages.
+        """Redraw the row from the state: editor value, changed marker, hint, enabled state, messages.
 
         ``keep_editor`` leaves the editor text alone (the row's own edit just wrote the state).
         """
         self._info = rows.row_info(self._state, self.record, defaults)
         if not keep_editor:
             self._load_editor(self._info)
-        self._update_meta()
+        self._update_meta(defaults)
 
     def _load_editor(self, info: Any) -> None:
         kind = self._kind
@@ -284,25 +392,25 @@ class SettingRow(QFrame):
         finally:
             self._loading = False
 
-    def _update_meta(self) -> None:
+    def _update_meta(self, defaults: Optional[Mapping[str, Any]] = None) -> None:
         info = self._info
         changed = info.changed
-        self.dot.setText(DOT if changed else "")
-        self.dot.setToolTip("Changed from the default" if changed else "")
-        self.dot.setAccessibleDescription("changed" if changed else "")
         self.reset_button.setVisible(changed)
-        self.default_label.setText(
-            "default: %s" % self.placeholder_auto if info.default.automatic and hasattr(self, "placeholder_auto")
-            else info.default.text)
-        self.default_label.setToolTip(info.default.tooltip)
+        default = rows.default_of(self._state, self.record, defaults)
+        self.default_label.setText(rows.hint_text(self.record, default, changed,
+                                                  automatic_text=getattr(self, "placeholder_auto", "automatic")))
+        # the full "default: X (source)" sentence and its note stay one hover away
+        self.default_label.setToolTip("%s\n%s" % (info.default.text, info.default.tooltip) if info.default.tooltip
+                                      else info.default.text)
+        set_property(self.label, "changed", bool(changed))
         self._editor_holder.setEnabled(info.enabled)
         self._editor_holder.setToolTip(info.disabled_reason)
         self.reset_button.setEnabled(True)
         if self._show_why and info.why:
             self.why_label.setText("Why it matters: %s" % info.why)
             self.why_label.setVisible(True)
-        else:
-            self.why_label.setVisible(False)
+        elif self._why_label is not None:
+            self._why_label.setVisible(False)
         self._show_message()
 
     # ================================================================== messages
@@ -340,9 +448,29 @@ class SettingRow(QFrame):
                 role = role if errors else "warn"
                 lines.append("%s %s" % (GLYPH_WARNING, warning))
         text = "\n".join(lines)
-        self.message_label.setText(text)
-        self.message_label.setVisible(bool(text))
-        set_property(self.message_label, "role", role)
+        if text or self._message_label is not None:        # a row that never had a message never builds the label
+            label = self.message_label
+            label.setText(text)
+            label.setVisible(bool(text))
+            set_property(label, "role", role)
+        self._update_dot(role if text else "")
+
+    def _update_dot(self, role: str) -> None:
+        """The marker column: ``✕`` / ``!`` for an error / warning, else the changed dot, else nothing."""
+        info = self._info
+        changed = bool(info is not None and info.changed)
+        if role == "error":
+            text, dot_role, tip = GLYPH_ERROR, "error", "Needs attention"
+        elif role == "warn":
+            text, dot_role, tip = GLYPH_WARNING, "warn", "Needs attention"
+        elif changed:
+            text, dot_role, tip = DOT, "changed", "Changed from the default"
+        else:
+            text, dot_role, tip = "", "changed", ""
+        self.dot.setText(text)
+        set_property(self.dot, "role", dot_role)
+        self.dot.setToolTip(tip)
+        self.dot.setAccessibleDescription("changed" if changed else "")
 
     _local_error: str = ""
 
@@ -394,7 +522,8 @@ class SettingRow(QFrame):
         self._write(intent)
 
     def _on_editing_finished(self) -> None:
-        self._commit_timer.stop()
+        if self._commit_timer is not None:
+            self._commit_timer.stop()
         self._commit_text()
 
     def _commit_text(self) -> None:

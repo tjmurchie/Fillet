@@ -1,7 +1,7 @@
-These ten choices change the science or the cost of the run.
+Three choices are worth a conscious decision (two for a single sample). Everything else is on a safe, tested default.
 
-For each one, the card shows the recommended answer, your current value, why it matters, and what changes if you pick something else. The damage, filtering and community-profile answers are the validated configuration, tested on simulated data; they put false positives ahead of recall. The others are Fillet's defaults, not validated.
+Each card shows the question, the recommended answer as one badge, and the setting with a ? right after its name. The damage and filtering answers are the validated configuration; the others are Fillet's defaults, not validated.
 
-You can leave every card on its recommended answer. If you change one, the card lists the measured cost where there is one, and the Review page shows exactly what differs from the defaults.
+You can leave every card on its recommended answer. A change shows in the badge; "More detail" lists the cost. "Reset all to recommended" puts every key setting back, including related options on Advanced.
 
-Some cards are set on another page; they link there. Next, the Advanced page lists every other option.
+"Decided on other pages" links to Plausibility, Samples and Compute. "More key decisions" holds screening strictness, the authenticity gates and the mode profile, and opens when you change one.

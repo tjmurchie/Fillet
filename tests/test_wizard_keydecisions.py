@@ -116,3 +116,53 @@ def test_link_summaries(state):
     assert kd.link_summary("K7", state, facts) == "Current: 2 of 4 libraries have no UDG treatment"
     assert kd.link_summary("K10", state).startswith("Current: automatic threads")
     assert kd.link_summary("K1", state) == ""
+
+
+def test_tiers_and_slimmed_editable_lists():
+    assert [d.id for d in kd.by_tier("primary")] == ["K1", "K3", "K8"]
+    assert [d.id for d in kd.by_tier("more")] == ["K2", "K4", "K9"]
+    assert [d.id for d in kd.by_tier("elsewhere")] == ["K5", "K6", "K7", "K10"]
+    assert all(d.tier in kd.TIERS for d in kd.DECISIONS)
+    assert kd.BY_ID["K3"].editable == ("damage-mode",)
+    assert kd.BY_ID["K8"].editable == ("shared-db",)
+    assert kd.BY_ID["K2"].editable == ("min-kraken-unique-kmers", "min-kraken-reads")
+    assert kd.BY_ID["K4"].editable == ("min-composite-authenticity", "composite-version", "min-direct-reads")
+    # three primary editors on arrival, six in the collapsed group (K9 demoted by W141)
+    assert sum(len(d.editable) for d in kd.by_tier("primary")) == 3
+    assert sum(len(d.editable) for d in kd.by_tier("more")) == 6
+
+
+def test_moved_options_exist_and_never_overlap_the_editable_ones(cat):
+    moved = [rid for d in kd.DECISIONS for rid in d.also_resets]
+    assert len(moved) == 7 and len(set(moved)) == 7
+    editable = {rid for d in kd.DECISIONS for rid in d.editable}
+    assert not set(moved) & editable
+    for rid in moved:
+        assert cat.find(rid) is not None, rid
+
+
+def test_reset_all_also_covers_the_options_that_moved_to_advanced(state):
+    state.set_option("screener", "kraken2")
+    state.set_option("max-seqs-per-taxon", 3)
+    state.set_config("assignment", "outside_best_hit_floor", False)
+    state.set_option("min-composite-authenticity-v2", 0.9)
+    plan = kd.recommended_plan(state)
+    assert {p.option_id for p in plan} >= {"screener", "max-seqs-per-taxon", "config.assignment.outside_best_hit_floor",
+                                           "min-composite-authenticity-v2"}
+    assert kd.related_summary(state, kd.BY_ID["K4"]) == (4, 2)
+    assert kd.related_summary(state, kd.BY_ID["K2"]) == (1, 1)
+    kd.apply_plan(state, plan)
+    assert kd.recommended_plan(state) == [] and not state.config_overrides
+
+
+def test_checklist_lines_follow_the_sheet_facts(state):
+    lines = kd.checklist(state)
+    assert [(s, t, p) for s, t, _c, p in lines] == [
+        ("ok", "Geography and age", "plausibility"), ("ok", "Negative controls (blanks)", "samples"),
+        ("ok", "Library build (UDG)", "samples"), ("ok", "Computing resources", "compute")]
+    assert lines[1][2].startswith("Open Samples")
+    bad = kd.checklist(state, {"libraries": 1, "controls": 0, "no_udg": 1})
+    assert bad[1][0] == "attention" and bad[2][0] == "attention" and bad[0][0] == "ok"
+    assert bad[1][2] == "0 of 1 libraries are marked as controls"
+    good = kd.checklist(state, {"libraries": 2, "controls": 1, "no_udg": 0})
+    assert [s for s, *_ in good] == ["ok"] * 4

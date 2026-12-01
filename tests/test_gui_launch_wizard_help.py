@@ -659,12 +659,14 @@ def test_diagram_paints_in_every_theme():
 def welcome(monkeypatch):
     found = {"fastp": "/fake/fastp", "lastal": "/fake/lastal", "lastdb": "/fake/lastdb", "krakenuniq": "/fake/krakenuniq"}
     monkeypatch.setattr(shutil, "which", lambda name: found.get(name))
+    monkeypatch.setattr(helpcore, "extra_bin_dirs", lambda: [])
     monkeypatch.setattr(window_module, "recent_profiles", lambda settings=None: [])
     page = WelcomePage()
     page.set_state(WizardState(workflow="batch"))
     page.resize(900, 700)
     page.show()
     QApplication.processEvents()
+    assert wait_for_tasks(10)
     page.found = found
     yield page
     page.close()
@@ -676,19 +678,20 @@ def test_welcome_lists_the_tools_found_with_which(welcome):
     assert welcome.tool_row("lastal")["glyph"].text() == style.GLYPH_OK
     missing = welcome.tool_row("blastdbcmd")
     assert missing["glyph"].text() == style.GLYPH_ERROR
-    assert "not found (needed to build the reference database" in missing["detail"].text()
+    assert "not found: needed to pull reference sequences" in missing["detail"].text()
     assert "/fake/fastp" in welcome.tool_row("fastp")["detail"].toolTip()
 
 
 def test_welcome_names_missing_required_tools(monkeypatch):
     found = {"fastp": "/f/fastp"}
     monkeypatch.setattr(shutil, "which", lambda name: found.get(name))
+    monkeypatch.setattr(helpcore, "extra_bin_dirs", lambda: [])
     page = WelcomePage()
     page.refresh_tools()
     assert "lastal" in page.tools_summary.text() and "lastdb" not in page.tools_summary.text()
-    assert "not found (needed)" in page.tool_row("lastal")["detail"].text()
-    assert "not found (needed unless an existing LAST database is reused)" in page.tool_row("lastdb")["detail"].text()
-    assert "not found (needed to build the reference database" in page.tool_row("blastdbcmd")["detail"].text()
+    assert "not found: needed to align reads" in page.tool_row("lastal")["detail"].text()
+    assert "not found: needed to build the alignment database" in page.tool_row("lastdb")["detail"].text()
+    assert "not found: needed to pull reference sequences" in page.tool_row("blastdbcmd")["detail"].text()
     assert page.tool_row("lastal")["glyph"].accessibleName() == "lastal not found"
     page.close()
 
@@ -701,10 +704,17 @@ def test_check_tools_again_picks_up_a_new_tool(welcome):
     assert welcome.tool_row("AdapterRemoval")["glyph"].text() == style.GLYPH_ERROR
     welcome.found["AdapterRemoval"] = "/fake/AdapterRemoval"
     welcome.check_button.click()
+    assert wait_for_tasks(10)
     assert welcome.tool_row("AdapterRemoval")["glyph"].text() == style.GLYPH_OK
     del welcome.found["fastp"]
     welcome.check_button.click()
+    assert wait_for_tasks(10)
     assert welcome.tool_row("fastp")["glyph"].text() == style.GLYPH_ERROR
+    assert "AdapterRemoval will trim" in welcome.tool_row("fastp")["detail"].text()
+    assert "Every tool needed" in welcome.tools_summary.text()          # AdapterRemoval stands in for fastp
+    del welcome.found["AdapterRemoval"]
+    welcome.check_button.click()
+    assert wait_for_tasks(10)
     assert "fastp" in welcome.tools_summary.text()
 
 
@@ -752,7 +762,7 @@ def test_welcome_has_the_intro_logo_and_checklist(welcome):
     assert [c.text() for c in welcome.checklist][0].startswith("Sequencing reads")
     assert len(welcome.checklist) == 5
     labels = " ".join(c.text() for c in welcome.checklist)
-    assert "NCBI nt" in labels and "NCBI taxonomy" in labels and "KrakenUniq screening database" in labels and "Plausibility table" in labels
+    assert "NCBI nt" in labels and "NCBI taxonomy" in labels and "KrakenUniq screening database" in labels and "plausibility table" in labels
     assert welcome.page_issues(None) == [] and welcome.help_topic() == "welcome"
 
 
@@ -857,3 +867,39 @@ def test_window_question_mark_on_a_row_opens_the_popover(window):
     assert page.popover().isVisible()
     QTest.keyClick(page.popover(), Qt.Key.Key_Escape)
     assert not page.popover().isVisible()
+
+
+# ------------------------------------------------------------------------------------------- W141 tool fallback text
+
+def _statuses(found):
+    return helpcore.detect_tools({n: "/x/" + n for n in found}.get)
+
+
+def test_fallback_text_for_the_trimmers_depends_on_the_other_one():
+    assert "fastp trims the reads" in helpcore.fallback_text("AdapterRemoval", _statuses(["fastp"]))
+    assert "install fastp or AdapterRemoval" in helpcore.fallback_text("AdapterRemoval", _statuses([]))
+    assert "AdapterRemoval will trim" in helpcore.fallback_text("fastp", _statuses(["AdapterRemoval"]))
+    assert "install fastp" in helpcore.fallback_text("fastp", _statuses([]))
+
+
+def test_fallback_text_covers_every_tool():
+    for spec in helpcore.TOOLS:
+        assert helpcore.fallback_text(spec.name, _statuses([])) != "not found", spec.name
+    assert "nohup" in helpcore.fallback_text("screen", _statuses([]))
+
+
+def test_welcome_missing_adapterremoval_says_fastp_is_used(welcome):
+    detail = welcome.tool_row("AdapterRemoval")["detail"].text()
+    assert detail.startswith("not found: not needed") and "fastp" in detail
+    assert "nohup" in welcome.tool_row("screen")["detail"].text()
+
+
+def test_welcome_detection_runs_off_the_gui_thread(monkeypatch):
+    import threading
+    seen = []
+    monkeypatch.setattr(helpcore, "detect_tools", lambda *a, **k: seen.append(threading.current_thread()) or [])
+    page = WelcomePage()
+    page.refresh_tools_async()
+    assert wait_for_tasks(10)
+    assert seen and seen[0] is not threading.main_thread()
+    page.close()

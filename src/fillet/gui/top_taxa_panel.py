@@ -25,6 +25,7 @@ except ImportError:
 from .explainer_widgets import ExplainerButton   # W41a
 from .tree_graphics import _AUTH_TIER_COLORS
 from ..authenticity_spokes import TIER_SHORT as _TIER_SHORT, node_tier_short as _node_tier_short
+from ..tier_symbols import TEXT_GLYPHS as _TEXT_GLYPHS, tier_icon as _tier_icon
 
 # ── taxonomy helpers ──────────────────────────────────────────────────────────
 
@@ -62,7 +63,7 @@ _RANK_TIERS: List[Tuple[str, Set[str]]] = [
 # swapped relative to every other tier-colour consumer in the GUI, so a
 # flagged taxon's row showed a neutral grey badge instead of red.
 _TIER_COLORS: Dict[int, "QColor"] = _AUTH_TIER_COLORS
-_TIER_BADGES: Dict[int, str] = {1: "★", 2: "●", 3: "◆", 4: "▲", 5: "○", 6: "✕", 0: "✕"}   # 6 = flagged (c6), 0 = flagged (c5/legacy files)
+_TIER_BADGES: Dict[int, str] = dict(_TEXT_GLYPHS)   # text fallback (hexagon, pentagon, square, diamond, triangle, X); 6 = flagged (c6), 0 = flagged (c5/legacy)
 
 _C_BG    = "#131a28"
 _C_HDR   = "#192030"
@@ -77,7 +78,7 @@ _COL_TOOLTIPS = [
     "Taxon name -- click a row to show it in the tree; expand to drill down.",
     "Taxonomic rank (species, genus, family, etc.).",
     "Clade read count: reads assigned to this taxon plus all of its descendants.",
-    "T = evidence tier badge (star 1, circle 2, diamond 3, triangle 4, hollow circle 5, cross 6): a yes/no tally of "
+    "T = evidence tier badge (hexagon 1, pentagon 2, square 3, diamond 4, triangle 5, X 6): a yes/no tally of "
     "evidence lines (tier 1 = every assessable line met, strongest; tier 6 = flagged; older files: 0 = flagged). Not an authenticity verdict; "
     "see the spider chart's C and A. Sub-rows show assembly readiness A-D instead (a different scale).",
 ]
@@ -352,7 +353,17 @@ class TopTaxaPanel(QWidget):
         item.setText(1, rank)
         item.setText(2, _fmt_reads(reads))
         item.setTextAlignment(2, Qt.AlignRight | Qt.AlignVCenter)
-        item.setText(3, badge)
+        # The painted tier symbol (shared tier_symbols painter: MetaMerge shapes, black outline + fill) is the icon;
+        # the cell text stays empty for a symbol-only column except a plain-text fallback when no icon is possible.
+        if tier is not None:
+            try:
+                item.setIcon(3, _tier_icon(int(tier), 14))
+                item.setText(3, "")
+            except Exception:
+                item.setText(3, badge)
+        else:
+            item.setText(3, "")
+        item.setData(3, Qt.UserRole, int(tier) if tier is not None else None)
         item.setForeground(3, QBrush(QColor(tcol)))
         item.setTextAlignment(3, Qt.AlignCenter)
         try:   # W41b: the node's own scheme wording + the reason (cap / unmet line); blank rows say 'blank control (not graded)'

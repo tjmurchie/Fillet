@@ -18,13 +18,14 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 from qtpy.QtCore import QModelIndex, Qt, QTimer, Signal
 from qtpy.QtWidgets import (QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFrame, QGridLayout, QGroupBox,
                             QHBoxLayout, QInputDialog, QLabel, QLineEdit, QMenu, QMessageBox, QPushButton, QToolButton,
-                            QTabWidget, QVBoxLayout, QWidget)
+                            QStackedWidget, QTabWidget, QVBoxLayout, QWidget)
 
 from fillet.wizard import pagecore, sheetedit, sheetops
 from fillet.wizard.emit import Sheet, SheetError, read_sheet
 
 from .style import GLYPH_ERROR, GLYPH_OK, GLYPH_WARNING, SPACE_M, SPACE_S, SPACE_XS
 from .widgets.flow_layout import FlowLayout
+from .widgets.issue_list import IssueList, scrolled
 from .widgets.metadata_view import FullMetadataView, MetadataDialog
 from .widgets.path_field import PathField, PathListField
 from .widgets.sample_table import SheetModel, make_table_view
@@ -176,10 +177,14 @@ class SamplesPage(WizardPageBase):
         box.setContentsMargins(0, SPACE_S, 0, 0)
         box.setSpacing(SPACE_S)
         self._build_edit_toolbar(box)
+        self._build_table_tools(box)          # row/column tools sit directly above the table, with the edit toolbar
         self._build_find_bar(box)
 
         self.table = make_table_view(self._model)
         self.table.setMinimumHeight(190)
+        self.table.setTabKeyNavigation(False)         # Tab leaves the table (arrow keys move between cells)
+        self.table.files_dropped.connect(self._on_files_dropped)
+        self.table.path_cell_dropped.connect(self._on_path_dropped)
         self.register_field("sheet", self.table)
         self.table.message.connect(self._show_edit_message)
         self.table.find_requested.connect(self.show_find_bar)
@@ -191,9 +196,16 @@ class SamplesPage(WizardPageBase):
         side.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         side.customContextMenuRequested.connect(lambda pos: self._header_menu(pos, False))
         self._model.history_changed.connect(self._update_edit_buttons)
-        box.addWidget(self.table, 1)
+        self.table_stack = QStackedWidget()
+        self.empty_state = self._build_empty_state()
+        self.table_stack.addWidget(self.empty_state)
+        self.table_stack.addWidget(self.table)
+        box.addWidget(self.table_stack, 1)
         self._update_edit_buttons()
+        self._build_sheet_tabs(outer)
+        self._build_batch_tail(lay)
 
+    def _build_table_tools(self, box: QVBoxLayout) -> None:
         tools = FlowLayout(v_spacing=SPACE_S)
         tools.setSpacing(SPACE_S)
         self.add_button = QPushButton("+ Add FASTQs...")
@@ -225,21 +237,19 @@ class SamplesPage(WizardPageBase):
         tools.addWidget(self.remove_button)
         tools.addWidget(self.fill_button)
         tools.addWidget(self.addcol_button)
-        tools.addStretch(1)
-        box.addLayout(tools)
-        tools = QHBoxLayout()           # the cell picker and column-set picker get their own line so the toolbar fits
-        tools.setSpacing(SPACE_S)
         tools.addWidget(self.cell_button)
-        tools.addStretch(1)
-        tools.addWidget(QLabel("Columns:"))
+        cols_label = QLabel("Columns:")
+        tools.addWidget(cols_label)
         self.column_set = QComboBox()
         self.column_set.addItems(list(sheetops.COLUMN_SETS))
         self.column_set.setAccessibleName("Column set")
         self.column_set.setToolTip("Essential, Ecology, Controls or every column of the sheet")
         self.column_set.currentTextChanged.connect(self._on_column_set)
         tools.addWidget(self.column_set)
+        tools.addStretch(1)
         box.addLayout(tools)
 
+    def _build_sheet_tabs(self, outer: QVBoxLayout) -> None:
         self.full_metadata = FullMetadataView(self._model, parent=self)
         self.full_metadata.jump_requested.connect(self._jump_to_plausibility)
         self.full_metadata.edited.connect(self._on_model_edited)
@@ -254,11 +264,19 @@ class SamplesPage(WizardPageBase):
         self.sheet_tabs.currentChanged.connect(self._on_sheet_tab)
         outer.addWidget(self.sheet_tabs, 1)
 
-        self.issues_label = QLabel("")
-        self.issues_label.setWordWrap(True)
-        self.issues_label.setTextFormat(Qt.TextFormat.PlainText)
-        self.issues_label.setAccessibleName("Row issues")
-        outer.addWidget(self.issues_label)
+        self.problems_title = QLabel("")
+        self.problems_title.setProperty("role", "cardTitle")
+        self.problems_title.setVisible(False)
+        outer.addWidget(self.problems_title)
+        self.issue_list = IssueList()               # every problem, scrollable; each row jumps to its cell
+        self.issue_list.button_text = "Go to cell"
+        self.issue_list.go_to.connect(self._on_problem_go_to)
+        self.problems_area = scrolled(self.issue_list, 220)
+        self.problems_area.setAccessibleName("Problems in this sheet")
+        self.problems_area.setMinimumHeight(110)
+        outer.addWidget(self.problems_area)
+
+    def _build_batch_tail(self, lay: QVBoxLayout) -> None:
         lay.addWidget(self.batch_card, 1)
 
     def _build_edit_toolbar(self, box: QVBoxLayout) -> None:
@@ -696,20 +714,36 @@ class SamplesPage(WizardPageBase):
             self.sheet_status.setText("No sheet yet: choose a file, start from the template, or add FASTQ files.")
             self.sheet_status.setProperty("role", "dim")
         else:
-            edited = "yes: saved as <name>.batch_metadata.tsv beside the profile" if sheet.edited else "no: the file is used as it is"
+            run_name = (getattr(self._state, "name", "") or "").strip() or "the run name"
+            edited = ("edited here; saved with the run files as %s.batch_metadata.tsv" % run_name
+                      if sheet.edited else "the file is used as it is")
             errors, warnings = self._model.local_problem_count()
             notes = self._model.header_problems()
+            n_lib = len(sheetops.loaded_row_map(sheet))
+            report_errors = sum(1 for i in self._issues if i.severity == "error")
+            report_warnings = sum(1 for i in self._issues if i.severity == "warning")
             if errors:
                 notes.append("%d cell%s with errors" % (errors, "" if errors == 1 else "s"))
             if warnings:
                 notes.append("%d cell%s to check" % (warnings, "" if warnings == 1 else "s"))
             if self._model.is_large():
                 notes.append("large sheet (%d rows): editing keeps a short undo history and checks may take a moment" % len(sheet.rows))
+            # The tick means "at least one library and nothing wrong"; any error shows a cross, any warning a !.
+            if errors or report_errors or any("error" in n for n in notes):
+                glyph, role = GLYPH_ERROR, "error"
+            elif warnings or report_warnings or notes:
+                glyph, role = GLYPH_WARNING, "warn"
+            elif n_lib == 0:
+                glyph, role = "·", "dim"                  # nothing to judge yet
+            else:
+                glyph, role = GLYPH_OK, ""
             problems = ("     %s %s" % (GLYPH_WARNING, "; ".join(notes))) if notes else ""
-            self.sheet_status.setText("%s %s     (sheet edited: %s)%s" % (GLYPH_OK, sheetops.summarise(sheet), edited, problems))
-            self.sheet_status.setProperty("role", "")
+            self.sheet_status.setText("%s %s     (%s)%s" % (glyph, sheetops.summarise(sheet), edited, problems))
+            self.sheet_status.setProperty("role", role)
         from .style import repolish
         repolish(self.sheet_status)
+        # With no sheet the empty-state panel says it; the status line would repeat it above the fold.
+        self.sheet_status.setVisible(bool(sheet.columns) or bool(self.sheet_error))
         self.export_button.setEnabled(bool(sheet.columns))
         self.save_button.setEnabled(bool(sheet.columns))
         self.remove_button.setEnabled(bool(sheet.rows))
@@ -851,9 +885,11 @@ class SamplesPage(WizardPageBase):
 
     def _fill_addcol_menu(self) -> None:
         self.addcol_menu.clear()
-        missing = sheetops.missing_template_columns(self._model.sheet()) if self._model.sheet().columns else []
+        has = bool(self._model.sheet().columns)
+        missing = sheetops.missing_template_columns(self._model.sheet()) if has else sheetops.template_headers()
         for name in missing:
-            self.addcol_menu.addAction(name.replace("&", "&&"), lambda _checked=False, n=name: self._model.add_column(n))
+            self.addcol_menu.addAction(name.replace("&", "&&"),
+                                       lambda _checked=False, n=name: (self._ensure_sheet(), self._model.add_column(n)))
         if not missing:
             self.addcol_menu.addAction("Every Fillet column is present").setEnabled(False)
 
@@ -871,18 +907,107 @@ class SamplesPage(WizardPageBase):
     # ------------------------------------------------------------------ spreadsheet editing
 
     def _show_edit_message(self, text: str) -> None:
+        last = getattr(self._model, "last_paste", None)
+        if last is not None and last.by_header and last.added and self.column_set.currentText() != "All":
+            self.column_set.setCurrentText("All")               # columns that are not Fillet columns must not be hidden
+            self._model.last_paste = None
         self.edit_message = text
         self.edit_label.setText(text)
 
     edit_message = ""
 
+    NO_SHEET_HINT = " (no sheet yet: start one below, or paste cells)"
+
+    def _build_empty_state(self) -> QFrame:
+        """What the table area shows while there is no sheet: the ways to start one."""
+        panel = QFrame()
+        panel.setObjectName("sheetEmptyState")
+        panel.setFrameShape(QFrame.Shape.StyledPanel)
+        panel.setAccessibleName("No sample sheet yet")
+        panel.setMinimumHeight(190)
+        v = QVBoxLayout(panel)
+        v.setContentsMargins(SPACE_M, SPACE_M, SPACE_M, SPACE_M)
+        v.setSpacing(SPACE_S)
+        title = QLabel("No sample sheet yet")
+        title.setProperty("role", "cardTitle")
+        title.setAlignment(Qt.AlignmentFlag.AlignHCenter)
+        v.addWidget(title)
+        text = QLabel("One row per library. Start from the standard Fillet template, open a sheet you already have, add "
+                      "FASTQ files, or paste cells from Excel (Ctrl+V in the table; the header row is optional).")
+        text.setWordWrap(True)
+        text.setProperty("role", "dim")
+        text.setAlignment(Qt.AlignmentFlag.AlignHCenter)
+        v.addWidget(text)
+        row = FlowLayout(v_spacing=SPACE_S)
+        row.setSpacing(SPACE_S)
+        panel.start_button = QPushButton("Start a new sample sheet")                     # type: ignore[attr-defined]
+        panel.start_button.setToolTip("Start a table with the standard Fillet metadata columns (Essential) and one empty row; "  # type: ignore[attr-defined]
+                                      "the other column sets can be added later")
+        panel.start_button.clicked.connect(lambda _c=False: self.new_blank_sheet("Essential"))  # type: ignore[attr-defined]
+        set_property_primary = panel.start_button                                          # type: ignore[attr-defined]
+        set_property_primary.setProperty("primary", True)
+        panel.load_button = QPushButton("Load a sheet file...")                           # type: ignore[attr-defined]
+        panel.load_button.setToolTip("Open an existing metadata file (TSV, CSV or XLSX)")  # type: ignore[attr-defined]
+        panel.load_button.clicked.connect(self.load_metadata_dialog)                       # type: ignore[attr-defined]
+        panel.add_button = QPushButton("Add FASTQ files...")                              # type: ignore[attr-defined]
+        panel.add_button.setToolTip("Pick read files; R1/R2 are paired by name and the library id is guessed from the file name")  # type: ignore[attr-defined]
+        panel.add_button.clicked.connect(self.add_fastqs_dialog)                           # type: ignore[attr-defined]
+        panel.paste_button = QPushButton("Paste from Excel")                              # type: ignore[attr-defined]
+        panel.paste_button.setToolTip("Paste cells copied from a spreadsheet; if the first row holds column names the "  # type: ignore[attr-defined]
+                                      "columns are matched by name")
+        panel.paste_button.clicked.connect(lambda _c=False: self.paste_cells())            # type: ignore[attr-defined]
+        for b in (panel.start_button, panel.load_button, panel.add_button, panel.paste_button):  # type: ignore[attr-defined]
+            b.setAutoDefault(False)
+            row.addWidget(b)
+        holder = QWidget()
+        holder.setLayout(row)
+        v.addWidget(holder)
+        v.addStretch(1)
+        return panel
+
+    def _on_files_dropped(self, paths: List[str]) -> None:
+        """Files dropped on the table: read files become rows (R1/R2 paired), a sheet file is loaded."""
+        sheets = [p for p in paths if p.lower().endswith((".tsv", ".csv", ".xlsx", ".xlsm", ".txt"))]
+        reads = [p for p in paths if p not in sheets]
+        if sheets and not reads and not self._model.sheet().columns:
+            self.set_metadata_path(sheets[0])
+        elif reads:
+            self.add_fastqs(reads)
+        self.dropped_paths = list(paths)
+
+    def _on_path_dropped(self, row: int, vcol: int, path: str) -> None:
+        self._model.setData(self._model.index(row, vcol), path, Qt.ItemDataRole.EditRole)
+
+    dropped_paths: List[str] = []
+
+    def _on_problem_go_to(self, _page: str, field_id: str, row: int) -> None:
+        self.focus_issue(field_id, row if row >= 0 else None)
+
     def _update_edit_buttons(self) -> None:
         has = bool(self._model.sheet().columns)
         self.undo_button.setEnabled(self._model.can_undo())
         self.redo_button.setEnabled(self._model.can_redo())
-        for b in (self.copy_button, self.paste_button, self.insert_row_button, self.insert_col_button, self.delete_col_button,
-                  self.rename_col_button, self.sort_button, self.fillmode_button, self.find_button, self.apply_button):
+        # Paste, Insert row and Insert column create the sheet when there is none, so they stay usable.
+        always = (self.paste_button, self.insert_row_button, self.insert_col_button)
+        gated = (self.copy_button, self.delete_col_button, self.rename_col_button, self.sort_button, self.fillmode_button,
+                 self.find_button, self.apply_button, self.fill_button, self.cell_button)
+        for b in always:
+            b.setEnabled(True)
+        for b in gated:
             b.setEnabled(has)
+            base = b.property("baseTip")
+            if base is None:
+                base = b.toolTip()
+                b.setProperty("baseTip", base)
+            b.setToolTip(base if has else base + self.NO_SHEET_HINT)
+        for b in (self.undo_button, self.redo_button):
+            base = b.property("baseTip")
+            if base is None:
+                base = b.toolTip()
+                b.setProperty("baseTip", base)
+            b.setToolTip(base if b.isEnabled() else base + " (nothing to %s yet)" % b.text().lower())
+        if hasattr(self, "table_stack"):
+            self.table_stack.setCurrentWidget(self.table if has else self.empty_state)
 
     def undo(self) -> bool:
         done = self._model.undo()
@@ -900,7 +1025,26 @@ class SamplesPage(WizardPageBase):
         return self.table.copy_selection()
 
     def paste_cells(self) -> bool:
-        return self.table.paste_clipboard()
+        """Paste the clipboard (cells copied from Excel). With no sheet yet this creates one: from the clipboard's own
+        header row when it has one, else from the standard Essential columns."""
+        if not self._model.sheet().columns:
+            from qtpy.QtWidgets import QApplication
+            grid = sheetedit.parse_clipboard(QApplication.clipboard().text())
+            if not grid:
+                return False
+            if sheetedit.detect_header(grid) and (len(grid) > 1 or len(grid[0]) > 1):
+                self._model.set_sheet(sheetops.new_sheet(columns=[]))
+                self._loaded_path = self._loaded_path or ""
+            else:
+                self._ensure_sheet()
+        done = self.table.paste_clipboard()
+        if done:
+            self.sheet_error = ""
+            last = getattr(self._model, "last_paste", None)
+            if last is not None and last.by_header and last.added:
+                self.column_set.setCurrentText("All")           # columns that are not Fillet columns must not be hidden
+            self._update_status()
+        return done
 
     def apply_value_to_selection(self, value: Optional[str] = None) -> int:
         """Put a value (the one typed in the value box by default) into every selected cell."""
@@ -1090,6 +1234,7 @@ class SamplesPage(WizardPageBase):
         if not self._confirm_discard_edits():
             return
         sheet = sheetedit.template_sheet(kind)
+        sheet.rows.append(sheetops.blank_row(sheet))          # one empty row to type into
         self.sheet_error = ""
         self._loaded_path = ""
         self._model.set_sheet(sheet)
@@ -1104,6 +1249,10 @@ class SamplesPage(WizardPageBase):
         self.column_set.setCurrentText("All" if kind != "Essential" else self.column_set.currentText())
         self._after_sheet_set(notify=True)
         self.emit_changed("inputs")
+        if self._model.rowCount() and self._model.columnCount():
+            self.table_stack.setCurrentWidget(self.table)
+            self.table.setCurrentIndex(self._model.index(0, 0))       # the cursor starts in library_id
+            self.table.setFocus(Qt.FocusReason.OtherFocusReason)
 
     def save_metadata_dialog(self) -> None:
         current = _opt(self._state, "metadata") if self._state is not None else ""
@@ -1287,8 +1436,19 @@ class SamplesPage(WizardPageBase):
             if it.severity in ("error", "warning"):
                 lines.append("%s %s%s" % (glyph, row_text, it.message))
         self._model.set_issues(mapped)
-        shown = lines[:8] + (["... and %d more" % (len(lines) - 8)] if len(lines) > 8 else [])
-        self.issues_label.setText("\n".join(shown))
+        import dataclasses
+        shown = []
+        for it in issues:
+            if it.severity not in ("error", "warning"):
+                continue
+            if it.row is not None and 0 <= it.row < len(rows):
+                it = dataclasses.replace(it, message="row %d: %s" % (rows[it.row] + 1, it.message))
+            shown.append(it)
+        self.issue_list.set_issues(shown)
+        self.problems_title.setText("Problems in this sheet (%d)" % len(shown))
+        self.problems_title.setVisible(bool(shown) and bool(self._model.sheet().columns))
+        self.problems_area.setVisible(bool(shown) and bool(self._model.sheet().columns))
+        self._update_status()
 
     def row_issue_texts(self, sheet_row: int) -> List[str]:
         return self._model.issue_texts(sheet_row)

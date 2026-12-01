@@ -270,7 +270,8 @@ def test_unwired_row_is_disabled_with_the_reason():
     assert not row._editor_holder.isEnabled()
     assert "no effect" in row._editor_holder.toolTip().lower()
     assert row.message_label.text().startswith("Not available:") and not row.message_label.isHidden()
-    assert row.pill.property("pill") == "unwired"
+    assert row.status_label is not None and "not wired" in row.status_label.text()     # the status is a muted word, not a pill
+    assert not hasattr(row, "pill") and not hasattr(row, "level_tag")
 
 
 def test_dependency_enables_the_row_after_refresh():
@@ -304,11 +305,12 @@ def test_help_button_emits_the_record():
 def test_label_styles_and_why_line():
     key_row, _ = make("min-kraken-unique-kmers", show_why=True)
     assert key_row.label.property("role") == "rowLabelKey"
-    assert key_row.level_tag.text() == "key"
     assert key_row.why_label.text().startswith("Why it matters:") and not key_row.why_label.isHidden()
     common_row, _ = make("min-length")
     assert common_row.label.property("role") == "rowLabel" and common_row.why_label.isHidden()
-    assert "Screening strictness" in key_row.label.toolTip()
+    # the label's hover text is the first sentence of the summary (the four-part text is on the editor and behind "?")
+    assert key_row.label.toolTip() and "<" not in key_row.label.toolTip()
+    assert "Screening strictness" in key_row.editor().toolTip()
 
 
 def test_option_id_property_is_set_for_f1_help():
@@ -322,7 +324,8 @@ def test_every_run_record_builds_a_row():
     defaults = state.defaults()
     for rec in cat.records_for("batch", "expert", scope="run"):
         row = SettingRow(rec, state, defaults=defaults, host_fn=lambda: HOST)
-        assert row.editor() is not None and row.default_label.text().startswith("default:")
+        assert row.editor() is not None and row.default_label.text().startswith("default")
+        assert row.info().default.text.startswith("default:")          # the model text (with the source) is unchanged
         row.deleteLater()
 
 
@@ -396,17 +399,18 @@ def test_rows_created_after_a_filter_respect_it():
 def test_card_edits_options_and_updates_the_answer():
     state = WizardState(workflow="batch")
     card = KeyDecisionCard(kd.BY_ID["K2"], state, host_fn=lambda: HOST)
-    assert [r.option_id for r in card.rows()] == ["min-kraken-unique-kmers", "min-kraken-reads", "screener"]
-    assert card.question.text().endswith("?") and card.recommended_label.text() == "50"
-    assert card.current_label.text() == "Current: recommended" and card.dot.text() == ""
+    assert [r.option_id for r in card.rows()] == ["min-kraken-unique-kmers", "min-kraken-reads"]
+    assert card.question.text().endswith("?") and card.recommended_pill.text() == "Recommended (provisional): 50"
+    assert card.dot.text() == ""
     seen = []
     card.state_changed.connect(seen.append)
     commit(card.row_for("min-kraken-unique-kmers"), "100")
     assert seen == ["min-kraken-unique-kmers"] and state.options["min-kraken-unique-kmers"] == 100
-    assert card.current_label.text() == "Current: Screening strictness 100" and card.dot.text() == "●"
-    assert card.why_label.text().startswith("Why it matters:")
+    assert card.recommended_pill.text() == "Changed (recommended: 50)" and card.dot.text() == "●"
+    assert "Screening strictness 100" in card.recommended_pill.toolTip()
+    assert not card.why_label.text().startswith("Why it matters")      # the one-line reason has no prefix any more
     card.row_for("min-kraken-unique-kmers").reset_button.click()
-    assert card.current_label.text() == "Current: recommended"
+    assert card.recommended_pill.text() == "Recommended (provisional): 50"
 
 
 def test_card_with_a_link_jumps_and_shows_the_current_value():
@@ -456,4 +460,5 @@ def test_every_decision_builds_a_card():
     state = WizardState(workflow="batch")
     for decision in kd.DECISIONS:
         card = KeyDecisionCard(decision, state, host_fn=lambda: HOST)
-        assert card.question.text() and card.recommended_label.text() and card.id_label.text() == decision.id
+        assert card.question.text() and card.recommended_pill.text().startswith(("Recommended", "Changed"))
+        assert card.decision.tier in kd.TIERS

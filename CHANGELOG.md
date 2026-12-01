@@ -2,9 +2,102 @@
 
 All notable changes to Fillet are documented here.
 
-## [Unreleased]
-
 ## [1.1.0] - unreleased
+
+### Highlights
+
+- **Evidence tiers T1 to T6 with new symbols.** Every taxon carries a six-level evidence tier (T1 strongest, T6 flagged
+  as likely contaminant), drawn as a distinct shape and colour (gold hexagon, silver pentagon, sky blue square, purple
+  diamond, grey triangle, red X) in the GUI, PDF, SVG and figures. A tier is a tally of independent lines of evidence,
+  not a probability; see `docs/READING_RESULTS.md`.
+- **Badge families and a Legend.** The taxonomy tree draws a badge strip beside each node in four families: evidence tier,
+  your review mark, ecological context and read caveats. A Legend explains every badge.
+- **Redesigned launch wizard.** `fillet wizard` (and File > New analysis) prepares a run step by step, with recommended
+  answers for the few decisions that matter most, a clearer Review page, a draft list with Delete draft, and readiness checks
+  that match `fillet run --check`.
+- **Evidence heatmap.** `fillet plot --type evidence-heatmap` and Analysis > Quick chart > Evidence heatmap draw taxa by samples
+  with each cell's tier symbol (PDF with editable text, SVG, PNG and a TSV of the numbers).
+- **Tier-symbol overlay (off by default).** A toggle above the Analysis chart options draws the tier symbols on the Heatmap,
+  Bubble, Bar and Damage vs Reads / Breadth charts and in their exports.
+- **Whole-read LAST alignment by default** (`lastal -T 1`), so terminal damage is measured rather than clipped away;
+  `--no-last-whole-read` restores local alignment. The bundled scoring matrix is `nt_adna.train`.
+- **Memory and storage tweaks.** `--prewarm-last-db` reads the alignment database into the page cache while alignment starts;
+  the screening database is released from the cache once screening has finished.
+- **Community Analysis is hidden in this release** while it is being verified. Everything else in the Analysis tab is
+  unchanged, and there is no community command.
+- **Run records.** Every run writes `00_README.txt`, `00_INDEX.tsv`, `00_RUN_INFO.json` and `VERIFY.txt`, and the per-read
+  result is `<sample>.FINAL_read_classifications.tsv`; see `docs/OUTPUT_STRUCTURE.md`.
+
+### Details
+
+- **Changed: the Analysis charts include higher-rank taxa and use the ticked samples.** Charts now include taxa assigned at genus,
+  family and higher ranks (previously leaves only, which dropped about 40% of the classified reads on one test file and gave an empty
+  chart when a genus or family was selected in the tree). Selecting a higher-rank node aggregates its subtree ("Clade" reads); the new
+  "Reads" option in the chart option bar switches to "Direct" (only reads assigned exactly at the taxon). Proportion, diversity and
+  ordination charts switch to Direct automatically if a taxon and one of its descendants are both selected, and the figure says so.
+  Charts, the CSV and the R export all use the ticked samples only, so on-screen numbers equal the export. Negative-control samples carry
+  a "[blank]" badge and start unticked.
+- **Fixed: Analysis metrics and exports.** The "posterior" metric (Scatter axis, CSV and R column, taxa-list label) was always 0; it is now
+  `mean_posterior` (a mean over reads, not the probability that the call is correct), and the CSV also gains `brd_<sample>` columns. The
+  five "Unclassified & Excluded" read-fate rows are no longer listed as taxa in the Analysis charts (use the Read Fate tab). "Export all
+  charts" and the PNG, SVG, clipboard and publication exports wrote blank images and reported success when nothing was selected; they now
+  write nothing and say "nothing to plot". Box and Violin charts of damage or breadth drew the same distribution in every sample; Simpson and
+  Shannon of a sample with no reads are now undefined ("no reads") instead of 1.0; rarefaction curves are the analytic expected richness
+  (deterministic and instant) instead of one random draw; Pie and Stacked Bar use distinct colours by default; Sample Damage keeps taxa with a
+  damage score of 0.
+- **Changed: damage charts and exploratory labels.** The damage y axis is "Mean per-read damage score (diluted)"; the fixed 0.05 and 0.15
+  lines were removed (no fixed value separates genuine from modern DNA) and a dashed median line replaces them. Chao1 was removed from the
+  alpha-diversity options (it is singleton-based and meaningless on gated read counts). Diversity, rarefaction, PCoA, PCA and
+  sample-correlation charts are headed "(exploratory)" and carry "raw read counts (not rarefied, no library-size correction); not for
+  statistical inference" on the figure and in the R script.
+
+- **Added: built-in evidence heatmap.** `fillet plot --type evidence-heatmap -i RUN_OR_FILES -o PREFIX` draws a
+  taxa x samples heatmap from `.fillet` files (or a folder holding them; every sample is a column): one number per cell
+  (reads assigned directly to the taxon, or with `--cells cumulative` the reads including descendants), coloured in
+  read-count bins, with the stored evidence tier of that taxon in that sample as a symbol in the cell corner
+  (`tier_symbols`, the same shapes and colours as the tree), a bacteria / archaea / viruses summary row computed from the
+  exact count of assigned reads, and a key of the tiers, the RELIC spokes and the colours. Options: `--top-n`, `--rank`,
+  `--min-reads`, `--tier-filter 1,2,3` (taxa reaching those tiers; symbols only for them), `--taxa`, `--samples`,
+  `--title`, `--width`, `--height`, `--dpi`. It writes `PREFIX.pdf` (editable text, Type 42), `PREFIX.svg` (live text),
+  `PREFIX.png` and `PREFIX.tsv` (the numbers behind the figure). In the GUI: Analysis > Quick chart > Evidence heatmap
+  (the Heatmap chart with numbers and tier symbols on) and Analysis > Export evidence heatmap files. New module
+  `fillet.evidence_heatmap`; the new options `--tier-filter` and `--cells` are the only parser change (baselines regenerated).
+- **Added: tier-symbol overlay on the Analyze charts.** A toggle bar above the chart options (default OFF) draws
+  the evidence-tier symbol on the Heatmap and Bubble Plot (per taxon and sample), the Bar Chart and Damage vs Reads / Breadth
+  (per taxon), with options for symbol size, colour intensity (opacity), outline and which tiers to show. Settings are kept
+  under `analysis/tier_overlay/{enabled,size,intensity,outline,tiers}`; a missing key means the default, so older settings
+  files behave as before. Exports (PNG/SVG/PDF/clipboard) carry the overlay. New module `fillet.tier_overlay`.
+- **Changed: the Coverage tab text** no longer says breadth is "covered at 50 bp resolution": breadth is the fraction of the
+  primary reference's bases covered by at least one read (base level); 50 bp is only the window used for the windows
+  metrics.
+- **Changed: the alignment-database memory / network notes (`LAST_DB_MEMORY`, `LAST_DB_NETWORK_COLD`) are now information,
+  not warnings,** so `fillet run --check --strict` is unaffected by them.
+
+- **Changed: launch wizard fixes after two independent reviews.** "Discard draft" is now "Delete draft": it deletes the
+  draft folder for good (after a confirmation that says it cannot be undone; never a draft an open window uses). The
+  Welcome tool list says what happens when each tool is missing and looks where the pipeline looks (and no longer blocks
+  the window); disabled buttons are visibly dimmed; the step list and validation list scroll instead of being squashed;
+  "Fillet <version> - Launch wizard" appears under the logo and on the splash; the minimum window size is 960x640.
+
+- **Added: memory and storage tweaks for the alignment database (no result changes).** (1) The Kraken screening database is
+  released from the page cache (`posix_fadvise(..., POSIX_FADV_DONTNEED)` on `database.kdb`, `database.idx`, `database.kdb.counts`,
+  `taxDB`, or the Kraken2 `hash.k2d` / `opts.k2d` / `taxo.k2d`) once screening has finished: after the last library of a
+  `fillet batch` (all libraries are screened first) and after the screening stage of a single-sample `fillet metagenome`. One log
+  line reports the resident size before and after when `fincore` is installed. It is a no-op without error on other systems or
+  file systems and never fails a run. Opt out with `--keep-kraken-cached` or `[runtime] release_kraken_cache = false`.
+  (2) Added `--prewarm-last-db {auto,on,off}` (config `[runtime] prewarm_last_db`, default `off`) to `batch` and `metagenome`: a
+  background thread reads the LAST database sequentially in 64 MiB reads while alignment starts, logging progress every minute;
+  `auto` runs only when the database folder is on a network file system (nfs, nfs4, cifs, lustre, gpfs, beegfs; from
+  `/proc/mounts`) and less than about 90% of it is resident. It never raises and is stopped when alignment ends.
+  (3) `fillet run --check` and the wizard Review page note (information only; never a warning or an error) when an existing alignment database is larger than the
+  memory available for caching (MemAvailable minus a safety margin) or sits on network storage with a cold cache (new codes
+  `LAST_DB_MEMORY`, `LAST_DB_NETWORK_COLD`). (4) The preprocessing summary line now reads "unmerged mates kept (2 per pair)":
+  the number always counted mates (two records per pair), not pairs.
+  The only command-line parser changes are the four new options (`--keep-kraken-cached` and `--prewarm-last-db` on `batch` and
+  `metagenome`); the wizard option catalogue, schema, `docs/OPTIONS_REFERENCE.md` and the parser and guard baselines were
+  regenerated for them. The new `[runtime]` section changes the shipped `default_config.toml` fingerprint, so a profile saved
+  earlier shows the one-time "installed default settings differ" warning.
+
 
 - **Release: version 1.1.0; the built-in palaeo plausibility database ships with the repository and wheel.**
   `src/fillet/data/palaeo_db/builtin_palaeo.sqlite` (about 65 MB, 147,796 records) is now tracked in git and packaged, together
@@ -15,7 +108,7 @@ All notable changes to Fillet are documented here.
   `git rev-parse`) when running from a checkout; an install without git records `release 1.1.0`, or the commit in
   `src/fillet/_build_info.json` when the release procedure wrote it with `python tools/write_build_info.py`.
 
-- **Changed : stacking warning and the Coverage display value; display / tier only.** (1) A stacking warning
+- **Changed: stacking warning and the Coverage display value; display / tier only.** (1) A stacking warning
   (`stacked_locus_warning` / `high_ses_warning`) still makes the Coverage line unmet (never T1), but for a taxon ranked ABOVE
   species (genus .. domain, clade, tribe, a pooled unranked node with no resolved rank) it no longer excludes T2: such a taxon can be
   T2 when that is its only unmet line and its displayed Coverage is still >= `c6_t2_min_coverage` (0.25). Species rank and below
@@ -34,8 +127,7 @@ All notable changes to Fillet are documented here.
   (1,023 taxa): T1 361, T2 190, T3 467, T4 5; 117 warned, above-species, near-correct taxa are in T2 rather than T3, no unwarned
   taxon is affected, and no false positive is in T2 (0 of 190; T3 3 of 467). Classification (assignments, posteriors, calls,
   flags) is byte-identical; the flag rule in `relic_lca` is unchanged. Updated: tier reason / legend / explainers / manual,
-  `C6_TIER_PRECISION_PHRASE`, tests (`tests/test_w91_recalibration.py`, with a committed golden fixture of the previous tier
-  behaviour in `tests/data/evidence_tier_switches_off_golden.json`).
+  `C6_TIER_PRECISION_PHRASE`, tests (including a golden fixture of the previous tier behaviour).
 - **Fixed: the Coverage tab follows the opened file's recorded authenticity settings.** Its "Coverage spoke" value used the code
   defaults, so for a file written before the stacking / evenness adjustments existed it could disagree with the spider chart.
   It now uses the same per-file context as the spider chart and the Authentication tab.
@@ -44,14 +136,14 @@ All notable changes to Fillet are documented here.
   work, and `FILLET_NO_ANNOT_PREFETCH=1` disables the automatic step regardless of the setting. In batch runs the `<file>.guicache`
   sidecar now moves into `Libraries/` together with its `.fillet` file (it used to be left behind in the run directory).
 
-- **Added : warning when a blank / negative control resolves as ancient.** If a library that is a blank / negative
+- **Added: warning when a blank / negative control resolves as ancient.** If a library that is a blank / negative
   control (sample-sheet or batch-metadata role in the same vocabulary the Blank ctrl spoke uses) has its damage-mode
   decision resolve to `ancient` (by the probe or otherwise), Fillet now says: "Control library <name> resolved as ANCIENT
   (probe mean X over N reads): possible carry-over / cross-contamination from ancient libraries". Shown in the verbose log,
   `00_RUN_INFO.json` (`antiquity.control_resolved_ancient: true` plus `control_warnings`), `00_README.txt` and the Parameters
   tab "Damage mode decision" section. Warning only: controls stay on `damage_mode = auto` and no classification result changes
   (tested byte for byte). The antiquity record gains an `is_control` field.
-- **Added : the per-library ancient/modern decision is recorded, and a library's damage mode can be set in the batch
+- **Added: the per-library ancient/modern decision is recorded, and a library's damage mode can be set in the batch
   metadata.** (1) For every library the classifier now stores the damage mode it resolved (`ancient` or `modern`), how it was
   decided (`forced:ancient`, `forced:modern`, `udg:full`, `probe`, `whole-sample`, `first-pass`, or a below-threshold result),
   the probe mean with the number of computable reads and reads scanned, and the threshold. It is written to the `.fillet`
@@ -93,7 +185,7 @@ All notable changes to Fillet are documented here.
   areas or behind the `?` icon (before, the plot-wide tooltip replaced the dot tooltip). (4) Dot size: header `Dots - +` and a Fixed
   toggle, plus Dot size and Size by in each plot's menu (2 to 40 pt, remembered, applied to exports). (5) A node without a per-sample
   table is drawn as one point instead of an empty area; gallery cards follow the strip height; the matplotlib "non-positive xlim on a
-  log-scaled axis" warning on each refresh no longer occurs. Tests: `tests/test_w67_auth_layout.py`.
+  log-scaled axis" warning on each refresh no longer occurs. Tests added.
 
 - **Changed: the large alignment window no longer blocks on big references.** On a 3.4 Mb bacterial reference opened from
   a network drive the window took long to open and then stopped responding when zoomed in. Profiling showed that the slow work
@@ -109,8 +201,7 @@ All notable changes to Fillet are documented here.
   paint before); (4) the opening probe, the reference list and the provider itself are built off the GUI thread, the bottom bar
   names the step (Opening, Indexing taxon, Loading reads, Resolving strands, Decoding reads, Fetching reference letters) with a
   Cancel button, and when the file has a precomputed coverage cache the best reference and its depth profile are shown while
-  the reads are still being indexed. Test suites set `FILLET_ALN_SYNC_LOAD=1` (`tests/conftest.py`) to run the same job
-  functions inline; `tests/test_w68_alignment_large.py` runs the asynchronous path on a 3.4 Mb / 50,000-read fixture.
+  the reads are still being indexed. Tests cover the asynchronous path.
 
 - **Added: reference annotations are pre-fetched for the viewer; new `annotations` cache and `fillet fetch-annotations`.**
   (1) New library `annotations_fetch.py`: derives the reference accessions the viewer shows (taxa with at least 10 direct reads;
@@ -127,7 +218,7 @@ All notable changes to Fillet are documented here.
   top:N|all-shown|FILE.txt] [--cache DIR] [--offline] [--max-records N] [--dry-run] [--api-key-env VAR]` does the same for
   existing files. (4) The Coverage tab lists per-gene reads, breadth and mean depth in the reference label's tooltip when
   annotations exist. Code: `annotations_fetch.py`, `gui_cache.py`, `viewer_sqlite.py`, `alnview/provider.py`,
-  `gui/coverage_panel.py`, `cli.py`; tests: `tests/test_w65_annotations.py`.
+  `gui/coverage_panel.py`, `cli.py`. Tests added.
 
 - **Added: precomputed Damage and Coverage caches, one shared pass in `fillet add-gui-cache`.** (1) New display-only
   tables written inside the `.fillet` at export (`[export] gui_cache_damage`, `gui_cache_coverage`, both default true, from
@@ -145,9 +236,9 @@ All notable changes to Fillet are documented here.
   each payload once (topn stays index-only); a valid in-file cache is not rebuilt; `--check` compares damage/coverage rows with
   an independent live recomputation. Missing, stale, partial, newer-format or corrupt caches, virtual nodes and other
   parameters silently use the live path. Classification columns, summaries and gates are identical with the hooks on or off
-  (tested). Cost on this host: about 300 s CPU per million read rows (slice benchmark), I/O bound on NFS (about 5 to 12 minutes
+  (tested). Measured cost: about 300 s CPU per million read rows (slice benchmark), I/O bound on NFS (about 5 to 12 minutes
   for a 10 GB file), about 1 to 2 MB per 10,000 reads. Code: `gui_cache.py`, `viewer_sqlite.py`, `gui/damage_panel.py`,
-  `gui/coverage_panel.py`; tests: `tests/test_w63_gui_cache_p1.py`.
+  `gui/coverage_panel.py`. Tests added.
 
 - **Added: Authentication tab touch-ups, multi-taxon view, profile plots and the authenticity overview PDF.**
   (1) The two bottom plots are resizable (H+/H-/W+/W-/Fit, remembered in QSettings `auth/*`; they scroll when larger than
@@ -164,7 +255,7 @@ All notable changes to Fillet are documented here.
   damage / C-A scatter plots coloured by tier, a subset labelled, a legend page; editable vector (Type 42, no raster, white).
   Post hoc: `fillet auth-overview FILE.fillet [--out X.pdf]`; GUI: Export menu of the tab. Output only: it reads the finished
   `.fillet` file and classification outputs are unchanged. New explainers `authtab.plots` and `export.auth_overview`. Code:
-  `auth_plots.py`, `gui/auth_plot_cards.py`, `gui/auth_panel.py`; tests: `tests/test_w62_auth_plots.py`.
+  `auth_plots.py`, `gui/auth_plot_cards.py`, `gui/auth_panel.py`. Tests added.
 
 - **Added: large alignment window, round 2 : strands and letters out of the box, annotations, Geneious-style options,
   scroll bar and hover.** (1) Old files do not store `query_strand`, so the window looks each read's strand up in the real
@@ -183,9 +274,7 @@ All notable changes to Fillet are documented here.
   in QSettings (`alignment/*`) and applied to PNG/SVG exports. (4) A horizontal scroll bar bound to the view range; the read
   under the cursor is outlined with its row tinted and a tooltip (id, identity, strand); optional crosshair column.
   (5) The read popup wraps long lines (word wrap, width cap), selectable text, and Copy reason / alignment buttons.
-  `alignment_window.LARGE_VIEW_LABEL = "Large view alignment"` is the label for the bottom-panel button. Tests:
-  `tests/test_w61_alignment_window_features.py` (the test suite sets `FILLET_ALN_NO_AUTODB=1` so no test touches the real
-  database; `tests/conftest.py`).
+  `alignment_window.LARGE_VIEW_LABEL = "Large view alignment"` is the label for the bottom-panel button. Tests added.
 
 - **Added: precomputed GUI caches + `fillet add-gui-cache`; fixed the bottom-panel query plan.** (1) `ViewerDB.reads()`
   (Alignment, Coverage, Damage) passed the selected samples as `sample_id IN (...)`, which made SQLite walk the whole
@@ -201,8 +290,7 @@ All notable changes to Fillet are documented here.
   file open) which the GUI and `fillet assembly-candidates` ATTACH read-only; stale, partial or newer-format caches are ignored.
   (4) The Assembly tab uses the cache when present (instant); otherwise it streams rows (all taxa at once, then each taxon's
   reference and grade, largest first), shows progress, supports Refresh/cancel, and shows a banner with a *Build cache (sidecar)*
-  button. The reference accession tie rule is now deterministic (most reads, ties to the smallest accession). Tests:
-  `tests/test_w59_gui_cache_assembly.py`, `tests/test_w59_p0_reads_topn.py`.
+  button. The reference accession tie rule is now deterministic (most reads, ties to the smallest accession). Tests added.
 
 - **Calibrated defaults for whole-read LAST alignment: above-genus outside-best-hit floor margin 0.0 and the high-rank composite
   authenticity gate 0.60 (with lca-above fraction 0.25); see manual section 8.16.** `[assignment]
@@ -216,7 +304,7 @@ All notable changes to Fillet are documented here.
   `config_non_default._effective_calibration` (`runinfo.effective_calibration_block()` also reads the key of earlier builds).
   Tests: `tests/test_calibrated_defaults.py`, `test_targeted_gate_clauses`, `test_outside_floor_above_genus_margin`.
 
-- **Added: in-app explainers and the large alignment window are wired into the GUI (W41a).** Round `?` buttons / labels / F1 tips
+- **Added: in-app explainers and the large alignment window are wired into the GUI.** Round `?` buttons / labels / F1 tips
   on the toolbar filters, Taxon details, legend, display options, run dialog, Top Taxa, Assembly, Read fate, Plausibility audit,
   Damage, Coverage and Alignment panels open plain-language pages (`explainers.py`, `explainers_content_*.py`); Help > Explainer
   index lists them. `docs/EXPLAINERS_GENERATED.md` is generated from the registry: regenerate it with
@@ -232,7 +320,7 @@ All notable changes to Fillet are documented here.
   in `gui/analysis_panel.py`; developers can set env `FILLET_ENABLE_COMMUNITY=1`) because an audit found the taxon-table
   builder and default filters give wrong results on real data. No code was removed (`community_engine.py`,
   `community_panel.py` and their tests are intact); it will be verified and re-enabled in a later release. There is no
-  community CLI subcommand. Hiding it also removes the eager per-load recomputation. Tests: `tests/test_community_detached.py`.
+  community CLI subcommand. Hiding it also removes the eager per-load recomputation. Tests added.
 
 - **Changed: every exported figure now defaults to a WHITE page with dark text, lines, ticks and legends;
   a dark (navy) export stays available as an explicit option.** New `fillet.export_theme` module: setting `export/theme`
@@ -262,9 +350,7 @@ All notable changes to Fillet are documented here.
   `significance` is now a Z-like score of the terminal excess over the interior background (empty without stored counts),
   `rho_Ac` is empty (not computed), `MAP_valid` is true only when the significance-gated damage peak is non-zero (it was true
   for every row). Readers must accept empty `significance` / `rho_Ac`. (8) `damage_tier1/2` marked legacy; manual notes that the
-  `auto` damage-mode margin is thin for bacteria-heavy damaged libraries. Test changes: `test_output_structure_w16` golden
-  `fillet_damage.csv`, `test_metamerge_export` (significance/rho_Ac/MAP_valid), `test_auth_panel` (live pos-1 tests),
-  `test_w22_gui_wording` (row names), `test_relic_ca`, `test_spoke_redesign`; new `tests/test_damage_measures_t1.py`.
+  `auto` damage-mode margin is thin for bacteria-heavy damaged libraries. Tests updated and added.
 - **Changed: evidence tier scheme `c6` is the new default (display and output selection only).** Tiers now run T1
   (strongest evidence of being ancient) to T5, and **flagged (user contaminant, blank fraction > 0.5, high blank rate ratio) is
   tier 6 instead of tier 0**. The evidence lines mirror the RELIC spokes: Damage, Coverage (a stacking warning now makes the
@@ -283,9 +369,8 @@ All notable changes to Fillet are documented here.
   = "c5"` (T0-T5) and `"legacy"` stay selectable; files record their scheme and old files keep tier 0 for flagged (the charts
   draw it as T6, `tier_rank` still ranks it worst). Updated: spoke popups/hover, glossary, RELIC overview text, tree/auth
   panel/analysis charts/legend/colours dialog, Min. support and selection tooltips, damage-plot selection (tier 6 never
-  plotted), plausibility review, manual 9.3, getting started, design. Test fixes: `test_relic_acronym_consistency` (no second
-  RELIC expansion literal in `runinfo.py`), `test_captive_prone_and_review` (field-order assertions).
-- **Changed: GUI/text wording for the c5 evidence tier and a wording sweep (w22).** The evidence-tier surfaces (spider T badge
+  plotted), plausibility review, manual 9.3, getting started, design.
+- **Changed: GUI/text wording for the c5 evidence tier and a wording sweep.** The evidence-tier surfaces (spider T badge
   "n/N" and tooltip, spoke popup, glossary, tree hover and legend, Authentication panel, Details row, Top Taxa "T" column,
   analysis charts, manual 9.3, getting started, design) now describe the file's own scheme: `c5` (provisional; counts the
   lines assessable for the taxon, with the damage gate) or `legacy` (seven lines, "n/7"), quoting the thresholds recorded in
@@ -296,11 +381,11 @@ All notable changes to Fillet are documented here.
   "Well-supported" menu entries describe what they really do. Run dialog: RELIC-LCA defaults read from the shipped config,
   tooltips for every setting, "Aligner && Screening" tab label fixed. Taxon-details tooltips completed. Raw code identifiers
   removed from Plausibility Audit and Read Fate tooltips.
-- **Added: `query_strand` in the per-hit payload (w22).** `RelicLCAClassifier._hit_details` now also writes the read's own
+- **Added: `query_strand` in the per-hit payload.** `RelicLCAClassifier._hit_details` now also writes the read's own
   alignment strand (`"+"`, `"-"`, or `""` for non-LAST hits) beside `sstrand` (needed by the alignment viewer). Additive key;
   no classification output changes.
 
-- **Changed: output structure (w16; see `docs/OUTPUT_STRUCTURE.md`).** (1) The per-read result file is now
+- **Changed: output structure (see `docs/OUTPUT_STRUCTURE.md`).** (1) The per-read result file is now
   `<sample>.FINAL_read_classifications.tsv` with ALL-CAPS `FINAL_TAXID/FINAL_NAME/FINAL_RANK` (raw columns unchanged); the
   old `<sample>.final_classifications.tsv` is kept for one release as a real copy with the OLD lower-case header
   (`--no-legacy-final-classifications` skips it); `io.final_classifications_path()` resolves new-then-old; the read ledger
@@ -472,7 +557,7 @@ All notable changes to Fillet are documented here.
   are now exempt from the cap (they count toward their taxon's quota but are never refused;
   output is byte-identical when the source is already within the first N), a stderr warning
   lists source accessions that could not be found, and `fillet bait-eval --custom-ref-fasta`
-  adds local reference FASTAs to the subset database. Tests: `tests/test_baiteval_subset_cap.py`.
+  adds local reference FASTAs to the subset database. Tests added.
 - **Added: captive/cultivated-prone list and researcher plausibility review sheet.** A
   bundled editable list (`data/plausibility/captive_prone.tsv`: zoo and aviary animals,
   widely planted ornamental/forestry plants; species level where the genus has wild natives
@@ -902,8 +987,7 @@ All notable changes to Fillet are documented here.
   soft rank-promotion setting (`[summary]` config; zeroes the direct reads of taxa whose
   mean-windows-per-reference coverage is below the threshold so those reads float up to the
   nearest surviving ancestor instead of being hard-removed) has been used at `1.2` via an
-  explicit `--config`/`config.toml` override in every real production phase run in this project's
-  history, continuously since early in the project ("Phase 6") through Phase 13-16. The evidence
+  explicit `--config`/`config.toml` override in every benchmark and production run, continuously through every benchmark and production run. The evidence
   for `1.2` was already documented in `relic_lca.py`'s own code comment: ~60-66% of affected reads
   land at a true-positive ancestor (e.g. Eukaryota) rather than vanishing or landing on an FP
   ancestor, and no ground-truth taxa are affected at threshold ≤ 1.5 (it sits safely below where
@@ -1104,7 +1188,7 @@ datasets at production scale.
   `database0.kdb` intermediate copy, a real if minor gap flagged but not fixed here).
   `KrakenBuildTier`'s `est_disk_gb`/`est_time` values for all three tiers, and the
   `--build-tier`/`--no-work-on-disk` CLI help text, are corrected accordingly. Database:
-  `/path/to/data/Working/databases/kraken_dbs/KrakenUniq-RefKingKeep_NT2026-07-20/`. Documented
+  `<kraken_db_dir>/KrakenUniq-RefKingKeep_NT2026-07-20/`. Documented
   in `FILLET_MANUAL.md` §6.10.1, §6.10.2, and §6.10.4.
 
 - **Rank-dropped-seed anchor-pull, KrakenUniq screening-DB size reduction, and native DB build
@@ -1130,7 +1214,7 @@ datasets at production scale.
   KrakenUniq only does upstream species-level candidate narrowing in Fillet, never strain
   resolution — reusing the existing, already-shipped per-kingdom `RefModeConfig` branches rather
   than new filtering logic. Both new commands auto-generate a `fillet_manifest.json` build
-  manifest (new `manifest.py`, Phase 1 of a reproducibility feature) recording build parameters,
+  manifest (new `manifest.py`) recording build parameters,
   exclusions applied, tool/source versions, and file fingerprints. Resource-tier `--max-db-size`/
   `est_disk_gb` values are now derived from one real completed build (`kraken_mediumscale_test_v2`,
   ~1/72nd of full-NT scale: peak RAM ~1.01x and peak disk ~3.2x the final k-mer database size) --
@@ -1156,8 +1240,8 @@ datasets at production scale.
   Prompted by a real-sample check on LBL-1p-Shg-current: plant signal overall is tiny (0.18% of
   reads), but mitochondrial hits are the single largest category within that small pool (38.25%,
   ahead of chloroplast at 27.73%) — not obviously safe to assume negligible. Left included by
-  default (2026-08-24 decision, re-confirmed 2026-09-11): a real Phase 14 simulated panel
-  (Crawford/Ontario's algae/lichen component) depends on a real plant-mitochondrial reference, and
+  default (re-confirmed on simulated data): a simulated panel
+  (the Ontario algae/lichen component) depends on a real plant-mitochondrial reference, and
   nobody has yet turned the exclusion on for a real production run.
 - Hatch-pattern channel (dots for TN, diagonal for conservative/near_TP/pTP, cross-hatch for
   unclassified) on `ScorecardPanel`'s stacked category bars (`simulation_explorer.py`), matching
@@ -1253,8 +1337,8 @@ datasets at production scale.
   after `--clean` runs, once the post-build classification sanity check has already confirmed
   `database.kdb` (the file `--clean` is supposed to keep) is real and correctly built. 2 new
   tests.
-- **`--nodes` taxonomy staleness now warns at launch time, not just at GUI-open time.** Every
-  completed Phase 13 region + LBL-1p-Shg-current silently used a ~1-year-old NCBI taxonomy dump
+- **`--nodes` taxonomy staleness now warns at launch time, not just at GUI-open time.** Several
+  completed benchmark regions silently used a ~1-year-old NCBI taxonomy dump
   because a launch script pointed `--nodes` at a stale path — the mismatch was only ever surfaced
   later, via `ViewerDB.taxonomy_age_warning()`. `_load_tax()` now runs the same age check at
   launch time (shared via a new `taxonomy_age_warning_for_date()` helper) so a stale path is
@@ -1302,7 +1386,7 @@ datasets at production scale.
 ### Docs
 
 - **README's flagship benchmark table reworked and re-sourced.** Fillet's own row was stale,
-  Phase 10-era (TAS 0.918, recall 0.935, 870,520 classified reads); replaced with Phase 14's real
+  from an earlier version (TAS 0.918, recall 0.935, 870,520 classified reads); replaced with the real
   `garg_up_bac_euk_damage` final-gated result (TAS 0.896, TAS-FN 0.721, recall 0.907, divergence
   0.012). All 6 rows (Fillet, MEGAN, aMeta-MALT, HoLi, MALT, Kraken2) are now sourced consistently
   from `taxonomic_accuracy_score.py`'s own `classifier_tas_summary.csv` — previously only Fillet's
@@ -1310,8 +1394,8 @@ datasets at production scale.
   stale at +0.305 vs. the real −0.140 for this scenario). Table columns switched to
   TAS/TAS-FN/Recall/Divergence with a direction (higher/lower is better) explained for each, and a
   simplified version of `fig5_simulated_read_fate.png` (external classifiers unchanged, only the
-  current Fillet Phase 14 final-gated variant kept) added below the table as
-  `docs/assets/simulated_read_fate_phase14.png`.
+  current Fillet variant kept) added below the table (figure in
+  `docs/assets/`).
 
 - **Documented why plant-mitochondrial references stay included by default**
   (`include_plant_mito=True`, unchanged) in `builddb.py`, `cli.py`, `FILLET_MANUAL.md`, and
@@ -1347,7 +1431,7 @@ datasets at production scale.
   `fillet metagenome`/`fillet batch`/`fillet batch-metagenome`** — LAST's own default of 10
   was found to silently exclude a read's own correct-species candidate at conserved loci
   shared by many congeners (e.g. cervid mitochondrial rRNA), before it ever reaches
-  classification. A controlled test on real Phase13 data (WEurope: identical run, identical
+  classification. A controlled test on simulated benchmark data (WEurope: identical run, identical
   reference DB, only `--last-m` changed) confirmed raising it to 1000 cuts region-wide
   false-positive burden by ~85%, with TAS and recall both improving; a single-species Yukon
   sample tested the same way showed a smaller FP reduction (~72%) at a small TAS cost rather
@@ -1503,13 +1587,13 @@ See below for the full itemized list.
 
 **Read-fate ledger: `fillet metagenome/batch/batch-metagenome --read-ledger`, `fillet read-fate --rebuild-ledger` (2026-08-07)**
 - New `--read-ledger {off,compact,full}` flag: writes `{sample}.read_ledger.csv.gz` to `Analyses/<sample>/` — one row per input read, spanning preprocessing → screening → alignment → hit filtering → RELIC-LCA → post-classification taxon filters, with a single `final_fate`/`fate_stage`/`decision_maker`/`decision_detail` naming exactly what happened and why. `compact` tier (default when enabled) omits raw alignment evidence; `full` adds the verbose tree-walk trace and per-hit evidence JSON (measured ~7x larger gzipped). Off by default.
-- Turning the ledger on automatically enables closing the invisible zero-alignment population (see Phase 1 above) and the preprocessing/screening per-read capture (Phases 3-4) it's built from — no separate flags to remember.
-- A manifest (`{sample}.read_ledger.manifest.json`, also mirrored into the `.fillet` SQLite database's new `read_ledger_manifest` table) records the tier, row count, sha256, and the same reconciliation block Phase 0 already computes, so the ledger can be sanity-checked without re-deriving anything.
+- Turning the ledger on automatically enables closing the invisible zero-alignment population (see above) and the preprocessing/screening per-read capture  it's built from — no separate flags to remember.
+- A manifest (`{sample}.read_ledger.manifest.json`, also mirrored into the `.fillet` SQLite database's new `read_ledger_manifest` table) records the tier, row count, sha256, and the same reconciliation block the funnel already computes, so the ledger can be sanity-checked without re-deriving anything.
 - `--read-ledger-format {csv.gz,tsv.gz,csv,tsv}` controls compression/delimiter independently of tier. `--read-ledger-in-db` additionally loads the full ledger into a `read_ledger` table in the `.fillet` database for GUI random-access drill-down (off by default — `.fillet` is the shareable/compressible artifact; a multi-GB ledger inside it by default would work against `fillet compress` and collaborators).
 - Degrades gracefully throughout: any per-stage tracking file that doesn't exist for a given run (e.g. `track_read_fate` was off, or an older run predates this feature) simply yields blanker rows for that population rather than failing the whole build.
 - `fillet batch`'s end-of-run summary now reports how many samples got a ledger, alongside `read_fate_report.txt`.
 - New per-sample read-stage reconciliation accounting (`n_raw`/`n_after_trim`/`n_after_adapter`/`n_after_dedup`/`n_in_maf`/`n_assignment_rows`/`n_unaligned`/`balances`), written to both `pipeline_summary.json` and a new `read_stage_reconciliation` table in the `.fillet` SQLite database. `fillet batch`'s end-of-run summary now prints a loud `RECONCILIATION MISMATCH: N reads unaccounted` line whenever any sample's invariant fails, instead of the mismatch being silently buried in a file nobody opens.
-- That invariant makes a real, previously-invisible gap measurable: reads that pass preprocessing but never produce a single LAST alignment block have never had a row anywhere in Fillet's output — measured on real Yukon Phase 9 samples at 10-22% of all preprocessed reads, roughly 20x the size of the `unclassified:no_candidate_hits` population that *is* reported. `fillet classify --emit-unaligned-reads` (off by default, requires `--query-fasta`) closes this: those reads now get a real `read_assignments.tsv` row with a new, distinct status (`unclassified:no_alignment`) instead of vanishing. This is deliberately kept separate from the pre-existing `unclassified:no_candidate_hits` status (a read that *did* align but failed hit filtering) — conflating the two previously made "why did this read have no taxon" undiagnosable for a large, silent slice of every run.
+- That invariant makes a real, previously-invisible gap measurable: reads that pass preprocessing but never produce a single LAST alignment block have never had a row anywhere in Fillet's output — measured on real Yukon samples at 10-22% of all preprocessed reads, roughly 20x the size of the `unclassified:no_candidate_hits` population that *is* reported. `fillet classify --emit-unaligned-reads` (off by default, requires `--query-fasta`) closes this: those reads now get a real `read_assignments.tsv` row with a new, distinct status (`unclassified:no_alignment`) instead of vanishing. This is deliberately kept separate from the pre-existing `unclassified:no_candidate_hits` status (a read that *did* align but failed hit filtering) — conflating the two previously made "why did this read have no taxon" undiagnosable for a large, silent slice of every run.
 - `--emit-unaligned-reads` changes `reads_unassigned`/`pct_assigned` when enabled (previously-invisible reads are now counted), so it defaults off to keep those numbers comparable to prior runs; not yet exposed on `fillet metagenome`/`fillet batch` (only the lower-level `fillet classify`) pending the full read-fate ledger export landing in a later phase.
 - `read_assignments.tsv` gains two columns, `hit_filter_reason`/`hit_filter_breakdown`, giving the *exact* reason a read's hits were all rejected (`min_bitscore`/`max_evalue`/`min_aln_len`/`min_pident`/`min_qcov`/`min_read_len`/`max_read_len`/`unknown_taxid`) instead of `fillet batch`'s prior best-effort approximation from the best hit's fields alone (which couldn't see e-value or unresolved-taxid rejections at all). `fillet batch`'s summary now uses the exact column automatically once every sample has it, dropping the "(approximate)" label.
 - New internal `preprocess_reads(..., track_read_fate=True)` (not yet CLI-exposed; wired through `run_metagenome_pipeline`/`AlignClassifyConfig` ready for a later phase) captures, per preprocessing run: fastp's own internal drops (`--failed_out`, previously sent to `/dev/null`) with their raw sequence and exact reason; the specific adapter pattern/offset/mismatch count for every adapter-remnant drop (previously discarded with no detail at all); which duplicate a dedup-dropped read matches plus its sequence (previously just a bare read name); and a per-read origin manifest recording which source file (merged/R1/R2/AdapterRemoval2 singleton) each read in the final FASTA came from. A retroactive-recovery helper (`fillet.read_ledger.reconstruct_preprocess_drops()`) recovers adapter-remnant and dedup drops (read ID + sequence) for runs made *before* this tracking existed, from files `preprocess_reads()` already leaves on disk — no re-run required.
@@ -1709,7 +1793,7 @@ private repository (`tjmurchie/fillet`) while remaining conceptually part of the
 [TackleBox](https://github.com/tjmurchie/TackleBox) suite.
 
 **Key v0.9.0 features:**
-- RELIC-LCA classifier with Phase 1 algorithmic improvements (see below)
+- RELIC-LCA classifier with the algorithmic improvements listed below (see below)
 - RefKing-RELIC kingdom-partitioned reference DB (organelles-prokaryotes mode validated)
 - Complete 5-stage metagenomics pipeline (FASTQ → screen → subset DB → align → classify)
 - Multi-proxy composite authenticity scoring
@@ -1722,7 +1806,7 @@ private repository (`tjmurchie/fillet`) while remaining conceptually part of the
 
 ### Added
 
-**RELIC-LCA classifier: Phase 1 algorithmic improvements**
+**RELIC-LCA classifier: algorithmic improvements**
 - Genus soft-cap filter (`genus_soft_cap_tbf=True`, default): retains both TP and sister-FP species within 90% of the genus-best bitscore so LCA pulls to genus (TP-ancestor) rather than the FP species — eliminates spurious species-level calls when a sister taxon floods the hit pool
 - `max_hits_per_genus=1` (default): collapses multi-species genera to their best-scoring representative before LCA; prevents single dominant genera (e.g. Epinephelus) from monopolising score mass
 - `cross_clade_graduated=True` (default): graduated cross-clade identity penalty — ≤family 1.0×, ≤order 0.60×, ≤class 0.25×, ≤phylum 0.08×, >phylum 0.02×; suppresses distantly-related off-target alignments without hard identity cutoffs
@@ -1766,7 +1850,7 @@ private repository (`tjmurchie/fillet`) while remaining conceptually part of the
 
 **Benchmarking framework (test_realdata/gargammel_benchmark/)**
 - `validate_all_taxa.py`: validates Fillet `taxon_summary.tsv` output against a ground-truth CSV of simulated taxa; classifies each output taxon as TP-exact, TP-ancestor, TP-child, FP, or FN; supports `--all` mode to sweep all run directories under a base dir; `--gt-csv` replaces legacy `--taxid-list` for ground-truth input
-- Phase 1 benchmark: 10 scenarios across KU and Nuclear pipelines; all FN=0 except Nuclear bac FN=1 (Thalassobaculum sp. OXR-137 absent from nuclear DB); Phase 1 reduces KU bac-only FPs by 47% vs pre-Phase 1; see `PHASE1_REPORT.md` for full analysis
+- Benchmark: 10 scenarios across KU and Nuclear pipelines; all FN=0 except Nuclear bac FN=1; the improvements reduce KU bac-only FPs by 47%
 
 **GUI enhancements (sessions 7–9)**
 - Spider graph (`spider_widget.py`): per-taxon radar chart displaying composite authenticity dimensions (damage score, reference breadth, blank fraction, SES, Gini, stack concentration); interactive selection updates the spider on click
@@ -1792,7 +1876,7 @@ private repository (`tjmurchie/fillet`) while remaining conceptually part of the
 ### Infrastructure
 
 - Test suite: **1532 tests** (up from 84 at 0.7.0-alpha); new suites `test_builddb.py` (85% builddb.py coverage) and `test_metagenome.py` (91% metagenome.py coverage); `relic_lca.py` at 97% coverage; UniWeight tests in `TestUniquenessIndex` (16 tests) and `TestUniquenessIndexCLI` (8 tests); StackExcl tests (13 tests)
-- `nt_adna_deamination_aware.train` bundled in `src/fillet/data/`: aDNA-aware LAST substitution model encoding C→T 5′ and G→A 3′ deamination rates; used by `fillet metagenome --last-train-file` for Phase 1 benchmarks
+- `nt_adna_deamination_aware.train` bundled in `src/fillet/data/`: aDNA-aware LAST substitution model encoding C→T 5′ and G→A 3′ deamination rates; used by `fillet metagenome --last-train-file` for benchmarks
 
 ---
 

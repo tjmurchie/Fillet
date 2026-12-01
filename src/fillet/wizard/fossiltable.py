@@ -519,6 +519,7 @@ class TaxonIndex:
     def __init__(self, files: Optional[TaxonomyFiles] = None, taxonomy: Any = None) -> None:
         self.files = files
         self.tax: Any = taxonomy
+        self._db: Any = None                                            # a taxindex.DbTaxonomy when the index came from the disk cache
         self.ready = False
         self.error = ""
         self._keys: List[str] = []
@@ -536,13 +537,22 @@ class TaxonIndex:
         return cls(None, taxonomy)
 
     def load(self) -> "TaxonIndex":
-        """Read the taxonomy files and build the index (idempotent). Sets ``error`` instead of raising."""
+        """Read the taxonomy files and build the index (idempotent). Sets ``error`` instead of raising.
+
+        The wizard's default is the on-disk cache built in a subprocess (:mod:`fillet.wizard.taxindex`: nothing is parsed in this
+        process); ``FILLET_TAXINDEX_MODE=inprocess`` (the default under pytest) parses the files here, as before."""
         if self.ready:
             return self
         try:
             if self.tax is None:
                 if self.files is None:
                     raise ValueError("no taxonomy files")
+                from . import taxindex
+                if taxindex.mode() == "process":
+                    self._db = taxindex.open_index(self.files.nodes, self.files.names)
+                    self.tax = self._db
+                    self._index_db()
+                    return self
                 from fillet.taxonomy import Taxonomy
                 self.tax = Taxonomy.from_ncbi(self.files.nodes, self.files.names, load_synonyms=True)
             self._index()
@@ -576,6 +586,43 @@ class TaxonIndex:
         self._keys = sorted(by_key)
         self.ready = True
 
+    def _index_db(self) -> None:
+        """The disk-cached index needs only the built-in common names resolved up front (everything else is queried)."""
+        builtin: Dict[str, List[str]] = {}
+        for common, (sci, rank, _note) in COMMON_NAMES.items():
+            ids = self._db.scientific_ids(sci.lower())
+            ranked = [i for i in ids if self._db.rank(i) == rank]
+            ids = ranked or ids
+            if ids:
+                builtin[common] = ids
+        self._builtin = builtin
+        self.ready = True
+
+    def _scan(self, key: str, budget: int) -> List[Tuple[str, List[Tuple[str, str]], List[str]]]:
+        """(name key, [(taxid, via)], built-in taxids) for the name keys that start with *key*, in key order, stopping once
+        *budget* entries were seen (a key is always taken whole)."""
+        groups: List[Tuple[str, List[Tuple[str, str]], List[str]]] = []
+        if self._db is None:
+            i = bisect_left(self._keys, key)
+            while i < len(self._keys) and self._keys[i].startswith(key) and budget > 0:
+                k = self._keys[i]
+                i += 1
+                budget -= len(self._by_key[k])
+                groups.append((k, self._by_key[k], self._builtin.get(k, [])))
+            return groups
+        by_name: Dict[str, List[Tuple[str, str]]] = {}
+        for k, taxid, via in self._db.prefix_entries(key, budget):
+            by_name.setdefault(k, []).append((taxid, via))
+        for common in self._builtin:
+            if common.startswith(key):
+                by_name.setdefault(common, [])
+        for k in sorted(by_name):
+            if budget <= 0:
+                break
+            budget -= len(by_name[k])
+            groups.append((k, by_name[k], self._builtin.get(k, [])))
+        return groups
+
     # ---- queries
 
     def knows(self, text: str) -> bool:
@@ -583,6 +630,8 @@ class TaxonIndex:
         text = text.strip()
         if not text or self.tax is None:
             return not text
+        if self._db is not None:
+            return self._db.knows(text)
         if text.isdigit():
             return self.tax.exists(text)
         try:
@@ -619,23 +668,17 @@ class TaxonIndex:
             return []
         if key.isdigit():
             return [self.hit(key)] if self.tax.exists(key) else []
-        start = bisect_left(self._keys, key)
         found: List[Tuple[int, int, str, str, str, str]] = []
         rank_order = {r: i for i, r in enumerate(reversed(LOOKUP_RANKS))}
-        i = start
-        budget = max(limit * 40, 400)
         seen: set = set()
-        while i < len(self._keys) and self._keys[i].startswith(key) and budget > 0:
-            k = self._keys[i]
-            i += 1
-            for taxid, via in self._by_key[k]:
-                budget -= 1
+        for k, entries, builtin in self._scan(key, max(limit * 40, 400)):
+            for taxid, via in entries:
                 if (taxid, k) in seen:
                     continue
                 seen.add((taxid, k))
                 rank = self.tax.rank(taxid)
                 found.append((0 if k == key else 1, rank_order.get(rank, 99), k, taxid, via, rank))
-            for taxid in self._builtin.get(k, []):
+            for taxid in builtin:
                 if (taxid, k) not in seen:
                     seen.add((taxid, k))
                     found.append((0 if k == key else 1, -1, k, taxid, "built-in", self.tax.rank(taxid)))

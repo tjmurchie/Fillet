@@ -217,26 +217,79 @@ def test_exclude_and_deferred(root):
 
 # ------------------------------------------------------------------------------------------ never delete
 
-def test_discard_moves_never_deletes(root):
-    a = drafts.DraftSession(root, "a")
-    _write(a, "keep me", sheet_text="c\n1\n")
+def _closed(root, sid="a", text="keep me"):
+    a = drafts.DraftSession(root, sid)
+    _write(a, text, sheet_text="c\n1\n")
     a.close(clean=False)
+    return a
+
+
+def test_discard_deletes_the_session_folder(root):
+    _closed(root)
     info = drafts.recoverable(root)[0]
-    moved = drafts.discard(info)
-    assert moved == root / drafts.DISCARDED / "a"
-    assert (moved / drafts.PROFILE).read_text() == "keep me"
-    assert (moved / drafts.SHEET).read_text() == "c\n1\n"
+    assert drafts.discard(info) is None
     assert not (root / "a").exists()
-    assert drafts.list_sessions(root, include_clean=True) == []      # the _discarded folder is not a session
+    assert not (root / drafts.DISCARDED).exists()                    # nothing is moved any more
+    assert drafts.list_sessions(root, include_clean=True) == []
 
 
-def test_discard_twice_gets_distinct_folders(root):
+def test_discard_twice_leaves_no_trace(root):
     for _ in range(2):
-        a = drafts.DraftSession(root, "a")
-        _write(a, "x")
-        a.close(clean=False)
+        _closed(root)
         drafts.discard(drafts.recoverable(root)[0])
-    assert sorted(os.listdir(root / drafts.DISCARDED)) == ["a", "a-2"]
+    assert os.listdir(root) == []
+
+
+def test_discard_refuses_a_live_session(root):
+    a = drafts.DraftSession(root, "a")
+    _write(a, "mine")                                                # lease of this process: live
+    info = drafts.list_sessions(root, include_live=True)[0]
+    with pytest.raises(ValueError):
+        drafts.discard(info)
+    assert (root / "a" / drafts.PROFILE).is_file()
+
+
+def test_discard_refuses_a_protected_session_id(root):
+    _closed(root)
+    info = drafts.recoverable(root)[0]
+    with pytest.raises(ValueError):
+        drafts.discard(info, protect=("a",))
+    assert (root / "a").exists()
+
+
+def test_discard_refuses_a_folder_outside_the_root(root, tmp_path):
+    _closed(root)
+    info = drafts.recoverable(root)[0]
+    with pytest.raises(ValueError):
+        drafts.discard(info, root=tmp_path / "elsewhere")
+    assert (root / "a").exists()
+
+
+def test_discard_refuses_a_symlink_and_a_non_draft(root, tmp_path):
+    _closed(root)
+    info = drafts.recoverable(root)[0]
+    real = tmp_path / "precious"
+    real.mkdir()
+    (real / "file.txt").write_text("x")
+    link = root / "link"
+    link.symlink_to(real, target_is_directory=True)
+    with pytest.raises(ValueError):
+        drafts.discard(drafts.DraftInfo(**{**info.__dict__, "path": link, "session_id": "link"}), root=root)
+    assert (real / "file.txt").exists()
+    plain = root / "plain"
+    plain.mkdir()
+    (plain / "x.txt").write_text("x")
+    with pytest.raises(ValueError):
+        drafts.discard(drafts.DraftInfo(**{**info.__dict__, "path": plain, "session_id": "plain"}), root=root)
+    assert (plain / "x.txt").exists()
+
+
+def test_discard_of_a_missing_folder_raises_cleanly(root):
+    _closed(root)
+    info = drafts.recoverable(root)[0]
+    drafts.discard(info)
+    with pytest.raises(OSError):
+        drafts.discard(info)
 
 
 def test_only_prunable_kinds_are_ever_removed(root):

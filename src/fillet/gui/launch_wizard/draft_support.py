@@ -200,7 +200,7 @@ class DraftMixin:
 
     def _run_recover_dialog(self, infos: List[Any]) -> Optional[str]:
         from .draft_dialogs import RecoverDialog
-        dialog = RecoverDialog(infos, self._title_of_key, self)
+        dialog = RecoverDialog(infos, self._title_of_key, self, protect_ids=self._own_draft_ids())
         self._recover_dialog = dialog
         self._exec_dialog(dialog)
         if dialog.action == "recover" and dialog.chosen is not None:

@@ -9,8 +9,7 @@ e.g. ``NC_059785.1:-:10590:10641:51e-2/1``). This module:
    uses (:mod:`fillet.builddb`'s ``build_nt_accession_index``/
    ``load_nt_accession_index``) — see :func:`build_ground_truth_from_reads`.
 2. Grades Fillet's own per-read call against that known truth using the same
-   lineage-distance math already validated in
-   ``Comparisons/alpha-comparisons/taxonomic_accuracy_score.py``, generalized
+   lineage-distance math of the Taxonomic Accuracy Score (TAS) benchmark, generalized
    from "closest of a whole scenario's simulated taxa" to "the read's own
    single known true taxon" — see :func:`categorize_call`.
 3. Buckets every call into one of 7 severity categories: TP-exact,

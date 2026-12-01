@@ -18,7 +18,8 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from qtpy.QtCore import QAbstractTableModel, QItemSelection, QItemSelectionModel, QModelIndex, QPoint, Qt, Signal
 from qtpy.QtGui import QBrush, QColor
-from qtpy.QtWidgets import QApplication, QComboBox, QMenu, QStyledItemDelegate, QTableView, QWidget
+from qtpy.QtWidgets import (QApplication, QComboBox, QFileDialog, QHBoxLayout, QLineEdit, QMenu, QStyledItemDelegate,
+                            QTableView, QToolButton, QWidget)
 
 from fillet.wizard import metahelp, sheetedit, sheetops
 from fillet.wizard.emit import Sheet
@@ -529,7 +530,21 @@ class SheetModel(QAbstractTableModel):
         """Paste clipboard text with its top-left cell at (*row*, visible column *vcol*). One value pasted onto a larger
         selection fills the whole selection. Returns (cells changed, rows added, columns added)."""
         grid = sheetedit.parse_clipboard(text)
-        if not grid or not self._visible:
+        self.last_paste = None
+        if not grid:
+            return 0, 0, 0
+        if len(grid) >= 1 and sheetedit.detect_header(grid, self._sheet.columns) and (len(grid) > 1 or len(grid[0]) > 1):
+            outcome_h: List[Any] = []
+
+            def run_header(sheet: Sheet) -> int:
+                res_h = sheetedit.paste_by_header(sheet, grid, row)
+                outcome_h.append(res_h)
+                return res_h.cells + res_h.rows_added + res_h.columns_added
+
+            self._mutate(run_header)
+            self.last_paste = outcome_h[0]
+            return self.last_paste.cells, self.last_paste.rows_added, self.last_paste.columns_added
+        if not self._visible:
             return 0, 0, 0
         sel_rows = sorted({r for r in selection_rows if 0 <= r < len(self._sheet.rows)})
         sel_cols = self._cols(selection_vcols)
@@ -670,10 +685,59 @@ class SheetModel(QAbstractTableModel):
                                   [R_DISPLAY, R_BACKGROUND, R_FOREGROUND, R_TOOLTIP])
 
 
+READS_FILTER = "Reads (*.fastq *.fq *.fastq.gz *.fq.gz *.fasta *.fa *.fna *.gz);;All files (*)"
+FILE_FILTERS = {"r1_path": READS_FILTER, "r2_path": READS_FILTER, "bam_path": "BAM (*.bam);;All files (*)",
+                "maf_path": "MAF (*.maf *.maf.gz *.gz);;All files (*)"}
+
+
+def pick_file(parent: Any, current: str, column: str) -> str:
+    """Ask for a file for a path cell of *column* (replaced in tests)."""
+    import os
+    start = os.path.dirname(os.path.expanduser(current)) if current else os.getcwd()
+    chosen, _ = QFileDialog.getOpenFileName(parent, "Choose a file for %s" % column, start,
+                                            FILE_FILTERS.get(sheetops.canonical(column), "All files (*)"))
+    return chosen
+
+
+class PathCellEditor(QWidget):
+    """Editor of a file-path cell: a line edit (paste or type a path) and a ``...`` button that opens a file chooser."""
+
+    chosen = Signal()
+
+    def __init__(self, column: str, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self.column = column
+        self.setAutoFillBackground(True)
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(2)
+        self.edit = QLineEdit()
+        self.browse = QToolButton()
+        self.browse.setText("...")
+        self.browse.setToolTip("Choose a file for this cell")
+        self.browse.setAccessibleName("Choose file for %s" % column)
+        self.browse.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.browse.clicked.connect(self._browse)
+        lay.addWidget(self.edit, 1)
+        lay.addWidget(self.browse)
+        self.setFocusProxy(self.edit)
+
+    def _browse(self) -> None:
+        path = pick_file(self, self.edit.text().strip(), self.column)
+        if path:
+            self.edit.setText(path)
+            self.chosen.emit()
+
+
 class SheetDelegate(QStyledItemDelegate):
-    """Combo boxes for the choice columns (editable, so an unknown value in the sheet survives); text elsewhere."""
+    """Combo boxes for the choice columns (editable, so an unknown value in the sheet survives), a text box with a file
+    chooser button for the path columns; text elsewhere."""
 
     def createEditor(self, parent: QWidget, option: Any, index: QModelIndex) -> QWidget:  # noqa: N802
+        if index.data(ROLE_COLUMN_KIND) == "path":
+            editor = PathCellEditor(str(index.model().headerData(index.column(), Qt.Orientation.Horizontal) or "path"), parent)
+            editor.chosen.connect(lambda e=editor: (self.commitData.emit(e), self.closeEditor.emit(e)))
+            return editor
         if index.data(ROLE_COLUMN_KIND) == "choice":
             combo = QComboBox(parent)
             combo.setEditable(True)
@@ -684,13 +748,17 @@ class SheetDelegate(QStyledItemDelegate):
         return super().createEditor(parent, option, index)
 
     def setEditorData(self, editor: QWidget, index: QModelIndex) -> None:  # noqa: N802
-        if isinstance(editor, QComboBox):
+        if isinstance(editor, PathCellEditor):
+            editor.edit.setText(str(index.data(Qt.ItemDataRole.EditRole) or ""))
+        elif isinstance(editor, QComboBox):
             editor.setCurrentText(str(index.data(Qt.ItemDataRole.EditRole) or ""))
         else:
             super().setEditorData(editor, index)
 
     def setModelData(self, editor: QWidget, model: Any, index: QModelIndex) -> None:  # noqa: N802
-        if isinstance(editor, QComboBox):
+        if isinstance(editor, PathCellEditor):
+            model.setData(index, editor.edit.text().strip(), Qt.ItemDataRole.EditRole)
+        elif isinstance(editor, QComboBox):
             model.setData(index, editor.currentText(), Qt.ItemDataRole.EditRole)
         else:
             super().setModelData(editor, model, index)
@@ -703,10 +771,47 @@ class SheetView(QTableView):
 
     find_requested = Signal()
     message = Signal(str)
+    files_dropped = Signal(list)                      # local file paths dropped anywhere on the table
+    path_cell_dropped = Signal(int, int, str)         # row, visible column, path: one file dropped on a path cell
 
     def __init__(self, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
         self.context_builder: Optional[Callable[[QMenu], None]] = None
+        self.setAcceptDrops(True)
+        self.viewport().setAcceptDrops(True)
+
+    @staticmethod
+    def _local_paths(event: Any) -> List[str]:
+        mime = event.mimeData()
+        if mime is None or not mime.hasUrls():
+            return []
+        return [u.toLocalFile() for u in mime.urls() if u.isLocalFile() and u.toLocalFile()]
+
+    def dragEnterEvent(self, event: Any) -> None:  # noqa: N802
+        if self._local_paths(event):
+            event.acceptProposedAction()
+        else:
+            super().dragEnterEvent(event)
+
+    def dragMoveEvent(self, event: Any) -> None:  # noqa: N802
+        if self._local_paths(event):
+            event.acceptProposedAction()
+        else:
+            super().dragMoveEvent(event)
+
+    def dropEvent(self, event: Any) -> None:  # noqa: N802
+        paths = self._local_paths(event)
+        if not paths:
+            super().dropEvent(event)
+            return
+        pos = event.pos()
+        idx = self.indexAt(pos)
+        model = self.model()
+        if idx.isValid() and len(paths) == 1 and model is not None and model.column_kind(idx.column()) == "path":
+            self.path_cell_dropped.emit(idx.row(), idx.column(), paths[0])
+        else:
+            self.files_dropped.emit(paths)
+        event.acceptProposedAction()
 
     # ---- selection
 
@@ -759,13 +864,19 @@ class SheetView(QTableView):
         text = QApplication.clipboard().text()
         rows, cols = self._target()
         model = self.model()
-        if not rows and model.columnCount():
+        if not rows and (model.columnCount() or not model.sheet().columns):
             rows, cols = [0], [0]                   # an empty table: paste at its first cell
         if not text or not rows:
             return False
         row, col = rows[0], cols[0]
         grid = sheetedit.parse_clipboard(text)
         cells, added_rows, added_cols = model.paste_text(text, row, col, rows, cols)
+        last = getattr(model, "last_paste", None)
+        if last is not None and last.by_header:
+            n_rows = max(0, len(grid) - 1)
+            self.message.emit("Pasted %d row%s by column name (%d column%s matched, %d added)"
+                              % (n_rows, "" if n_rows == 1 else "s", last.matched, "" if last.matched == 1 else "s", last.added))
+            return True
         if len(grid) == 1 and len(grid[0]) == 1 and len(rows) * len(cols) > 1:
             self.message.emit("Filled %d cells" % cells)
             return True

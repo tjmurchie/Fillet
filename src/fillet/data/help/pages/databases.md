@@ -4,4 +4,4 @@ You need the NCBI taxonomy files (nodes.dmp and names.dmp), the NCBI nt BLAST da
 
 For batches, the recommended choice is one reference database shared by all libraries. You can instead build one per library or reuse a database you have already built. You can also add your own sequences for taxa missing from NT.
 
-If any of this is missing, use the Set up button in the status panel above. Next, you choose the samples.
+If any of this is missing, use the Set up button in the status panel on this page. Next, you choose the samples.

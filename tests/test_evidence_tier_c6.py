@@ -429,7 +429,7 @@ def test_reported_tier_one_share_is_the_measured_number_not_the_old_claim():
                "src/fillet/relic_overview.py", "src/fillet/spoke_plain.py", "src/fillet/glossary.py"):
         text = (root / rel).read_text(encoding="utf-8")
         assert not re.search(r"about 4[0-9]%|4[0-9]% of (the )?(reported )?taxa", text), rel
-    assert "45%" not in (root / "FILLET_MANUAL.md").read_text(encoding="utf-8").split("What to expect (c6")[0]
+    assert "45%" not in (root / "FILLET_MANUAL.md").read_text(encoding="utf-8").split("### 9.4 Fossil")[0]
     # W74: the share is the 12-library FINAL gated number (T1 = 361 of 1,023 taxa = 35.3%, 50.5% of direct reads)
     assert "about a third of the taxa" in S.C6_T1_SHARE_PHRASE
     assert "35.3%" in S.C6_T1_SHARE_PHRASE and "50.5%" in S.C6_T1_SHARE_PHRASE and "twelve" in S.C6_T1_SHARE_PHRASE

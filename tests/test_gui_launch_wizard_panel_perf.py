@@ -12,7 +12,7 @@ from qtpy.QtCore import QSettings, Qt  # noqa: E402
 from qtpy.QtTest import QTest  # noqa: E402
 from qtpy.QtWidgets import QApplication, QLabel  # noqa: E402
 
-from fillet.gui.launch_wizard.page_key_decisions import KeyDecisionsPage  # noqa: E402
+from fillet.gui.launch_wizard.page_key_decisions import KeyDecisionsPage, page_decisions  # noqa: E402
 from fillet.gui.launch_wizard.widgets import scroll_page as sp  # noqa: E402
 from fillet.gui.launch_wizard.widgets.scroll_page import PlaceholderPage  # noqa: E402
 from fillet.wizard import keydecisions as kd  # noqa: E402
@@ -74,11 +74,13 @@ def test_narrow_window_falls_back_to_a_dimmed_overlay_with_a_hint_and_a_highligh
     assert hint is not None and hint.text() == sp.OVERLAY_HINT
     assert page.help_panel.parent() is page
     assert page.help_panel.geometry().right() <= page.width()
-    assert "highlight" in page._toggle.styleSheet() and "3px" in page._toggle.styleSheet()
+    assert page._toggle.property("overlay") is True            # the wizard style sheet draws the strong border for this property
+    assert page._toggle.styleSheet() == ""                      # no per-widget style sheet (it forced a restyle on every show)
     assert page._toggle.toolTip()
     # widening the window docks the panel again
     page.resize(1100, 600)
     QApplication.processEvents()
+    assert page._toggle.property("overlay") is False
     assert not page.help_overlay() and not page._help_scrim.isVisible()
     assert page.help_panel.parent() is not page
     page.close()
@@ -126,7 +128,7 @@ def test_key_decisions_builds_within_a_generous_budget():
     QApplication.processEvents()
     page.finish_building()
     elapsed = time.perf_counter() - t0
-    assert len(page.cards()) == len(kd.DECISIONS)
+    assert len(page.cards()) == len(page_decisions())
     assert elapsed < 1.5, elapsed
     page.close()
 
@@ -137,13 +139,13 @@ def test_key_decisions_builds_lazily_with_a_loading_label():
     page.set_state(WizardState(workflow="batch"))
     assert page.is_building()
     assert page.loading.isVisible()
-    assert 0 < len(page._cards) < len(kd.DECISIONS)
+    assert 0 < len(page._cards) < len(page_decisions())
     for _ in range(100):
         QApplication.processEvents()
         if not page.is_building():
             break
     assert not page.is_building() and not page.loading.isVisible()
-    assert len(page._cards) == len(kd.DECISIONS)
+    assert len(page._cards) == len(page_decisions())
     page.close()
 
 
@@ -151,10 +153,10 @@ def test_key_decisions_accessors_finish_the_build_and_rebuilds_cancel_the_old_on
     page = KeyDecisionsPage()
     page.set_state(WizardState(workflow="batch"))
     page.set_state(WizardState(workflow="metagenome"))
-    assert [c.decision.id for c in page.cards()] == [d.id for d in kd.DECISIONS]
+    assert [c.decision.id for c in page.cards()] == [d.id for d in page_decisions()]
     assert not page.is_building()
     QApplication.processEvents()
-    assert len(page._cards) == len(kd.DECISIONS)       # the cancelled timer did not add duplicates
+    assert len(page._cards) == len(page_decisions())       # the cancelled timer did not add duplicates
     page.close()
 
 

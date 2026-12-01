@@ -1,7 +1,7 @@
 {
  "meta": {
   "catalogue_version": "1.0",
-  "default_config_sha256": "0ca15b8184bd5c21544b969914705f7159780ecbaf6faa4572ac45343c54a8e0",
+  "default_config_sha256": "8c573df441796bad504bf8dff203b27bdadee6d8b60f772d97517d028eb3d027",
   "groups": [
    {
     "id": "inputs",
@@ -311,8 +311,8 @@
     ],
     "group": "Stage 2: Subset LAST database",
     "help_by_command": {
-     "batch": "Pull back a small, bounded anchor reference set for seeds --max-seed-rank drops entirely (default: off). Real spot-check validation (2026-09-04) recovered 54.1% of previously-orphaned reads to the correct clade with 12.1% cross-clade contamination at the default settings below -- one real data point, opt-in pending broader validation.",
-     "metagenome": "Pull back a small, bounded anchor reference set for seeds --max-seed-rank drops entirely (default: off). Those seeds otherwise get ZERO reference representation, which can orphan real reads whose true source sits under them. Real spot-check validation (2026-09-04) recovered 54.1% of previously-orphaned reads to the correct clade with 12.1% cross-clade contamination at the default settings below -- one real data point, opt-in pending broader validation. NOT SUPPORTED on this single-sample 'fillet metagenome' path (hard error if passed) -- use 'fillet batch' instead, which builds the shared DB anchor-pull needs. 'fillet batch-metagenome' does not support it either (separate pipeline engine, no anchor-pull implementation) -- this is a documented scope limit, not an oversight."
+     "batch": "Pull back a small, bounded anchor reference set for seeds --max-seed-rank drops entirely (default: off). In one real spot-check, this recovered 54.1% of previously-orphaned reads to the correct clade with 12.1% cross-clade contamination at the default settings below -- one real data point, opt-in pending broader validation.",
+     "metagenome": "Pull back a small, bounded anchor reference set for seeds --max-seed-rank drops entirely (default: off). Those seeds otherwise get ZERO reference representation, which can orphan real reads whose true source sits under them. In one real spot-check, this recovered 54.1% of previously-orphaned reads to the correct clade with 12.1% cross-clade contamination at the default settings below -- one real data point, opt-in pending broader validation. NOT SUPPORTED on this single-sample 'fillet metagenome' path (hard error if passed) -- use 'fillet batch' instead, which builds the shared DB anchor-pull needs. 'fillet batch-metagenome' does not support it either (separate pipeline engine, no anchor-pull implementation) -- this is a documented scope limit, not an oversight."
     },
     "inverse": null,
     "nargs": 0,
@@ -344,7 +344,7 @@
     "metagenome"
    ],
    "config": null,
-   "help": "Pull back a small, bounded anchor reference set for seeds --max-seed-rank drops entirely (default: off). Real spot-check validation (2026-09-04) recovered 54.1% of previously-orphaned reads to the correct clade with 12.1% cross-clade contamination at the default settings below -- one real data point, opt-in pending broader validation.",
+   "help": "Pull back a small, bounded anchor reference set for seeds --max-seed-rank drops entirely (default: off). In one real spot-check, this recovered 54.1% of previously-orphaned reads to the correct clade with 12.1% cross-clade contamination at the default settings below -- one real data point, opt-in pending broader validation.",
    "id": "anchor-pull",
    "scope": "run"
   },
@@ -2974,6 +2974,44 @@
     "classify"
    ],
    "config": {
+    "comment": "Read the LAST alignment database into memory with one sequential pass (in a background thread) before alignment: off = never (default); on = always; auto = only when the database folder is on a network file system (nfs, nfs4, cifs, lustre, gpfs, beegfs) and less than about 90% of it is already in memory. The --prewarm-last-db flag overrides this key. Linux only; ignored elsewhere. Does not change any result.",
+    "commented_out": false,
+    "key": "prewarm_last_db",
+    "live": true,
+    "section": "runtime",
+    "toml_default": "off"
+   },
+   "help": "Read the LAST alignment database into memory with one sequential pass (in a background thread) before alignment: off = never (default); on = always; auto = only when the database folder is on a network file system (nfs, nfs4, cifs, lustre, gpfs, beegfs) and less than about 90% of it is already in memory. The --prewarm-last-db flag overrides this key. Linux only; ignored elsewhere. Does not change any result.",
+   "id": "config.runtime.prewarm_last_db",
+   "scope": "run"
+  },
+  {
+   "cli": null,
+   "commands": [
+    "batch",
+    "metagenome",
+    "classify"
+   ],
+   "config": {
+    "comment": "Release the Kraken screening database from the page cache once screening has finished (all libraries of a batch are screened first), so the memory is free for the LAST alignment database. Set false to keep it cached (same as --keep-kraken-cached). Linux only; ignored elsewhere. Does not change any result.",
+    "commented_out": false,
+    "key": "release_kraken_cache",
+    "live": true,
+    "section": "runtime",
+    "toml_default": true
+   },
+   "help": "Release the Kraken screening database from the page cache once screening has finished (all libraries of a batch are screened first), so the memory is free for the LAST alignment database. Set false to keep it cached (same as --keep-kraken-cached). Linux only; ignored elsewhere. Does not change any result.",
+   "id": "config.runtime.release_kraken_cache",
+   "scope": "run"
+  },
+  {
+   "cli": null,
+   "commands": [
+    "batch",
+    "metagenome",
+    "classify"
+   ],
+   "config": {
     "comment": "The ratio rule above only applies when the taxon's pooled weighted reads in the negative controls are >= this, so chance single-read enrichment in a tiny blank cannot reject a taxon. 0 disables the guard.",
     "commented_out": false,
     "key": "blank_rate_ratio_min_blank_reads",
@@ -5579,6 +5617,52 @@
    "config": null,
    "help": "Delete per-chunk MAF files after merging.",
    "id": "keep-chunk-mafs",
+   "scope": "run"
+  },
+  {
+   "cli": {
+    "action": "store_true",
+    "argparse_default": false,
+    "bool_default": false,
+    "choices": null,
+    "dest": "keep_kraken_cached",
+    "differs_between_commands": [],
+    "flags": [
+     "--keep-kraken-cached"
+    ],
+    "group": "Stage 1: Taxonomic screening",
+    "inverse": null,
+    "nargs": 0,
+    "negative_only": false,
+    "per_command": {
+     "batch": {
+      "argparse_default": false,
+      "dest": "keep_kraken_cached",
+      "flags": [
+       "--keep-kraken-cached"
+      ],
+      "group": "Stage 1: Taxonomic screening"
+     },
+     "metagenome": {
+      "argparse_default": false,
+      "dest": "keep_kraken_cached",
+      "flags": [
+       "--keep-kraken-cached"
+      ],
+      "group": "Stage 1: Taxonomic screening"
+     }
+    },
+    "positive_flag": "--keep-kraken-cached",
+    "required": false,
+    "type": ""
+   },
+   "commands": [
+    "batch",
+    "metagenome"
+   ],
+   "config": null,
+   "help": "Keep the Kraken screening database in the operating system's page cache after screening has finished (default: it is released, so the memory is free for the alignment database; Linux only, no effect elsewhere). Does not change any result. Config key: [runtime] release_kraken_cache.",
+   "id": "keep-kraken-cached",
    "scope": "run"
   },
   {
@@ -10146,7 +10230,7 @@
     "build-kraken-db"
    ],
    "config": null,
-   "help": "Resource tier controlling krakenuniq-build's --max-db-size k-mer-set shrink and the preflight disk-space check (default: server). workstation: --max-db-size 180GB, ~400GB free disk needed, for a single machine (a few hundred GB RAM). server: --max-db-size 700GB, ~1.4TB free disk needed, for a lab server (~1TB RAM). hpc: no shrink (full-resolution DB), ~1.5TB free disk needed, peak RAM roughly equal to the final (unshrunk) k-mer database size. NOTE: 'no shrink' does NOT mean full-unfiltered-NT scale -- this tool always builds the reduced kraken-screening library (excludes eukaryote nuclear genomes/ predicted sequences/synthetic constructs) regardless of tier; a real completed production build (2026-09-09) confirmed that unshrunk library is ~738GB, not tens of TB, so hpc is now a practical default for any ~1TB+-RAM/~1.5TB+-free-disk host, not a rare special-infrastructure-only choice (server's own 700GB shrink target barely differs from hpc's real unshrunk size now). Wall-clock time: that same production build (work_on_disk=False) finished its set_lcas step in ~7h15m for 3,273,146 sequences -- krakenuniq-build's own reported total was 19h41m30s, Fillet's wrapper total 23.31h. workstation/server's own shrunk scale is not independently timed yet -- budget generously there. See FILLET_MANUAL.md §6.10.1 for the full derivation and the still-open work_on_disk RAM-fit caveat.",
+   "help": "Resource tier controlling krakenuniq-build's --max-db-size k-mer-set shrink and the preflight disk-space check (default: server). workstation: --max-db-size 180GB, ~400GB free disk needed, for a single machine (a few hundred GB RAM). server: --max-db-size 700GB, ~1.4TB free disk needed, for a lab server (~1TB RAM). hpc: no shrink (full-resolution DB), ~1.5TB free disk needed, peak RAM roughly equal to the final (unshrunk) k-mer database size. NOTE: 'no shrink' does NOT mean full-unfiltered-NT scale -- this tool always builds the reduced kraken-screening library (excludes eukaryote nuclear genomes/ predicted sequences/synthetic constructs) regardless of tier; a real completed build confirmed that the unshrunk library is ~738GB, not tens of TB, so hpc is now a practical default for any ~1TB+-RAM/~1.5TB+-free-disk host, not a rare special-infrastructure-only choice (server's own 700GB shrink target barely differs from hpc's real unshrunk size now). Wall-clock time: that same production build (work_on_disk=False) finished its set_lcas step in ~7h15m for 3,273,146 sequences -- krakenuniq-build's own reported total was 19h41m30s, Fillet's wrapper total 23.31h. workstation/server's own shrunk scale is not independently timed yet -- budget generously there. See FILLET_MANUAL.md §6.10.1 for the full derivation and the still-open work_on_disk RAM-fit caveat.",
    "id": "prepare.build-tier",
    "scope": "prepare"
   },
@@ -10945,7 +11029,7 @@
     "build-kraken-db"
    ],
    "config": null,
-   "help": "Let krakenuniq-build use its default RAM-resident (-M) mode instead of --work-on-disk. Default: --work-on-disk (disk-backed) stays on, matching prior behavior -- NOT flipped by default despite favorable evidence below, since that evidence doesn't cover the case where the k-mer database doesn't comfortably fit in host RAM. A real production build (2026-09-09) with this flag set found its set_lcas step ran ~66x faster per-sequence than the disk-backed default, when the resulting ~730GB k-mer database comfortably fit a ~2TB-RAM host -- worth trying if your host RAM clearly exceeds your target database size (see FILLET_MANUAL.md §6.10.2 for the full numbers).",
+   "help": "Let krakenuniq-build use its default RAM-resident (-M) mode instead of --work-on-disk. Default: --work-on-disk (disk-backed) stays on, matching prior behavior -- NOT flipped by default despite favorable evidence below, since that evidence doesn't cover the case where the k-mer database doesn't comfortably fit in host RAM. In one measured build with this flag set, we found its set_lcas step ran ~66x faster per-sequence than the disk-backed default, when the resulting ~730GB k-mer database comfortably fit a ~2TB-RAM host -- worth trying if your host RAM clearly exceeds your target database size (see FILLET_MANUAL.md §6.10.2 for the full numbers).",
    "id": "prepare.work-on-disk",
    "scope": "prepare"
   },
@@ -10999,6 +11083,56 @@
    "config": null,
    "help": "Trimming/merging tool (default: auto, prefers fastp).",
    "id": "preprocess-tool",
+   "scope": "run"
+  },
+  {
+   "cli": {
+    "action": "store",
+    "argparse_default": null,
+    "bool_default": null,
+    "choices": [
+     "auto",
+     "on",
+     "off"
+    ],
+    "dest": "prewarm_last_db",
+    "differs_between_commands": [],
+    "flags": [
+     "--prewarm-last-db"
+    ],
+    "group": "Stage 3: LAST alignment",
+    "inverse": null,
+    "nargs": null,
+    "negative_only": false,
+    "per_command": {
+     "batch": {
+      "argparse_default": null,
+      "dest": "prewarm_last_db",
+      "flags": [
+       "--prewarm-last-db"
+      ],
+      "group": "Stage 3: LAST alignment"
+     },
+     "metagenome": {
+      "argparse_default": null,
+      "dest": "prewarm_last_db",
+      "flags": [
+       "--prewarm-last-db"
+      ],
+      "group": "Stage 3: LAST alignment"
+     }
+    },
+    "positive_flag": "--prewarm-last-db",
+    "required": false,
+    "type": ""
+   },
+   "commands": [
+    "batch",
+    "metagenome"
+   ],
+   "config": null,
+   "help": "Read the LAST alignment database into memory with one sequential pass (in a background thread) before alignment: off, on, or auto (on only when the database folder is on a network file system and less than about 90% resident). Helps when the database is memory-mapped from network storage. Does not change any result (default: off). Config key: [runtime] prewarm_last_db.",
+   "id": "prewarm-last-db",
    "scope": "run"
   },
   {
@@ -11250,7 +11384,7 @@
     "group": "Stage 2: Subset LAST database",
     "help_by_command": {
      "batch": "Two-pass tier-sorted reference selection mode [default: organelles-prokaryotes]. See 'fillet metagenome --help'.",
-     "metagenome": "Two-pass tier-sorted reference selection mode [default: organelles-prokaryotes]. Sequences are classified into priority tiers before extraction: (1) organelle genomes (mito/chloroplast), (2) RefSeq complete chromosomes/bacterial genomes, (3) RefSeq transcripts (NM_/NR_), (4) barcoding markers (COI/ITS/16S/rbcL/matK/cytb), (5) long GenBank (≥1kb), (6) predicted sequences (XM_/XR_, capped). organelles-prokaryotes: like organelles-markers but adds nuclear_chrom_cap=1 with max 15 Mb — admits complete bacterial/archaeal genomes while blocking large eukaryote chromosomes. organelles-prokaryotes-no-plant-mito: identical to organelles-prokaryotes except plant mitochondrial references are excluded (plant chloroplast references are unaffected; other kingdoms are unaffected). NOT RECOMMENDED -- validated 2026-09-17 to measurably INCREASE false positives in plant taxa (+22.6% aggregate FP), even in samples with no true plant-mitochondrial reads at all, because plant mitochondrial genomes commonly carry chloroplast-derived 'promiscuous DNA' that lets a genuine chloroplast read also hit a related species' plant-mito reference; that competing hit is what keeps Fillet's LCA at a safe higher rank instead of committing to one wrong species. Kept only as an explicit opt-in for cases needing to test/exclude plant-mito coverage specifically, never recommended as a default. See project docs / phase15_vs_15.5_comparison.md for the full validation. Scaffold/unplaced contigs are excluded in all modes. 'full': all tiers with per-type sub-caps (best for complex samples). 'organelles-markers': organelle genomes + barcode markers only (smaller DB, good for aDNA with expected organelle coverage). 'organelles-only': organelle genomes only (minimal DB, fastest build). When --ref-mode is set, it replaces --ref-scope filtering."
+     "metagenome": "Two-pass tier-sorted reference selection mode [default: organelles-prokaryotes]. Sequences are classified into priority tiers before extraction: (1) organelle genomes (mito/chloroplast), (2) RefSeq complete chromosomes/bacterial genomes, (3) RefSeq transcripts (NM_/NR_), (4) barcoding markers (COI/ITS/16S/rbcL/matK/cytb), (5) long GenBank (≥1kb), (6) predicted sequences (XM_/XR_, capped). organelles-prokaryotes: like organelles-markers but adds nuclear_chrom_cap=1 with max 15 Mb — admits complete bacterial/archaeal genomes while blocking large eukaryote chromosomes. organelles-prokaryotes-no-plant-mito: identical to organelles-prokaryotes except plant mitochondrial references are excluded (plant chloroplast references are unaffected; other kingdoms are unaffected). NOT RECOMMENDED -- validated on simulated data to INCREASE false positives in plant taxa (about +23% aggregate FP), even in samples with no true plant-mitochondrial reads at all, because plant mitochondrial genomes commonly carry chloroplast-derived 'promiscuous DNA' that lets a genuine chloroplast read also hit a related species' plant-mito reference; that competing hit is what keeps Fillet's LCA at a safe higher rank instead of committing to one wrong species. Kept only as an explicit opt-in for cases needing to test/exclude plant-mito coverage specifically, never recommended as a default. See FILLET_MANUAL.md section 6.3. Scaffold/unplaced contigs are excluded in all modes. 'full': all tiers with per-type sub-caps (best for complex samples). 'organelles-markers': organelle genomes + barcode markers only (smaller DB, good for aDNA with expected organelle coverage). 'organelles-only': organelle genomes only (minimal DB, fastest build). When --ref-mode is set, it replaces --ref-scope filtering."
     },
     "inverse": null,
     "nargs": null,

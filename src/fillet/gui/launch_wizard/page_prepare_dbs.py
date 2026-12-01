@@ -35,7 +35,7 @@ NETWORK_NOTE = ("Steps 1 and 2 download from NCBI, so this computer needs a netw
                 "take a day or more. Later, each batch also builds an alignment database (40 to 48 hours, 450 to 560 GB per "
                 "regional batch on our host).")
 STEP_TIMES = {
-    "taxonomy": "Usually a few minutes (about 4.5 GB on disk).",
+    "taxonomy": "Usually a few minutes.",
     "nt": "About 1.0 TB; about 13 hours on our connection, often a day or more elsewhere; it can be stopped and resumed.",
     "index": "Several hours.",
     "check": "Optional and slow.",
@@ -83,7 +83,7 @@ class PrepareDbsPage(WizardPageBase):
         self.lbl_nt.setTextFormat(Qt.TextFormat.RichText)
         self.nt = self._folder("prepare.outdir", "folder for the nt BLAST database (a dated sub-folder is a good idea)")
         self._add_step(lay, "nt", self.lbl_nt, "NT folder", self.nt,
-                       "Several hundred GB; plan about %d GB free. Steps 3 and 4 use this same folder." % PREPARE_DISK_GB["nt"])
+                       "About 1.0 TB on disk, so have about 1.0 TB free. Steps 3 and 4 use this same folder.")
 
         self.chk_index = QCheckBox("Step 3: build the NT accession index")
         self._add_step(lay, "index", self.chk_index, None, None, "Needed by the Kraken build and by simulation grading.")

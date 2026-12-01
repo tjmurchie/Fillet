@@ -1008,3 +1008,14 @@ local_dirs = []
 max_alignment_hits_per_read = 80
 # Default display: top taxa starts at family and lower in the HTML; users can change this interactively.
 default_top_rank = "family"
+
+[runtime]
+# Release the Kraken screening database from the page cache once screening has finished (all libraries of a batch are
+# screened first), so the memory is free for the LAST alignment database. Set false to keep it cached (same as
+# --keep-kraken-cached). Linux only; ignored elsewhere. Does not change any result.
+release_kraken_cache = true
+# Read the LAST alignment database into memory with one sequential pass (in a background thread) before alignment:
+# off = never (default); on = always; auto = only when the database folder is on a network file system (nfs, nfs4, cifs,
+# lustre, gpfs, beegfs) and less than about 90% of it is already in memory. The --prewarm-last-db flag overrides this key.
+# Linux only; ignored elsewhere. Does not change any result.
+prewarm_last_db = "off"

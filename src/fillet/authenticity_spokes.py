@@ -20,8 +20,8 @@ Each spoke makes ONE claim (see SPOKE_DOCS, the single source for tooltip, PDF l
 manual text); N/A (NaN) is a first-class state. Callers must test math.isnan before
 zone_for.
 
-Do not confuse these with TAS (Taxonomic Accuracy Score, Comparisons/alpha-comparisons/
-taxonomic_accuracy_score.py), a benchmark-only metric needing ground truth.
+Do not confuse these with TAS (Taxonomic Accuracy Score), a benchmark-only metric
+needing ground truth.
 """
 from __future__ import annotations
 
@@ -1994,9 +1994,13 @@ TIER_WORDING_C6: Dict[int, str] = {
 }
 #: Default wording = the default scheme (c6). Use tier_wording(tier, scheme) for a file's own scheme.
 TIER_WORDING: Dict[int, str] = TIER_WORDING_C6
-#: Badge glyph per tier (same set as evidence_tier.BADGES and the on-tree badges): the ONE glyph table the legend,
-#: the hover tooltip and the tier-colour keys use. 0 (old schemes) and 6 (c6) both mean flagged.
-TIER_GLYPHS: Dict[int, str] = {1: "★", 2: "●", 3: "◆", 4: "▲", 5: "○", 0: "✕", 6: "✕"}
+#: TEXT glyph per tier (MetaMerge shape set: hexagon, pentagon, square, diamond, triangle, X). The painted symbols
+#: (tree badge, spider centre badge, figures) come from ``tier_symbols``; this table is its text lookalike for places
+#: that can only show characters (legend rows, hover tooltips, chart keys). 0 (old schemes) and 6 (c6) both mean flagged.
+#: NOTE: the stored ``authenticity_badge`` data column (evidence_tier.BADGES) keeps its legacy characters so result
+#: tables stay byte-identical; display always goes through this table / tier_symbols, keyed by the tier number.
+from .tier_symbols import TEXT_GLYPHS as _TIER_TEXT_GLYPHS  # noqa: E402
+TIER_GLYPHS: Dict[int, str] = dict(_TIER_TEXT_GLYPHS)
 #: Short per-tier phrase for legends, hover and chart keys (c6 meaning: the default scheme).
 TIER_SHORT: Dict[int, str] = {
     1: "strongly supported: every assessable evidence line met (5 or more lines)",
@@ -2534,8 +2538,9 @@ def _coverage_content(panel: "SpokePanel", m: Mapping[str, Any], ctx: SpokeConte
     else:
         this.append("Coarse (200-bin) coverage terms are not stored in this file; the 50 bp window terms are used.")
     br = _best(m, "best_reference_breadth")
-    this.append(f"Breadth (primary reference covered at 50 bp resolution): {_pc(br)}; mean covered windows per reference "
-                f"{_best(m, 'mean_windows_per_ref'):.1f}; windows ratio (observed/expected) {_best(m, 'windows_ratio'):.2f}.")
+    this.append(f"Breadth (fraction of the primary reference's bases covered by at least one read): {_pc(br)}; mean number of "
+                f"distinct 50 bp windows hit per reference {_best(m, 'mean_windows_per_ref'):.1f}; windows ratio "
+                f"(observed/expected) {_best(m, 'windows_ratio'):.2f}.")
     span, efl = _best(m, "best_reference_span"), _best(m, "effective_ref_length")
     if span:
         this.append(f"Bases covered: reads span {_fmt_count(span)} bp of the most-covered reference"

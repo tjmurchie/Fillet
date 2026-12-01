@@ -459,11 +459,69 @@ class ToolStatus:
         return "needed" if self.required else (self.when_needed or "optional")
 
 
+_TRIMMERS = ("fastp", "AdapterRemoval")
+
+
+def extra_bin_dirs() -> List[Path]:
+    """Folders the pipeline also searches for the trimming tools (``preprocessing.find_preprocessor``)."""
+    try:
+        from fillet.preprocessing import extra_bin_dirs as dirs
+        return [Path(d) for d in dirs()]
+    except Exception:       # noqa: BLE001 - detection must never raise
+        return []
+
+
+def _default_lookup(name: str) -> Optional[str]:
+    """PATH first, then (for the trimming tools only) the same extra folders the pipeline looks in."""
+    found = shutil.which(name)
+    if found or name not in _TRIMMERS:
+        return found
+    for base in extra_bin_dirs():
+        try:
+            candidate = base / name
+            if candidate.is_file():
+                return str(candidate)
+        except OSError:
+            continue
+    return None
+
+
 def detect_tools(which: Optional[Callable[[str], Optional[str]]] = None,
                  specs: Sequence[ToolSpec] = TOOLS) -> List[ToolStatus]:
-    """Look each tool up on PATH (instant, no process is started). *which* defaults to ``shutil.which``."""
-    lookup = which if which is not None else (lambda name: shutil.which(name))
+    """Look each tool up (no process is started). *which* defaults to PATH plus the pipeline's own search folders for
+    the trimmers. Call it from a worker thread: a slow network mount on PATH would otherwise freeze the GUI."""
+    lookup = which if which is not None else _default_lookup
     return [ToolStatus(s.name, s.required, s.purpose, lookup(s.name), when_needed=s.when_needed) for s in specs]
+
+
+def fallback_text(name: str, statuses: Sequence["ToolStatus"]) -> str:
+    """What happens when the tool *name* is not found (Qt-free). *statuses* is the result of :func:`detect_tools`;
+    the text depends on whether the tool that can stand in for it was found."""
+    found = {s.name for s in statuses if s.found}
+    if name == "fastp":
+        if "AdapterRemoval" in found:
+            return "AdapterRemoval will trim the reads instead (Stage 0)"
+        return "needed to clean the reads (Stage 0), and AdapterRemoval is missing too: install fastp"
+    if name == "AdapterRemoval":
+        if "fastp" in found:
+            return "not needed: fastp trims the reads (AdapterRemoval is used only when fastp is missing or you choose it)"
+        return "install fastp or AdapterRemoval: one of them is needed to trim the reads (Stage 0)"
+    if name == "lastal":
+        return "needed to align reads (Stage 3); a run cannot start without it, install LAST"
+    if name == "lastdb":
+        return "needed to build the alignment database; not needed when you reuse an existing LAST database (install LAST to build)"
+    if name == "krakenuniq":
+        return "needed to screen reads (Stage 1) against your KrakenUniq database; without it that step cannot run"
+    if name == "kraken2":
+        return "not needed: only used when you choose Kraken2 as the screening tool"
+    if name == "blastdbcmd":
+        return "needed to pull reference sequences from the NCBI nt BLAST database; not needed when you reuse a LAST database"
+    if name == "screen":
+        return "the launch script uses nohup instead: the run still survives logging out, but you cannot reattach to watch it"
+    if name == "FlyGuide":
+        return ("needed by per-sample plausibility (the default); without it the per-sample tables use fossil and pollen "
+                "records only. Or choose a curated regional table")
+    return "not found"
 
 
 def _first_line(text: str) -> str:

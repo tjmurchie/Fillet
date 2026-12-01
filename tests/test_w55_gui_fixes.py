@@ -274,6 +274,6 @@ def test_auth_detail_columns_are_user_resizable_and_never_cut_off():
     lab = next(w for w in panel._label_widgets if w.text().startswith("Mean damage score"))
     assert isinstance(lab, ap._ElideLabel) and "Mean damage score" in lab.toolTip()
     from qtpy.QtWidgets import QLabel
-    tier_val = next(w for w in panel.findChildren(QLabel) if w.text().startswith("★ T1") and w.wordWrap())
+    tier_val = next(w for w in panel.findChildren(QLabel) if w.text().startswith("⬢ T1") and w.wordWrap())
     assert tier_val.toolTip().startswith(tier_val.text())
     panel.close()

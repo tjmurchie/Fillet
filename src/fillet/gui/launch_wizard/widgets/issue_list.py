@@ -9,7 +9,8 @@ from __future__ import annotations
 from typing import Any, Dict, List, Optional
 
 from qtpy.QtCore import Qt, Signal
-from qtpy.QtWidgets import QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget
+from qtpy.QtWidgets import (QAbstractScrollArea, QFrame, QHBoxLayout, QLabel, QPushButton, QScrollArea, QVBoxLayout,
+                            QWidget)
 
 from ..style import GLYPH_ERROR, GLYPH_WARNING, SPACE_S, set_property
 
@@ -18,10 +19,25 @@ GLYPH_INFO = "i"
 PAGE_TITLES = {
     "welcome": "Welcome", "mode": "Mode", "samples": "Samples", "databases": "Databases", "prepare_dbs": "Set up databases",
     "plausibility": "Plausibility", "key-decisions": "Key decisions", "advanced": "Advanced", "compute": "Compute",
-    "review": "Review", "launch": "Save and launch",
+    "review": "Review", "launch": "Save and launch", "fossil": "Fossil table", "site": "Site", "tutorial": "Pre-setup",
 }
 _ROLE = {"error": "error", "warning": "warn", "info": "dim"}
 _GLYPH = {"error": GLYPH_ERROR, "warning": GLYPH_WARNING, "info": GLYPH_INFO}
+
+
+def scrolled(issue_list: "IssueList", max_height: int = 260) -> QScrollArea:
+    """Put *issue_list* in a frameless area with a vertical scroll bar (it grows with its rows up to *max_height*)."""
+    area = QScrollArea()
+    area.setWidgetResizable(True)
+    area.setFrameShape(QFrame.Shape.NoFrame)
+    area.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+    area.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+    area.setSizeAdjustPolicy(QAbstractScrollArea.SizeAdjustPolicy.AdjustToContents)
+    area.setMaximumHeight(max_height)
+    area.setWidget(issue_list)
+    area.setAccessibleName("Findings list")
+    issue_list.scroll_area = area
+    return area
 
 
 class IssueList(QWidget):
@@ -35,6 +51,7 @@ class IssueList(QWidget):
         self._layout.setContentsMargins(0, 0, 0, 0)
         self._layout.setSpacing(SPACE_S // 2)
         self._rows: List[Dict[str, Any]] = []
+        self.button_text: Optional[str] = None       # e.g. "Go to cell" on the Samples page (default: "Go to <page>")
         self._empty = QLabel("")
         self._empty.setProperty("role", "dim")
         self._empty.setWordWrap(True)
@@ -86,7 +103,7 @@ class IssueList(QWidget):
         line.addWidget(label, 1)
         button: Optional[QPushButton] = None
         if issue.page and issue.page not in ("review", "launch"):
-            button = QPushButton("Go to %s" % where)
+            button = QPushButton(self.button_text or "Go to %s" % where)
             button.setAutoDefault(False)
             set_property(button, "linkButton", True)
             button.setCursor(Qt.CursorShape.PointingHandCursor)

@@ -57,7 +57,15 @@ def make_splash(app: Any = None, environ: Any = None) -> Optional[WizardSplash]:
         pixmap = assets.scaled_box(assets.splash_path(), width, height)
         if pixmap is None:
             return None
-        return WizardSplash(pixmap)
+        splash = WizardSplash(pixmap)
+        from qtpy.QtGui import QColor, QFont
+        from .widgets.stepper import version_text
+        font = QFont(splash.font())
+        font.setPointSize(max(font.pointSize(), 11))
+        font.setBold(True)
+        splash.setFont(font)
+        splash.showMessage(version_text(), int(Qt.AlignmentFlag.AlignBottom | Qt.AlignmentFlag.AlignHCenter), QColor("#ffffff"))
+        return splash
     except Exception:       # noqa: BLE001 - a splash problem must never stop the wizard
         return None
 

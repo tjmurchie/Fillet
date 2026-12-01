@@ -296,6 +296,23 @@ def check_last_db_prefix(prefix: str, *, field: str = "last-db-prefix", must_exi
                   page="databases", field=field, source="preflight")]
 
 
+def check_last_db_memory(prefix: Optional[str], *, field: str = "last-db-prefix", available: Optional[int] = None,
+                         mounts_text: Optional[str] = None, runner: Optional[Callable[[Sequence[str]], str]] = None) -> List[Issue]:
+    """Warnings (never errors) for an EXISTING LAST database: larger than the memory available for caching, or on a
+    network file system and not resident (a cold cache). Reads file sizes, /proc/meminfo, /proc/mounts and, when it is
+    installed, ``fincore``; opens no database file. A database that is still to be built has no size yet and is not checked."""
+    if not prefix:
+        return []
+    from fillet import dbcache
+    out: List[Issue] = []
+    for code, text in dbcache.alignment_db_warnings(prefix, available=available, mounts_text=mounts_text, runner=runner):
+        if code == "LAST_DB_MEMORY":
+            out.append(issue("LAST_DB_MEMORY", text, page="databases", field=field, source="preflight"))
+        else:
+            out.append(issue("LAST_DB_NETWORK_COLD", text, page="databases", field=field, source="preflight"))
+    return out
+
+
 def check_taxonomy(nodes: Optional[str], names: Optional[str]) -> List[Issue]:
     """nodes.dmp / names.dmp: exist, look like NCBI dump files, sit in the same folder."""
     out: List[Issue] = []

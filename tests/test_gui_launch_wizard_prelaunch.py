@@ -141,6 +141,17 @@ def test_cancel_in_the_reminder_means_do_not_start_and_leaves_the_choice_alone(m
     assert pd.ask_reminder_real(None, reminder) is False and pd.wanted("database")
 
 
+def test_the_reminder_dialog_scrolls_its_text_and_lists_every_command_with_a_copy_button():
+    reminder = prelaunch.reminder_for("run", "screen", command="bash /x/launch_a.sh --screen", session="fillet_a", log="/x/a.log")
+    reminder.commands = [("Reattach", "screen -r fillet_a"), ("Follow the log", "tail -f /x/a.log")]
+    dialog = pd.ReminderDialog(reminder)
+    assert dialog.text_area.widget() is dialog.text_label and dialog.text_area.widgetResizable()
+    assert [r["command"] for r in dialog.command_rows] == ["screen -r fillet_a", "tail -f /x/a.log"]
+    dialog.command_rows[1]["copy"].click()
+    assert QApplication.clipboard().text() == "tail -f /x/a.log"
+    assert pd.ReminderDialog(prelaunch.reminder_for("run", "foreground")).command_rows == []
+
+
 def test_the_in_window_reminder_dialog_has_no_command_box():
     dialog = pd.ReminderDialog(prelaunch.reminder_for("plausibility", "window"))
     assert dialog.command_edit is None and "few minutes to an hour or more" in dialog.text_label.text()

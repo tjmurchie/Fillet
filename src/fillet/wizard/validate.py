@@ -786,6 +786,16 @@ def _database_issues(state: WizardState, ns: argparse.Namespace) -> List[Issue]:
     elif skip_build and not prefix and not base:
         out.append(issue("DB_LAST_PREFIX_MISSING", "--skip-build-db is set but no LAST database prefix is given",
                          page="databases", field="skip-build-db", source="catalogue"))
+    # Memory / network-storage warnings (never errors) for a LAST database that already exists: reused with
+    # --last-db-prefix, or the shared database in --last-db-prefix-base / <outdir>/shared_last_db. A database that is
+    # still to be built has no size to judge, so nothing is said about it.
+    if prefix:
+        out.extend(preflight.check_last_db_memory(prefix))
+    elif bool(getattr(ns, "use_shared_db", True)):
+        shared_dir = base or (os.path.join(str(getattr(ns, "outdir", "")), "shared_last_db") if getattr(ns, "outdir", None) else None)
+        if shared_dir:
+            out.extend(preflight.check_last_db_memory(os.path.join(shared_dir, "batch_shared"),
+                                                      field="last-db-prefix-base"))
     out.extend(preflight.check_uniqueness_index(getattr(ns, "uniqueness_index", None)))
     out.extend(preflight.check_db_dates(nodes, blast, kraken))
     return out

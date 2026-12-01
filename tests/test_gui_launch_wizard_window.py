@@ -78,7 +78,7 @@ def test_run_steps_are_databases_then_samples_then_plausibility():
     specs = {spec[1]: spec for spec in window_module.PAGE_SPECS}
     assert specs["tutorial"][2] == "Pre-setup"
     assert "Tutorial" not in {spec[2] for spec in window_module.PAGE_SPECS}
-    assert "after the sample metadata is loaded" in specs["plausibility"][3]
+    assert "nothing to build" in specs["plausibility"][3]
     assert "three databases" in specs["tutorial"][3]
 
 
@@ -114,7 +114,55 @@ def test_back_never_shows_on_the_first_page(make_window):
     win.show()
     QApplication.processEvents()
     assert not win.button(QWizard.WizardButton.BackButton).isVisible()
-    assert win.minimumWidth() == 1280 and win.minimumHeight() == 800
+    assert win.minimumWidth() <= 960 and win.minimumHeight() <= 640        # fits a 1366x768 laptop
+
+
+def test_stepper_shows_the_version_line_under_the_logo(make_window):
+    import fillet
+    from qtpy.QtWidgets import QLabel
+    win = make_window()
+    label = win.stepper.findChild(QLabel, "stepperVersion")
+    assert label is not None and label.text() == "Fillet %s - Launch wizard" % fillet.__version__
+    assert win.stepper.version_label is label
+
+
+def test_splash_carries_the_version_line():
+    import fillet
+    from fillet.gui.launch_wizard.app import make_splash
+    splash = make_splash(environ={})
+    if splash is not None:                              # a splash may be disabled/unavailable in some environments
+        assert "Fillet %s - Launch wizard" % fillet.__version__ in splash.message()
+
+
+def test_restored_geometry_fits_a_small_screen(make_window, monkeypatch):
+    monkeypatch.setattr(window_module.FilletLaunchWizard, "_available_size", lambda self: (1366, 728))
+    win = window_module.FilletLaunchWizard(WizardState(workflow="batch", name="demo"), validate_fn=_no_validation)
+    try:
+        assert win.width() <= 1366 and win.height() <= 728
+    finally:
+        win.close_forced()
+
+
+@pytest.mark.parametrize("size", [(1280, 800), (960, 640)])
+def test_stepper_never_squashes_the_steps_and_the_findings_list_scrolls(make_window, size):
+    from fillet.wizard.issues import issue
+    win = make_window()
+    win.resize(*size)
+    win.show()
+    items = [issue("PROFILE_ERROR", "problem number %d with some longer words to wrap around" % i, page="samples", row=i)
+             for i in range(71)]
+    vb = win.stepper.validation
+    vb.set_report(make_report(items, ()))
+    vb.set_list_visible(True)
+    QApplication.processEvents()
+    assert vb._scroll.verticalScrollBar().maximum() > 0
+    assert vb._scroll.viewport().height() >= (250 if size[1] >= 800 else 120)
+    for pid in win.stepper.step_ids():
+        b = win.stepper.button(pid)
+        assert b.height() >= b.sizeHint().height() - 2
+    assert vb._scroll.verticalScrollBarPolicy() == Qt.ScrollBarPolicy.ScrollBarAsNeeded
+    assert vb._scroll.maximumHeight() > 10000          # no fixed cap any more
+    assert win.stepper._steps_scroll.verticalScrollBarPolicy() == Qt.ScrollBarPolicy.ScrollBarAsNeeded
 
 
 # ---------------------------------------------------------------------------------------- hook sync

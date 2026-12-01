@@ -349,6 +349,8 @@ class SitePage(RowPageBase):
 
     def showEvent(self, event: Any) -> None:  # noqa: N802
         super().showEvent(event)
+        if self.in_transit():
+            return
         self._arrange()
 
     # ================================================================== small builders

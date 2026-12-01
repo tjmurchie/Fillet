@@ -148,7 +148,8 @@ def _c6_tier_text(thresholds: Optional[dict] = None) -> List[str]:
     d0 = TIER_DEFAULTS
     return [
         "Fillet also keeps a simpler summary of the evidence for each taxon, the {{evidence_tier|evidence tier}} "
-        "(T1 to T6, shown as a small T-number in the middle of the chart, with 'n/N' beside it: n evidence lines met out of "
+        "(T1 to T6, shown as a small T-number in the middle of the chart under a shape: gold hexagon for T1, pentagon T2, "
+        "square T3, diamond T4, triangle T5 and a red X for T6, with 'n/N' beside it: n evidence lines met out of "
         "the N lines that could be assessed for this taxon). T1 is the strongest overall support (every assessable line met, including the taxon's own damage where it can be judged) and T6 "
         "means flagged. The tier is for display and for choosing which taxa get plots; it never changes which reads or taxa "
         "are called. It was calibrated on simulated benchmark data, so treat it as provisional until it has been checked on "

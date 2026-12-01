@@ -911,6 +911,37 @@ def render_artifacts(
     return out
 
 
+def expected_artifact_names(state: WizardState, folder: str, *, sheet: Optional[Sheet] = None) -> List[str]:
+    """The file names ``write_artifacts`` would write into *folder* (what ``render_artifacts`` returns as keys, then the
+    manifest name), without rendering the profile, the launch script or the README. Raises what ``render_artifacts`` raises
+    for a folder inside the run's output folder.
+
+    The names depend only on the run name, the workflow and whether the invocation needs a config file or a sample sheet
+    file; a test compares them with ``render_artifacts`` for the golden scenarios so the two cannot drift apart."""
+    from . import manifest_run
+    st = copy.deepcopy(state)
+    folder = os.path.abspath(folder)
+    outdir = st.options.get("outdir")
+    if outdir and _inside(folder, os.path.abspath(os.path.expanduser(str(outdir)))):
+        raise EmitError("the files must not be written inside the run's output folder (%s)" % outdir)
+    name = emit.safe_name(st.name)
+    profile_path = os.path.join(folder, "%s.fillet_run.toml" % name)
+    st.profile_path = profile_path
+    inv = emit.build_invocation(st, folder=folder, sheet=sheet)
+    names: List[str] = [os.path.basename(profile_path)]
+    if inv.config_path and inv.config_toml is not None:
+        names.append(os.path.basename(inv.config_path))
+    if inv.sheet_path and inv.sheet_tsv is not None:
+        names.append(os.path.basename(inv.sheet_path))
+    if st.workflow in PREPARE_WORKFLOWS:
+        names.append(prepare_script_name(st.workflow, name))
+    else:
+        names.append("launch_%s.sh" % name)
+    names.append("%s.README.md" % name)
+    names.append(manifest_run.manifest_name(st.name or "run"))
+    return names
+
+
 LAST_MANIFEST_WARNINGS: List[str] = []
 
 COLLISION_MODES = ("error", "overwrite", "rename")

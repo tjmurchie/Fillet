@@ -17,15 +17,16 @@ import os
 from typing import Any, Dict, List, Optional
 
 from qtpy.QtCore import Qt, QTimer
-from qtpy.QtWidgets import (QButtonGroup, QDialog, QFormLayout, QGroupBox, QHBoxLayout, QLabel, QLineEdit, QMessageBox,
-                            QPlainTextEdit, QPushButton, QRadioButton, QVBoxLayout, QWidget)
+from qtpy.QtWidgets import (QApplication, QButtonGroup, QDialog, QFileDialog, QFormLayout, QGridLayout, QGroupBox,
+                            QHBoxLayout, QLabel, QLineEdit, QMessageBox, QPlainTextEdit, QPushButton, QRadioButton,
+                            QVBoxLayout, QWidget)
 
 from fillet.wizard import emit, launch, monitor, pagecore, prelaunch, readiness, reviewmodel as rm, runctl, sitegeo
 from fillet.wizard.issues import ALL_TIERS
 
 from .style import SPACE_M, SPACE_S, set_property
 from .widgets import prelaunch_dialog
-from .widgets.issue_list import IssueList
+from .widgets.issue_list import IssueList, scrolled
 from .widgets.path_field import PathField
 from .widgets.run_console import RunConsole
 from .widgets.scroll_page import WizardPageBase
@@ -51,6 +52,43 @@ AFTER_CHOICES = (
 CLOSE_COUNTDOWN_S = 8
 MONITOR_DELAY_MS = 3000
 START_TIMEOUT_S = 30
+
+
+FILE_KINDS = (                      # (suffix, what it is, what it holds)
+    (".fillet_run.manifest.json", "Manifest", "versions and databases"),
+    (".fillet_run.toml", "Run profile", "all settings"),
+    (".config.toml", "Settings file", "the changed scoring settings"),
+    (".README.md", "README", "every command"),
+    (".sheet.tsv", "Sample sheet", "the libraries"),
+    (".sh", "Launch script", "starts the run"),
+)
+
+
+def describe_file(path: str) -> tuple:
+    """``(kind, what it holds)`` of a written file, from its name."""
+    base = os.path.basename(path)
+    for suffix, kind, holds in FILE_KINDS:
+        if base.endswith(suffix):
+            return kind, holds
+    return "File", ""
+
+
+def _write_text_atomic(path: str, text: str) -> None:
+    """Write *text* to *path* (new or replaced) through a temporary file in the same folder."""
+    import tempfile
+    folder = os.path.dirname(os.path.abspath(path))
+    os.makedirs(folder, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".commands.", suffix=".tmp", dir=folder)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def _registry_time() -> str:
@@ -151,9 +189,6 @@ class LaunchPage(WizardPageBase):
         self.register_field("name", self.name_edit)
         form.addRow("Save to folder", self.folder)
         form.addRow("Name", self.name_edit)
-        self.files_label = _label("")
-        self.files_label.setAccessibleName("Files")
-        form.addRow("Files", self.files_label)
         self.db_label = _label("", role="dim")
         self.db_label.setAccessibleName("Databases")
         form.addRow("Databases", self.db_label)
@@ -203,6 +238,63 @@ class LaunchPage(WizardPageBase):
         self._after_pref: Optional[str] = None        # the user's own choice (None: follow the default for the method)
         lay.addWidget(how)
 
+        # ---- files (names before Save, the written paths after) and the commands that start and follow the run
+        self.files_box = QGroupBox("Files that Save writes")
+        self.files_box.setObjectName("filesCard")
+        fl = QVBoxLayout(self.files_box)
+        frow = QHBoxLayout()
+        self.files_note = _label("", role="dim")
+        self.files_note.setAccessibleName("Where the files are")
+        self.open_folder_button = QPushButton("Open folder")
+        self.copy_paths_button = QPushButton("Copy all paths")
+        for b in (self.open_folder_button, self.copy_paths_button):
+            b.setAutoDefault(False)
+        self.open_folder_button.setToolTip("Open the folder of the run files in the file manager")
+        self.copy_paths_button.setToolTip("Copy the full path of every file to the clipboard, one per line")
+        self.open_folder_button.clicked.connect(lambda _c=False: self.open_folder())
+        self.copy_paths_button.clicked.connect(lambda _c=False: self.copy_all_paths())
+        frow.addWidget(self.files_note, 1)
+        frow.addWidget(self.open_folder_button)
+        frow.addWidget(self.copy_paths_button)
+        fl.addLayout(frow)
+        self.files_grid = QGridLayout()
+        self.files_grid.setHorizontalSpacing(SPACE_M)
+        self.files_grid.setColumnStretch(1, 1)
+        fl.addLayout(self.files_grid)
+        self.files_rows: List[Dict[str, Any]] = []
+        self._files_key: Optional[tuple] = None
+        lay.addWidget(self.files_box)
+
+        self.commands_box = QGroupBox("Commands")
+        self.commands_box.setObjectName("commandsCard")
+        cl = QVBoxLayout(self.commands_box)
+        crow = QHBoxLayout()
+        self.commands_note = _label("The same commands are in the README that Save writes.", role="dim")
+        self.copy_all_button = QPushButton("Copy all commands")
+        self.save_commands_button = QPushButton("Save commands to file...")
+        for b in (self.copy_all_button, self.save_commands_button):
+            b.setAutoDefault(False)
+        self.copy_all_button.setToolTip("Copy every command below to the clipboard, each under a # label line")
+        self.save_commands_button.setToolTip("Write the commands to a text file you choose (default: next to the run files)")
+        self.copy_all_button.clicked.connect(lambda _c=False: self.copy_all_commands())
+        self.save_commands_button.clicked.connect(lambda _c=False: self.save_commands())
+        crow.addWidget(self.commands_note, 1)
+        crow.addWidget(self.copy_all_button)
+        crow.addWidget(self.save_commands_button)
+        cl.addLayout(crow)
+        self.commands_grid = QGridLayout()
+        self.commands_grid.setHorizontalSpacing(SPACE_M)
+        self.commands_grid.setColumnStretch(1, 1)
+        cl.addLayout(self.commands_grid)
+        self.command_rows: List[Dict[str, Any]] = []
+        self._commands_key: Optional[tuple] = None
+        self.commands_status = _label("")
+        self.commands_status.setAccessibleName("Commands saved")
+        self.commands_status.setVisible(False)
+        cl.addWidget(self.commands_status)
+        self.saved_commands_path = ""
+        lay.addWidget(self.commands_box)
+
         # ---- buttons
         bar = QHBoxLayout()
         self.save_button = QPushButton("Save")
@@ -241,7 +333,7 @@ class LaunchPage(WizardPageBase):
         clay.addWidget(self.check_counts)
         self.check_issues = IssueList()
         self.check_issues.go_to.connect(self._on_go_to)
-        clay.addWidget(self.check_issues)
+        clay.addWidget(scrolled(self.check_issues, 320))
         self.check_box.setVisible(False)
         lay.addWidget(self.check_box)
 
@@ -360,9 +452,15 @@ class LaunchPage(WizardPageBase):
         shown = "nohup" if (method == "screen" and screen_missing) else method
         flag = {"screen": "--screen", "nohup": "--nohup", "terminal": "--foreground"}.get(shown, "")
         command = ("bash %s %s" % (_shell(script), flag)) if flag else ""
-        return prelaunch.reminder_for(task, shown, command=command, session=session, log=log, state_dir=sdir,
-                                      uses_screen=(shown == "screen"), what=name,
-                                      warnings=[c.text for c in readiness.warnings(checks)])
+        reminder = prelaunch.reminder_for(task, shown, command=command, session=session, log=log, state_dir=sdir,
+                                          uses_screen=(shown == "screen"), what=name,
+                                          warnings=[c.text for c in readiness.warnings(checks)])
+        if reminder.detached:
+            try:
+                reminder.commands = prelaunch.command_list(state, folder, shown)
+            except (emit.EmitError, ValueError, OSError):
+                reminder.commands = []
+        return reminder
 
     # ------------------------------------------------------------------ page contract
 
@@ -507,8 +605,8 @@ class LaunchPage(WizardPageBase):
         self.session_row.setVisible(method == "screen")
         self.method_note.setText(self._method_note(method))
         self._sync_after_row(method)
-        names = self.expected_files()
-        self.files_label.setText(" · ".join(names) if names else "(cannot be built yet)")
+        self._refresh_files()
+        self._refresh_commands()
         lines = rm.database_lines(state)
         self.db_label.setText(" · ".join(lines) if lines else "No database choice recorded; the folders are listed in the README.")
         self._update_buttons()
@@ -516,7 +614,12 @@ class LaunchPage(WizardPageBase):
     def _method_note(self, method: str) -> str:
         yes = " Detached methods add --yes, because nothing can answer the confirmation question."
         if method == "terminal":
-            emulator = launch.find_terminal_emulator()
+            key = (os.environ.get("TERMINAL", ""), os.environ.get("PATH", ""))
+            cached = getattr(self, "_emulator_cache", None)
+            if cached is None or cached[0] != key:                  # the PATH scan is done once, not on every refresh
+                cached = (key, launch.find_terminal_emulator())
+                self._emulator_cache = cached
+            emulator = cached[1]
             return ("A terminal window opens and runs the script there." if emulator else
                     "No terminal program was found on this computer (set the TERMINAL variable, or pick another method).")
         if method == "screen":
@@ -527,14 +630,165 @@ class LaunchPage(WizardPageBase):
             return "Output appears in the console below. Closing this window asks to stop the run."
         return "Only the files are written; start the run later with the launch script." + yes
 
+    # ------------------------------------------------------------------ files and commands cards
+
+    @staticmethod
+    def _clear_grid(grid: QGridLayout) -> None:
+        while grid.count():
+            item = grid.takeAt(0)
+            widget = item.widget()
+            if widget is not None:
+                widget.setParent(None)
+                widget.deleteLater()
+
+    def _saved_here(self) -> bool:
+        """True when ``saved_paths`` were written into the folder that is chosen now, under the current name."""
+        if not self.saved_paths or self._state is None:
+            return False
+        folder = self.folder_path()
+        if not folder or os.path.dirname(os.path.abspath(self.saved_paths[0])) != folder:
+            return False
+        return os.path.basename(self.saved_paths[0]).startswith(emit.safe_name(self._state.name))
+
+    def file_paths(self) -> List[str]:
+        """Full paths shown on the Files card: the ones Save wrote, else the ones it would write."""
+        if self._saved_here():
+            return list(self.saved_paths)
+        folder = self.folder_path()
+        return [os.path.join(folder, n) for n in self.expected_files()]
+
+    def _refresh_files(self) -> None:
+        saved = self._saved_here()
+        paths = self.file_paths()
+        key = (tuple(paths), saved, getattr(self, "_saved_at", ""))
+        if key == self._files_key:
+            return
+        self._files_key = key
+        self._clear_grid(self.files_grid)
+        self.files_rows = []
+        if saved:
+            self.files_box.setTitle("Saved %d files (%s)" % (len(paths), getattr(self, "_saved_at", "")))
+            self.files_note.setText("Saved into %s. These are the files that were written." % self.folder_path())
+        else:
+            self.files_box.setTitle("Files that Save writes")
+            self.files_note.setText("Nothing is written until you press Save." if paths else "(cannot be built yet: choose a folder and a name)")
+        for r, path in enumerate(paths):
+            kind, holds = describe_file(path)
+            kind_label = QLabel(kind)
+            path_label = _label(path, role="" if saved else "dim")
+            path_label.setAccessibleName("%s path" % kind)
+            holds_label = _label(holds, role="dim")
+            copy = QPushButton("Copy")
+            copy.setAutoDefault(False)
+            copy.setToolTip("Copy this path to the clipboard")
+            copy.clicked.connect(lambda _c=False, p=path: QApplication.clipboard().setText(p))
+            for c, w in enumerate((kind_label, path_label, holds_label, copy)):
+                self.files_grid.addWidget(w, r, c)
+            self.files_rows.append({"kind": kind_label, "path": path_label, "holds": holds_label, "copy": copy, "full": path})
+        self.open_folder_button.setEnabled(bool(self.folder_path()))
+        self.copy_paths_button.setEnabled(bool(paths))
+
+    def command_pairs(self) -> List[tuple]:
+        """``(label, command)`` of every command for the run as it is set up now (Qt-free source: prelaunch.command_list)."""
+        state = self._state
+        folder = self.folder_path()
+        if state is None or not folder or not (state.name or "").strip():
+            return []
+        try:
+            return prelaunch.command_list(state, folder, self.method())
+        except (emit.EmitError, ValueError, OSError):
+            return []
+
+    def _refresh_commands(self) -> None:
+        pairs = self.command_pairs()
+        key = tuple(pairs)
+        if key == self._commands_key:
+            return
+        self._commands_key = key
+        self._clear_grid(self.commands_grid)
+        self.command_rows = []
+        for r, (label, command) in enumerate(pairs):
+            name = QLabel(label)
+            edit = QLineEdit(command)
+            edit.setReadOnly(True)
+            edit.setCursorPosition(0)
+            edit.setAccessibleName(label)
+            edit.setToolTip("%s: select the text or press Copy" % label)
+            copy = QPushButton("Copy")
+            copy.setAutoDefault(False)
+            copy.setToolTip("Copy this command to the clipboard")
+            copy.clicked.connect(lambda _c=False, c=command: QApplication.clipboard().setText(c))
+            for c, w in enumerate((name, edit, copy)):
+                self.commands_grid.addWidget(w, r, c)
+            self.command_rows.append({"label": name, "edit": edit, "copy": copy, "command": command})
+        self.copy_all_button.setEnabled(bool(pairs))
+        self.save_commands_button.setEnabled(bool(pairs))
+
+    def commands_text(self) -> str:
+        return prelaunch.commands_text(self.command_pairs())
+
+    def copy_all_commands(self) -> str:
+        """Put every command on the clipboard (each under a ``# label`` line). Returns the text copied."""
+        text = self.commands_text()
+        if not text.strip():
+            return ""
+        QApplication.clipboard().setText(text)
+        self.commands_status.setText("Copied %d commands to the clipboard." % len(self.command_pairs()))
+        self.commands_status.setVisible(True)
+        return text
+
+    def copy_all_paths(self) -> str:
+        paths = self.file_paths()
+        if paths:
+            QApplication.clipboard().setText("\n".join(paths))
+        return "\n".join(paths)
+
+    def open_folder(self) -> bool:
+        folder = self.folder_path()
+        if not folder or not os.path.isdir(folder):
+            return False
+        from qtpy.QtCore import QUrl
+        from qtpy.QtGui import QDesktopServices
+        return bool(QDesktopServices.openUrl(QUrl.fromLocalFile(folder)))
+
+    def ask_commands_path(self, default: str) -> str:
+        """Ask where to save the commands (tests replace this seam). '' means cancelled."""
+        path, _filter = QFileDialog.getSaveFileName(self, "Save the commands", default, "Text files (*.txt);;All files (*)")
+        return path or ""
+
+    def save_commands(self, path: Optional[str] = None) -> Optional[str]:
+        """Write the commands to a text file and say where it is. Only this button writes it; Save does not.
+
+        Returns the full path written, or None when cancelled or when it failed (the page then says why)."""
+        text = self.commands_text()
+        if not text.strip():
+            self.commands_status.setText("There are no commands to save yet: choose a folder and a name.")
+            self.commands_status.setVisible(True)
+            return None
+        if path is None:
+            default = os.path.join(self.folder_path(), prelaunch.default_commands_filename(self._state.name))
+            path = self.ask_commands_path(default)
+            if not path:
+                return None
+        path = os.path.abspath(os.path.expanduser(path))
+        try:
+            _write_text_atomic(path, text)
+        except OSError as exc:
+            self.commands_status.setText("The commands could not be saved to %s (%s)." % (path, exc))
+            self.commands_status.setVisible(True)
+            return None
+        self.saved_commands_path = path
+        self.commands_status.setText("Commands saved. The file is %s" % path)
+        self.commands_status.setVisible(True)
+        self.status_label.setText("Commands saved to %s" % path)
+        return path
+
     def expected_files(self) -> List[str]:
         folder = self.folder_path()
         if self._state is None or not folder:
             return []
         try:
-            from fillet.wizard import manifest_run
-            names = list(launch.render_artifacts(self._state, folder, sheet=self._sheet()).keys())
-            return names + [manifest_run.manifest_name(self._state.name or "run")]
+            return launch.expected_artifact_names(self._state, folder, sheet=self._sheet())
         except Exception:       # noqa: BLE001
             return []
 
@@ -634,12 +888,16 @@ class LaunchPage(WizardPageBase):
         if not paths:
             return None
         self.saved_paths = list(paths)
+        from datetime import datetime
+        self._saved_at = datetime.now().strftime("%H:%M")
+        self._refresh_files()
+        self._refresh_commands()
         note = ""
         if launch.LAST_MANIFEST_WARNINGS:
             note = " (the run manifest has %d note%s: %s)" % (
                 len(launch.LAST_MANIFEST_WARNINGS), "" if len(launch.LAST_MANIFEST_WARNINGS) == 1 else "s",
                 launch.LAST_MANIFEST_WARNINGS[0])
-        self.status_label.setText("Saved %d files into %s%s" % (len(paths), folder, note))
+        self.status_label.setText("Saved %d files into %s%s. The full paths are listed under Files above." % (len(paths), folder, note))
         self._update_buttons()
         return list(paths)
 

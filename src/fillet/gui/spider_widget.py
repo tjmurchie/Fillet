@@ -79,14 +79,16 @@ def _is_na(v: float) -> bool:
     return isinstance(v, float) and math.isnan(v)
 
 
+from .. import tier_symbols as _ts   # the tier symbol palette is the one tier colour code (tree fill == symbol)
+
 _TIER_PALETTE: Dict[int, QColor] = {
-    1: QColor("#50b840"),   # Tier 1 — Fillet green
-    2: QColor("#3498e0"),   # Tier 2 — blue
-    3: QColor("#c8a010"),   # Tier 3 — amber
-    4: QColor("#e08028"),   # Tier 4 — orange
-    5: QColor("#7890a0"),   # Tier 5 — blue-grey (present only, minimal evidence)
-    0: QColor("#e03838"),   # Tier 0 — red (flagged; files made with the c5 / legacy schemes)
-    6: QColor("#e03838"),   # Tier 6 — red (flagged; scheme c6)
+    1: QColor(_ts.fill_colour(1)),   # Tier 1 — gold
+    2: QColor(_ts.fill_colour(2)),   # Tier 2 — silver
+    3: QColor(_ts.fill_colour(3)),   # Tier 3 — sky blue
+    4: QColor(_ts.fill_colour(4)),   # Tier 4 — reddish purple
+    5: QColor(_ts.fill_colour(5)),   # Tier 5 — grey (present only, minimal evidence)
+    0: QColor(_ts.FLAG_RED),         # Tier 0 — red (flagged; files made with the c5 / legacy schemes)
+    6: QColor(_ts.FLAG_RED),         # Tier 6 — red (flagged; scheme c6)
 }
 _DEFAULT_FILL = QColor("#50b840")
 
@@ -225,6 +227,7 @@ _GRID_LINE = QColor(205, 214, 224, 150)  # web rings over the wedges (apply_spid
 # Re-exported here so existing callers of gui.spider_widget.metrics_to_values
 # are unaffected.
 from ..authenticity_spokes import metrics_to_values, relic_score_from_metrics, worst_sample_tier_and_badge  # noqa: E402,F401
+from ..tier_symbols import paint_tier_symbol  # noqa: E402
 
 
 # ── main widget ───────────────────────────────────────────────────────────────
@@ -1083,6 +1086,8 @@ class SpiderGraphWidget(QWidget):
             bfm = QFontMetrics(bf)
             bw  = bfm.horizontalAdvance(txt)
             p.drawText(QPointF(cx - bw / 2, cy + bfm.ascent() / 2 - 2), txt)
+            # the tier symbol (shared tier_symbols painter: MetaMerge shape, black outline + tier fill) above the T number
+            paint_tier_symbol(p, cx, cy - 13.0, 12.0, int(self._tier))
             # secondary label: evidence lines met (n/7): a support count, not "authenticity"
             if self._metrics is not None:
                 sf = QFont("Segoe UI", MIN_PT)

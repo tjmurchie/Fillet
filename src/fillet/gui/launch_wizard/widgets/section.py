@@ -13,6 +13,7 @@ from qtpy.QtCore import QSettings, Qt, Signal
 from qtpy.QtWidgets import QFrame, QHBoxLayout, QLabel, QSizePolicy, QToolButton, QVBoxLayout, QWidget
 
 from ..style import SPACE_M, SPACE_S, set_property
+from .setting_grid import SettingGrid
 
 SETTINGS_PREFIX = "launchWizard/sections/"
 ARROW_CLOSED = "▸"
@@ -31,13 +32,14 @@ class CollapsibleSection(QWidget):
 
     def __init__(self, section_id: str, title: str, records: Sequence[Any], factory: Callable[[Any], QWidget], *,
                  accent: Optional[str] = None, expanded: Optional[bool] = None, persist: bool = True,
-                 parent: Optional[QWidget] = None) -> None:
+                 show_total: bool = False, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
         self.section_id = section_id
         self.title = title
         self.records: List[Any] = list(records)
         self._factory = factory
         self._persist = persist
+        self._show_total = bool(show_total)             # the count reads "N settings - M changed" instead of "(M changed)"
         self._rows: Dict[str, QWidget] = {}
         self._changed = 0
         self._allowed: Optional[Set[str]] = None        # None: every record may show
@@ -74,6 +76,8 @@ class CollapsibleSection(QWidget):
         body_lay.setContentsMargins(SPACE_M, 0, 0, SPACE_S)
         body_lay.setSpacing(0)
         self._body_layout = body_lay
+        self.grid = SettingGrid()               # one grid per section: the rows line up and carry the zebra
+        body_lay.addWidget(self.grid)
         outer.addWidget(self.body)
         self.body.setVisible(False)
 
@@ -131,7 +135,7 @@ class CollapsibleSection(QWidget):
         for rec in self.records:
             row = self._factory(rec)
             self._rows[rec.id] = row
-            self._body_layout.addWidget(row)
+            self.grid.add_row(row)
             if self._allowed is not None and rec.id not in self._allowed:
                 row.setVisible(False)
             created.append(row)
@@ -166,7 +170,11 @@ class CollapsibleSection(QWidget):
 
     def set_changed_count(self, count: int) -> None:
         self._changed = int(count)
-        self.count_label.setText("(%d changed)" % count if count else "")
+        if self._show_total:
+            total = self.allowed_count()
+            self.count_label.setText("%d setting%s%s" % (total, "" if total == 1 else "s", " · %d changed" % count if count else ""))
+        else:
+            self.count_label.setText("(%d changed)" % count if count else "")
         set_property(self.count_label, "role", "changed" if count else "dim")
 
     def changed_count(self) -> int:

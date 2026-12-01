@@ -159,6 +159,39 @@ def check_tool(key: str, program: str, reason: str, fix: str, which: Callable[[s
     return Check(key, BLOCKER, "%s not found on PATH" % program, reason, fix)
 
 
+def _last_db_prefix_of(state: Any) -> Optional[str]:
+    """The prefix of an EXISTING LAST database the run would reuse, else None (a database still to be built has no size)."""
+    prefix = _opt(state, "last-db-prefix")
+    if prefix:
+        return os.path.expanduser(str(prefix))
+    shared = _opt(state, "shared-db")
+    if getattr(state, "workflow", "") == "batch" and (shared is None or _truthy(shared)):
+        base = _opt(state, "last-db-prefix-base")
+        if not base and _opt(state, "outdir"):
+            base = os.path.join(str(_opt(state, "outdir")), "shared_last_db")
+        if base:
+            return os.path.join(os.path.expanduser(str(base)), "batch_shared")
+    return None
+
+
+def check_last_db_memory(state: Any, meminfo: Optional[Callable[[], Tuple[Optional[int], Optional[int]]]] = None,
+                         *, mounts_text: Optional[str] = None, runner: Optional[Callable[[Sequence[str]], str]] = None) -> List[Check]:
+    """Warnings (never blockers) for an existing LAST database: larger than the memory available for caching, or on a
+    network file system with a cold cache. Same wording as ``fillet run --check``."""
+    from fillet import dbcache
+    prefix = _last_db_prefix_of(state)
+    if not prefix:
+        return []
+    available = (meminfo or read_meminfo)()[1]
+    titles = {"LAST_DB_MEMORY": ("last_db_memory", "Alignment database larger than free memory"),
+              "LAST_DB_NETWORK_COLD": ("last_db_network", "Alignment database on network storage, not in memory")}
+    out: List[Check] = []
+    for code, text in dbcache.alignment_db_warnings(prefix, available=available, mounts_text=mounts_text, runner=runner):
+        key, title = titles[code]
+        out.append(Check(key, NOTE, title, text))
+    return out
+
+
 def check_screening_ram(path: str, size: Optional[int], total: Optional[int], available: Optional[int]) -> Check:
     if size is None:
         return Check("screening_ram", NOTE, "Screening database size unknown",
@@ -373,6 +406,7 @@ def _run_checks(state, folder, which, meminfo, free_gb, flyguide, exists, listin
             out.append(Check("screener", BLOCKER, "%s not found on PATH" % " or ".join(names),
                              "The screening step runs this program on the screening database.",
                              "install KrakenUniq or activate the environment that has it, or leave the screening database out."))
+    out.extend(check_last_db_memory(state, meminfo))
     outdir = str(_opt(state, "outdir") or folder or "")
     if outdir:
         out.append(check_disk(outdir, RUN_MIN_FREE_GB, free_gb(os.path.expanduser(outdir))))

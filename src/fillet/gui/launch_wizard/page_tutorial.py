@@ -16,6 +16,7 @@ from fillet.wizard import helpcore
 
 from .style import SPACE_M
 from .widgets.db_status_panel import DbStatusPanel
+from .widgets.existing_db_card import ExistingDbCard
 from .widgets.scroll_page import WizardPageBase
 
 SETUP_UNAVAILABLE_TIP = "Available once the set-up flows are added"
@@ -36,8 +37,13 @@ class TutorialPage(WizardPageBase):
     def __init__(self, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
         lay = self.content_layout()
+        # "Already have the databases?": enter the folders, register them and keep them as the default of every new run.
+        self.existing = ExistingDbCard()
+        lay.addWidget(self.existing)
         self.db_status = DbStatusPanel(with_notices=True)       # the folders saved on this machine, plus build messages
         lay.addWidget(self.db_status)
+        self.db_status.status_changed.connect(lambda: self.existing.on_status(self.db_status.status))
+        self.existing.saved.connect(self._on_existing_saved)
         self.text = QLabel()
         self.text.setTextFormat(Qt.TextFormat.MarkdownText)
         self.text.setText(helpcore.page_markdown("tutorial") or "")
@@ -76,6 +82,15 @@ class TutorialPage(WizardPageBase):
                                      (self.setup_site_button, site, SETUP_SITE_TIP)):
             button.setEnabled(bool(enabled))
             button.setToolTip(tip if enabled else SETUP_UNAVAILABLE_TIP)
+
+    def _on_existing_saved(self, result: Any) -> None:
+        """Folders were registered and saved: show the new state of the three databases straight away."""
+        self.db_status.invalidate()
+        self.db_status.refresh()
+
+    def showEvent(self, event: Any) -> None:  # noqa: N802
+        super().showEvent(event)
+        self.existing.prefill()
 
     def _on_skip_toggled(self, checked: bool) -> None:
         from .window import set_skip_tutorial

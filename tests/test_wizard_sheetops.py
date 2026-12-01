@@ -65,9 +65,9 @@ def test_loaded_row_map_matches_the_real_loader(tmp_path):
 
 def test_summary_line_counts_libraries_controls_platforms_and_groups(tmp_path):
     sheet = read_sheet(_write(tmp_path))
-    assert sheetops.summarise(sheet) == "2 libraries, 1 control, platform MiSeq, 2 merged groups"
+    assert sheetops.summarise(sheet) == "2 libraries, 1 control, platform MiSeq"
     single = Sheet(columns=["library_id", "platform", "r1_path"], rows=[["x", "MiSeq", "/a"]])
-    assert sheetops.summarise(single) == "1 library, 0 controls, platform MiSeq, 1 merged group"
+    assert sheetops.summarise(single) == "1 library, 0 controls, platform MiSeq"
 
 
 @pytest.mark.parametrize("names,expected", [

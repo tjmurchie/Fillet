@@ -5120,3 +5120,47 @@ why_default = "Off, so the table build prints only its main messages."
 risk = "Only changes how much is printed."
 when_to_change = "Turn it on to follow a slow table build or to diagnose a problem."
 
+[option."keep-kraken-cached"]
+level = "advanced"
+group = "screening"
+page = "advanced"
+status = "validated-default"
+label = "Keep the screening database in memory"
+summary = "Leaves the screening (Kraken) database in the computer's file cache after screening has finished, instead of releasing it."
+why_default = "Off, so the screening database is released as soon as every library has been screened and the memory is free for the alignment database. This changes only memory use, never a result."
+when_to_change = "Turn it on if you will screen again soon with the same database and the computer has plenty of memory."
+risk = "On a computer where the alignment database barely fits in memory, keeping the screening database cached can make alignment slower. No result changes. Linux only."
+
+[option."prewarm-last-db"]
+level = "advanced"
+group = "alignment"
+page = "advanced"
+status = "validated-default"
+label = "Pre-load the alignment database"
+summary = "Reads the alignment (LAST) database into the computer's file cache in one sequential pass, in the background, before alignment starts."
+why_default = "Off. The alignment program loads the database as it needs it, which is fine when it is on fast local disk or already in memory. The auto choice pre-loads only when the folder is on network storage and less than about nine tenths of it is already in memory."
+when_to_change = "Use auto or on when the alignment database is on network storage and the first alignment pass is slow."
+risk = "The extra reading uses network or disk bandwidth and memory while it runs, and does nothing useful when the database is larger than the free memory. No result changes. Linux only."
+
+[option."config.runtime.release_kraken_cache"]
+level = "advanced"
+group = "screening"
+page = "advanced"
+status = "validated-default"
+label = "Release the screening database after screening"
+summary = "Asks the operating system to drop the screening (Kraken) database from its file cache once every library has been screened."
+why_default = "On. The screening database is not needed again, so its memory is handed back for the alignment database. Only memory use changes, never a result."
+when_to_change = "Set it to false (or use --keep-kraken-cached) to keep the database cached for a second screening run."
+risk = "None for the results. Linux only; ignored on other systems."
+
+[option."config.runtime.prewarm_last_db"]
+level = "advanced"
+group = "alignment"
+page = "advanced"
+status = "validated-default"
+label = "Pre-load the alignment database (config)"
+summary = "off, on or auto: whether to read the alignment (LAST) database into the file cache before alignment starts."
+why_default = "off. Pre-loading is only useful when the database sits on network storage and is not yet in memory."
+when_to_change = "Set it to auto on a shared server whose databases are on network storage."
+risk = "The extra reading uses bandwidth and memory while it runs. No result changes. The --prewarm-last-db flag overrides this key."
+

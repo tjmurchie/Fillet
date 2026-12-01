@@ -34,18 +34,23 @@ _ADAPTER2_SHORT = "TTCCGATCT"  # RC of _ADAPTER1_SHORT
 
 # ── Tool detection ────────────────────────────────────────────────────────────
 
+def extra_bin_dirs() -> list:
+    """Folders searched after PATH for the trimming tools (shared with the launch wizard's tool detection)."""
+    return [
+        Path.home() / "miniforge3" / "bin",
+        Path.home() / "miniforge3" / "envs" / "ngsLCA" / "bin",
+        Path.home() / "miniconda3" / "bin",
+        Path("/usr/local/bin"),
+    ]
+
+
 def find_preprocessor(preference: str = "auto") -> Tuple[str, str]:
     """Return (binary_path, tool_name) for the best available preprocessor.
 
     Priority: fastp > AdapterRemoval (unless overridden by preference).
     Checks PATH and common conda/miniforge locations.
     """
-    _conda_bins = [
-        Path.home() / "miniforge3" / "bin",
-        Path.home() / "miniforge3" / "envs" / "ngsLCA" / "bin",
-        Path.home() / "miniconda3" / "bin",
-        Path("/usr/local/bin"),
-    ]
+    _conda_bins = extra_bin_dirs()
     order = ["fastp", "AdapterRemoval"] if preference == "auto" else [preference]
     for name in order:
         p = shutil.which(name)
@@ -605,7 +610,7 @@ def preprocess_reads(
         already merged/collapsed externally (or the caller wants them kept
         as unmerged pairs). Omits fastp's --merge/--merged_out or
         AdapterRemoval2's --collapse; all reads are then handled through the
-        same "unmerged pairs kept" bucket this funnel already has for
+        same "unmerged mates kept" bucket this funnel already has for
         non-overlapping reads. No effect for BAM input or single-end FASTQ
         (neither ever merges). Default False is byte-for-byte identical to
         pre-existing behavior.

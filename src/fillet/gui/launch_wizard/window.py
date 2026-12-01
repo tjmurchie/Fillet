@@ -22,7 +22,7 @@ import os
 import platform
 import sys
 from functools import partial
-from typing import Any, Callable, Dict, List, Optional, Sequence
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from qtpy.QtCore import QSettings, Qt, QTimer, QUrl, Signal
 from qtpy.QtGui import QDesktopServices, QKeySequence
@@ -45,7 +45,8 @@ SETTINGS_GROUP = "launchWizard"
 RECENT_KEY = SETTINGS_GROUP + "/recentProfiles"
 RECENT_MAX = 10
 SKIP_TUTORIAL_KEY = SETTINGS_GROUP + "/skipTutorial"
-MIN_SIZE = (1280, 800)
+MIN_SIZE = (960, 640)            # fits a 1366x768 laptop; the first-run size below is clamped to the screen
+DEFAULT_SIZE = (1280, 800)
 
 RUN_WORKFLOWS = ("batch", "metagenome", "classify")
 PREPARE = "prepare-databases"
@@ -64,8 +65,8 @@ PAGE_SPECS = (
      1, RUN_WORKFLOWS),
     (3, "samples", "Samples", "Tell Fillet which libraries to analyse and load their sample metadata.", 0, RUN_WORKFLOWS),
     (13, "fossil", "Fossil", "Optional: list the organisms you already know were at the site from the excavation.", 5, RUN_WORKFLOWS),
-    (7, "plausibility", "Plausibility", "Highly recommended: build the plausibility table after the sample metadata is loaded, so each site's "
-     "location and age can fill it in.", 5, RUN_WORKFLOWS),
+    (7, "plausibility", "Plausibility", "Weights taxa by how plausible they are for each site and age. On by default; nothing to build unless you "
+     "want an offline regional table.", 5, RUN_WORKFLOWS),
     (8, "key-decisions", "Key decisions", "The few choices that change results the most.", 4, RUN_WORKFLOWS),
     (9, "advanced", "Advanced", "Every other setting, with its default and what it does.", None, RUN_WORKFLOWS),
     (10, "compute", "Compute", "How many threads to use and where the results go.", None, RUN_WORKFLOWS),
@@ -181,6 +182,9 @@ class FilletLaunchWizard(DraftMixin, QWizard):
         self._visited: set = set()
         self._initialized_id: Optional[int] = None
         self._page_fp: Dict[int, str] = {}
+        self.help_settings_cache: Dict[str, Any] = {}   # help panel open state and width, read from QSettings once per window
+        self._jump_target: Optional[int] = None   # set while jump_to walks: pages passed on the way do no work
+        self._stale_pages: set = set()             # pages passed during a jump that were not filled from the state yet
         self.cache_hits = 0
         self.cache_misses = 0
         self.saved_paths: List[str] = []
@@ -448,17 +452,25 @@ class FilletLaunchWizard(DraftMixin, QWizard):
             return
         fp = self.fingerprint()
         if self._page_fp.get(page_id) == fp:
+            self._stale_pages.discard(page_id)
             self.cache_hits += 1
             return
+        if self._jump_target is not None and page_id != self._jump_target:
+            self._stale_pages.add(page_id)         # a page only passed on the way: it is filled when it becomes current
+            return
+        self._stale_pages.discard(page_id)
         self.cache_misses += 1
         with busy("%s page" % page.title_text(), self, key="page:%s" % page.PAGE_KEY):
             page.set_state(self.state)
+        getattr(page, "mark_polish_dirty", lambda: None)()   # filling a page can add widgets (rows, table cells, cards)
         self.set_state_calls[page_id] = self.set_state_calls.get(page_id, 0) + 1
         self._page_fp[page_id] = self.fingerprint()
 
     def _collect(self, page_id: int) -> None:
         page = self.pages.get(page_id)
         if page is None or self._entering_setup:        # the page being left already stored its values in the stashed run
+            return
+        if page_id in self._stale_pages:                # never filled from the state: its widgets hold nothing to store
             return
         before = self.fingerprint()
         page.get_state(self.state)
@@ -483,6 +495,18 @@ class FilletLaunchWizard(DraftMixin, QWizard):
         """Go to *page_id* with a bounded ``next()``/``back()`` loop (QWizard has no ``setCurrentId``)."""
         if page_id not in PAGE_ORDER or not self._applicable(page_id):
             return False
+        if self.currentId() == page_id:
+            return True
+        outer_target, outer_updates = self._jump_target, self.updatesEnabled()
+        self._jump_target = page_id             # the pages passed on the way skip their fill and show work
+        self.setUpdatesEnabled(False)
+        try:
+            return self._walk_to(page_id)
+        finally:
+            self._jump_target = outer_target
+            self.setUpdatesEnabled(outer_updates)
+
+    def _walk_to(self, page_id: int) -> bool:
         for _ in range(2 * len(PAGE_ORDER) + 2):
             current = self.currentId()
             if current == page_id:
@@ -500,6 +524,10 @@ class FilletLaunchWizard(DraftMixin, QWizard):
             if self.currentId() == before:
                 return False
         return self.currentId() == page_id
+
+    def is_transit_page(self, page: Any) -> bool:
+        """True while a jump walks past *page* (it is not the page the jump ends on)."""
+        return self._jump_target is not None and page is not self.pages.get(self._jump_target)
 
     def jump_to_step_number(self, number: int) -> bool:
         order = self.page_order()
@@ -1065,8 +1093,25 @@ class FilletLaunchWizard(DraftMixin, QWizard):
                 self.restoreGeometry(data)
             except Exception:
                 pass
-        if self.width() < MIN_SIZE[0] or self.height() < MIN_SIZE[1]:
-            self.resize(max(self.width(), MIN_SIZE[0]), max(self.height(), MIN_SIZE[1]))
+        if data is None:
+            self.resize(*DEFAULT_SIZE)
+        avail = self._available_size()
+        w, h = max(self.width(), MIN_SIZE[0]), max(self.height(), MIN_SIZE[1])
+        if avail is not None:                       # never taller or wider than the screen (a 1366x768 laptop)
+            w, h = min(w, max(avail[0], MIN_SIZE[0])), min(h, max(avail[1], MIN_SIZE[1]))
+        if (w, h) != (self.width(), self.height()):
+            self.resize(w, h)
+
+    def _available_size(self) -> Optional[Tuple[int, int]]:
+        try:
+            screen = self.screen() if hasattr(self, "screen") else None
+            if screen is None:
+                from qtpy.QtWidgets import QApplication
+                screen = QApplication.primaryScreen()
+            geo = screen.availableGeometry()
+            return geo.width(), geo.height()
+        except Exception:       # noqa: BLE001
+            return None
 
     def _save_geometry(self) -> None:
         s = QSettings("TackleBox", "Fillet")

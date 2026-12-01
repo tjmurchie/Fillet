@@ -93,14 +93,14 @@ def sheet_file(tmp_path, text=None):
 
 # ============================================================================================== key decisions
 
-def test_key_page_builds_ten_cards_and_the_header():
+def test_key_page_builds_the_slim_page_and_the_header():
     page = KeyDecisionsPage()
     state = WizardState(workflow="batch")
     page.set_state(state)
     settle()
-    assert [c.decision.id for c in page.cards()] == ["K%d" % i for i in range(1, 11)]
-    assert page.intro.text() == intro_text() and "ten choices" in page.intro.text()
-    assert page.block.objectName() == "keyBlock"
+    assert [c.decision.id for c in page.cards()] == ["K1", "K3", "K8", "K2", "K4", "K9"]
+    assert page.intro.text() == intro_text() and "Three choices" in page.intro.text()
+    assert page.keep_button.text() == "Reset all to recommended"
     assert not page.keep_button.isEnabled()
     assert page.PAGE_KEY == "key-decisions" and page.help_topic() == "key_decisions"
 
@@ -132,17 +132,77 @@ def test_key_page_edits_write_the_state_and_tell_the_window():
     assert seen and set(seen) == {"key-decisions"}
     assert page.keep_button.isEnabled()
     assert page.card("K1").dot.text() == "●"
+    assert page.card("K1").recommended_pill.text().startswith("Changed (recommended: ")
+
+
+def test_key_page_arrival_shows_four_editors_and_the_more_group_is_closed():
+    page = KeyDecisionsPage()
+    page.resize(900, 900)
+    page.show()
+    page.set_state(WizardState(workflow="batch"))
+    settle()
+    primary = [c for c in page.cards() if c.decision.tier == "primary"]
+    assert [len(c.rows()) for c in primary] == [1, 1, 1]               # three editors, all visible, no hidden fields
+    assert all(c.isVisibleTo(page) for c in primary)
+    assert not page.more_open() and page.more_body.isHidden()
+    assert page.more_header.text().startswith("▸ More key decisions")
+    assert not any(c.recommended_pill.property("changed") == "true" for c in page.cards())
+    # no level words or status pills inside the cards
+    from qtpy.QtWidgets import QLabel
+    assert not [w for c in primary for w in c.findChildren(QLabel) if w.property("pill")]
+    page.close()
+
+
+def test_key_page_more_group_opens_by_itself_when_something_inside_changes():
+    page = KeyDecisionsPage()
+    state = WizardState(workflow="batch")
+    page.set_state(state)
+    settle()
+    assert not page.more_open()
+    commit(page.card("K4").row_for("min-direct-reads"), "3")
+    assert page.more_open() and "(1 changed)" in page.more_header.text()
+    page.card("K4").row_for("min-direct-reads").reset_button.click()
+    assert not page.more_open()
+    page.set_more_open(True)
+    assert page.more_open() and page.more_header.text().startswith("▾")
+
+
+def test_key_page_checklist_lines_and_related_fine_tuning_link(tmp_path):
+    page = KeyDecisionsPage()
+    state = WizardState(workflow="batch")
+    state.options["metadata"] = sheet_file(tmp_path)
+    page.set_state(state)
+    settle()
+    assert page.checklist_ids() == ["K5", "K6", "K7", "K10"]
+    k6, k7 = page.checklist_row("K6"), page.checklist_row("K7")
+    assert k6["current"].text() == "1 of 3 libraries is marked as controls" and k6["status"].text() == "✓"
+    assert k7["current"].text() == "1 of 3 libraries has no UDG treatment" and k7["status"].text() == "!"
+    assert page.checklist_row("K5")["link"].text() == "Go to Plausibility ->"
+    # the options that moved to Advanced are counted on the card, and changes show in the count
+    k4 = page.card("K4")
+    assert k4.related_button.text() == "Related fine-tuning (4 settings) is on Advanced ->"
+    state.set_config("assignment", "outside_best_hit_floor", False)
+    k4.refresh()
+    assert "4 settings, 1 changed" in k4.related_button.text()
+    jumps = []
+    k4.jump_requested.connect(jumps.append)
+    k4.related_button.click()
+    assert jumps == ["advanced"]
 
 
 def test_key_page_config_option_k3_and_k4_floor():
     page = KeyDecisionsPage()
     state = WizardState(workflow="batch")
     page.set_state(state)
-    commit(page.card("K3").row_for("config.damage.ancient_damage_threshold"), "0.005")
-    assert state.config_overrides["damage"]["ancient_damage_threshold"] == 0.005
-    floor = page.card("K4").row_for("config.assignment.outside_best_hit_floor")
-    floor.editor().setChecked(False)
-    assert state.config_overrides["assignment"]["outside_best_hit_floor"] is False
+    # these two moved to Advanced; the key page no longer edits them but Reset all still puts them back
+    assert page.card("K3").row_for("config.damage.ancient_damage_threshold") is None
+    assert page.card("K4").row_for("config.assignment.outside_best_hit_floor") is None
+    state.set_config("damage", "ancient_damage_threshold", 0.005)
+    state.set_config("assignment", "outside_best_hit_floor", False)
+    page.set_state(state)
+    answer(page, yes=True)
+    assert page.keep_all_recommended() is True
+    assert not state.config_overrides
 
 
 def test_key_page_changing_the_mode_redraws_the_other_cards():
@@ -153,7 +213,7 @@ def test_key_page_changing_the_mode_redraws_the_other_cards():
     mode = page.card("K9").row_for("mode").editor()
     mode.setCurrentIndex(mode.findData("fungi-its"))
     assert page.card("K2").row_for("min-kraken-unique-kmers").default_label.text() == before   # not mode dependent
-    assert page.card("K9").current_label.text() == "Current: Community profile fungi-its"
+    assert page.card("K9").recommended_pill.text() == "Changed (recommended: auto)"
 
 
 def test_key_page_keep_all_recommended_lists_then_resets():
@@ -185,9 +245,9 @@ def test_key_page_links_jump_to_the_other_pages(tmp_path):
         assert win.jump_to(KEY_TO_ID["key-decisions"])
         page = win.pages[KEY_TO_ID["key-decisions"]]
         assert win.currentId() == KEY_TO_ID["key-decisions"]
-        for decision, target in (("K5", "plausibility"), ("K6", "samples"), ("K7", "samples"), ("K10", "compute"), ("K2", "databases")):
+        for decision, target in (("K5", "plausibility"), ("K6", "samples"), ("K7", "samples"), ("K10", "compute")):
             assert win.jump_to(KEY_TO_ID["key-decisions"])
-            page.card(decision).link_button.click()
+            page.checklist_row(decision)["link"].click()
             assert win.currentId() == KEY_TO_ID[target], decision
     finally:
         win.close_forced()
@@ -199,8 +259,8 @@ def test_key_page_sheet_facts_reach_the_cards(tmp_path):
     state.options["metadata"] = sheet_file(tmp_path)
     page.set_state(state)
     settle()
-    assert page.card("K6").link_summary.text() == "Current: 1 of 3 libraries is marked as controls"
-    assert page.card("K7").link_summary.text() == "Current: 1 of 3 libraries has no UDG treatment"
+    assert page.checklist_row("K6")["current"].text() == "1 of 3 libraries is marked as controls"
+    assert page.checklist_row("K7")["current"].text() == "1 of 3 libraries has no UDG treatment"
 
 
 def test_key_page_rebuilds_for_another_workflow_and_shows_the_report():
@@ -212,7 +272,7 @@ def test_key_page_rebuilds_for_another_workflow_and_shows_the_report():
     assert "careful" in page.card("K1").row_for("ref-mode").message_label.text()
     state.workflow = "classify"
     page.set_state(state)
-    assert [c.decision.id for c in page.cards()] == ["K%d" % i for i in range(1, 11)]
+    assert [c.decision.id for c in page.cards()] == ["K1", "K3", "K8", "K2", "K4", "K9"]
     assert page.card("K8").row_for("shared-db") is None                 # not an option of classify
     assert page.focus_field("ref-mode") in (True, False)
 
@@ -294,6 +354,29 @@ def test_advanced_text_filter_opens_sections_and_touches_only_matching_rows():
     assert not page.sections()[opened[0].section_id].is_expanded()      # the forced opening is not remembered
 
 
+def test_advanced_toolbar_is_segmented_show_buttons_on_one_line():
+    page = AdvancedPage()
+    page.resize(1000, 700)
+    page.show()
+    page.set_state(WizardState(workflow="batch"))
+    assert [b.text() for b in (page.show_common, page.show_all, page.changed_only)] == ["Commonly changed", "All", "Changed only"]
+    assert page.show_common.isChecked() and page.shown_level() == "common"
+    page.show_all.setChecked(True)
+    assert page.shown_level() == "expert" and not page.show_common.isChecked()
+    page.show_common.setChecked(True)
+    page.set_level("advanced")                          # the old three levels map onto the two buttons
+    assert page.show_all.isChecked()
+    assert not hasattr(page, "level_combo")
+    # W141: filter + the three buttons share the first line; preset, Apply and Reset all the second (nothing is cut off)
+    first = {w.mapTo(page, w.rect().center()).y() // 10 for w in (page.filter_edit, page.show_common, page.show_all, page.changed_only)}
+    second = {w.mapTo(page, w.rect().center()).y() // 10 for w in (page.preset_combo, page.apply_button, page.reset_button)}
+    assert len(first) == 1 and len(second) == 1 and first != second
+    # the section header carries the number of settings and the changed count
+    section = next(iter(page.sections().values()))
+    assert section.count_label.text().startswith("%d setting" % section.allowed_count())
+    page.close()
+
+
 def test_advanced_changed_only_shows_just_the_changed_rows():
     page = AdvancedPage()
     state = WizardState(workflow="batch")
@@ -304,8 +387,10 @@ def test_advanced_changed_only_shows_just_the_changed_rows():
     visible = [row.option_id for s in page.sections().values() for row in s.rows() if not row.isHidden()]
     assert visible == [rec.id]
     assert page.count_label.text() == rows.changed_line(state)
-    assert page.sections()[rec.group].count_label.text() == "(1 changed)"
-    page.changed_only.setChecked(False)
+    assert page.sections()[rec.group].count_label.text().endswith("· 1 changed")
+    assert "changed setting" in page.shown_label.text()
+    page.show_common.setChecked(True)
+    assert not page.changed_only.isChecked()
 
 
 def test_advanced_row_edit_updates_counts_state_and_window():
@@ -321,7 +406,7 @@ def test_advanced_row_edit_updates_counts_state_and_window():
     commit(row, str((rows.get_value(state, rec) or 0) + 9))
     assert state.options[rec.id] == (rows.get_value(WizardState(workflow="batch"), rec) or 0) + 9
     assert seen == ["advanced"] and page.count_label.text().startswith("1 of ")
-    assert section.count_label.text() == "(1 changed)"
+    assert section.count_label.text().endswith("· 1 changed")
     row.reset_button.click()
     assert rec.id not in state.options and page.count_label.text().startswith("0 of ")
 

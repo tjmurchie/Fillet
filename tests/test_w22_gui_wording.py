@@ -132,7 +132,12 @@ class TestGlyphs:
         from fillet.gui.main_window import ColorLegendPanel
         from fillet.gui.tree_graphics import TaxonGraphicsTree
         from fillet.evidence_tier import BADGES
-        assert dict(BADGES) == TIER_GLYPHS
+        # BADGES is the stored data column (legacy characters, outputs byte-identical); display glyphs are the
+        # MetaMerge shape set from tier_symbols, keyed by the same tier numbers
+        from fillet.tier_symbols import TEXT_GLYPHS
+        assert set(BADGES) == set(TIER_GLYPHS)
+        assert dict(TIER_GLYPHS) == TEXT_GLYPHS
+        assert BADGES[1] == "★"   # the data column is unchanged
         for t, shape, _c, label in ColorLegendPanel._AUTH_TIERS:
             assert shape == TIER_GLYPHS[t]
             assert label == TaxonGraphicsTree._TIER_LABELS[t]

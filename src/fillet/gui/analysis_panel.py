@@ -23,6 +23,8 @@ from qtpy.QtWidgets import (
 from qtpy.QtCore import Qt, QSize, Signal
 from qtpy.QtGui import QColor, QPixmap, QIcon
 
+from .. import tier_overlay as _to
+
 def _color_swatch_icon(color: QColor, size: int = 12) -> QIcon:
     """Return a solid-color square QIcon for use in list items."""
     pm = QPixmap(size, size)
@@ -39,17 +41,17 @@ _CHARTS: List[Tuple[str, str, str]] = [
     ("Bar Chart",           "Composition",  "Read counts per taxon for selected taxa"),
     ("Pie Chart",           "Composition",  "Proportional composition for a chosen sample"),
     ("Rank Abundance",      "Composition",  "Log-rank vs log-reads (Whittaker dominance plot)"),
-    ("PCoA",                "Ordination",   "Principal Coordinates Analysis (Bray-Curtis / Jaccard)"),
-    ("PCA",                 "Ordination",   "Principal Component Analysis of taxa × samples matrix"),
-    ("Alpha Diversity",     "Diversity",    "Shannon H′, Simpson 1-D, Chao1, Observed richness per sample"),
-    ("Rarefaction Curves",  "Diversity",    "Subsampled species richness vs sequencing depth"),
-    ("Sample Correlation",  "Correlation",  "Pearson/Spearman pairwise heatmap between samples"),
+    ("PCoA",                "Ordination (exploratory)",   "Principal Coordinates Analysis (Bray-Curtis / Jaccard) of raw read counts; not for inference"),
+    ("PCA",                 "Ordination (exploratory)",   "Principal Component Analysis of the taxa × samples read-count matrix; not for inference"),
+    ("Alpha Diversity",     "Diversity (exploratory)",    "Shannon H′, Simpson 1-D, observed richness per sample (raw read counts; not for inference)"),
+    ("Rarefaction Curves",  "Diversity (exploratory)",    "Expected richness vs sequencing depth (analytic rarefaction of raw read counts)"),
+    ("Sample Correlation",  "Correlation (exploratory)",  "Pearson/Spearman pairwise heatmap between samples (raw read counts)"),
     ("Scatter Plot",        "Correlation",  "Any two metrics (X vs Y) across selected taxa"),
     ("Box / Violin",        "Distribution", "Distribution of a metric across taxa, grouped by sample"),
-    ("Damage vs Reads",     "aDNA",         "Reads (X) vs CT-damage (Y) — authenticity fingerprint"),
-    ("Damage vs Breadth",   "aDNA",         "Breadth of coverage (X) vs CT-damage (Y)"),
+    ("Damage vs Reads",     "aDNA",         "Reads (X) vs mean per-read damage score (Y)"),
+    ("Damage vs Breadth",   "aDNA",         "Breadth of coverage (X) vs mean per-read damage score (Y)"),
     ("Tier Summary",        "aDNA",         "Bar chart of evidence tier counts across samples"),
-    ("Sample Damage",       "aDNA",         "Per-sample CT-damage violin/box — contamination overview"),
+    ("Sample Damage",       "aDNA",         "Per-sample damage-score violin/box"),
 ]
 _CHART_NAMES = [c[0] for c in _CHARTS]
 
@@ -146,13 +148,18 @@ _TAXA_PALETTES: Dict[str, List[str]] = {
         "#cedb9c", "#e7cb94", "#e7969c", "#de9ed6",
     ],
 }
+# W172: default colours for charts whose marks are told apart by colour (Pie slices, Stacked Bar segments) when the
+# palette is the "Tier (evidence)" sentinel: 20 distinct colours (the tier stays visible as the symbol in the label).
+_CATEGORICAL_DEFAULT = _TAXA_PALETTES["20-Color: HighD Qualitative"]
+_CATEGORICAL_CHARTS = frozenset({"Pie Chart", "Stacked Bar"})
 _DAMAGE_CMAP_COLORS = [
     "#eeeeee", "#fff7bc", "#fec44f", "#fe9929", "#cc4c02", "#662506",
 ]
 
 # Evidence tier shapes & colors (c6: T1 = every assessable evidence line met ... T5 none met, T6 = flagged; an old
 # tier 0 is shown as T6, see _node_tier)
-_TIER_SHAPES = {1: "★", 2: "●", 3: "◆", 4: "▲", 5: "○", 6: "✕"}
+from ..tier_symbols import TEXT_GLYPHS as _TIER_TEXT_GLYPHS   # MetaMerge shape set: hexagon, pentagon, square, diamond, triangle, X
+_TIER_SHAPES = {t: _TIER_TEXT_GLYPHS[t] for t in (1, 2, 3, 4, 5, 6)}
 _TIER_COLORS = {
     1: "#50b840", 2: "#3498e0", 3: "#c8a010",
     4: "#e08028", 5: "#7890a0", 6: "#e03838",
@@ -209,7 +216,7 @@ def community_analysis_enabled() -> bool:
 
 
 def _walk_tree(node: dict, out: list, include_internal: bool = False,
-                _kingdom: Optional[str] = None) -> None:
+                _kingdom: Optional[str] = None, _anc: tuple = ()) -> None:
     """Flatten the tree into `out`, tagging each node with `_inferred_kingdom`:
     the name of the nearest ancestor (or self) whose rank is kingdom/
     superkingdom/domain (e.g. Bacteria, Archaea, Viruses, Eukaryota is too
@@ -218,23 +225,126 @@ def _walk_tree(node: dict, out: list, include_internal: bool = False,
     this correctly picks up since a deeper match overrides an inherited one).
     Not an NCBI-authoritative kingdom assignment (some lineages have no clean
     single kingdom-rank ancestor, e.g. some protist/incertae-sedis groups) --
-    good enough for a coarse UI filter, not a taxonomic claim."""
+    good enough for a coarse UI filter, not a taxonomic claim.
+
+    W172: each node is also tagged with `_ancestors` (taxids of its ancestors, root first), used to detect a
+    selection that holds an ancestor together with one of its descendants (their clade reads would be double-counted)."""
     rank = (node.get("rank") or "").lower()
     if rank in _KINGDOM_RANKS:
         _kingdom = node.get("name") or _kingdom
     node["_inferred_kingdom"] = _kingdom
+    node["_ancestors"] = _anc
     children = node.get("children") or []
     if not children:
         out.append(node)
     else:
         if include_internal:
             out.append(node)
+        child_anc = _anc + (str(node.get("taxid", "")),)
         for c in children:
-            _walk_tree(c, out, include_internal, _kingdom)
+            _walk_tree(c, out, include_internal, _kingdom, child_anc)
 
 
 def _node_reads(node: dict) -> int:
+    """Clade reads over ALL samples (node + descendants; blanks included). Only used for the taxa-list label and the
+    'hide 0 reads' filter; every chart uses :func:`_node_reads_selected` (the ticked samples only)."""
     return int((node.get("metrics") or {}).get("hard_reads") or 0)
+
+
+# W172: the two ways a node's reads can be counted.  "clade" = the node plus everything below it (what the tree shows;
+# selecting a genus or family aggregates its subtree); "direct" = only the reads LCA-assigned exactly at the node (a
+# disjoint partition of the classified reads: safe to sum, compare or use for diversity).
+READS_CLADE = "clade"
+READS_DIRECT = "direct"
+
+# Charts that treat the taxa as a partition of the reads (proportions, diversity, ordination).  If the selection holds an
+# ancestor together with one of its descendants, clade counts would count the same read twice, so these charts fall
+# back to direct counts (and say so on the figure).
+_PARTITION_CHARTS = frozenset({
+    "Stacked Bar", "Pie Chart", "Rank Abundance", "PCoA", "PCA", "Alpha Diversity", "Rarefaction Curves",
+    "Sample Correlation",
+})
+# The diversity / ordination / correlation charts: honest labelling (they share the problems that got Community mode
+# detached for 1.1.0).
+_DIVERSITY_CHARTS = frozenset({"PCoA", "PCA", "Alpha Diversity", "Rarefaction Curves", "Sample Correlation"})
+_EXPLORATORY_NOTE = ("Exploratory: raw read counts (not rarefied, no library-size correction); not for statistical "
+                     "inference.")
+
+
+class NothingToPlotError(ValueError):
+    """Raised by the export paths when the current selection leaves nothing to draw (instead of writing a blank image)."""
+
+
+def _sample_reads(sm: dict, mode: str = READS_CLADE) -> int:
+    """One sample's read count for a node under *mode* (direct falls back to the clade count for files that lack the key)."""
+    sm = sm or {}
+    if mode == READS_DIRECT:
+        v = sm.get("direct_hard_reads")
+        if v is None:
+            v = sm.get("hard_reads")
+    else:
+        v = sm.get("hard_reads")
+    return int(v or 0)
+
+
+_NO_SUFFIX_RANKS = frozenset({"", "species", "no rank", "strain", "subspecies", "clade", "virtual", "root"})
+
+
+def _node_label(node: dict) -> str:
+    """Display name: the taxon name, with the rank appended for ranks above species ("Lactobacillaceae (family)")."""
+    name = node.get("name") or str(node.get("taxid", "?"))
+    rank = (node.get("rank") or "").strip()
+    if rank.lower() in _NO_SUFFIX_RANKS:
+        return name
+    return f"{name} ({rank})"
+
+
+def _has_ancestor_overlap(nodes: List[dict]) -> bool:
+    """True when one selected node is an ancestor of another selected node."""
+    ids = {str(n.get("taxid", "")) for n in nodes}
+    for n in nodes:
+        if ids.intersection(n.get("_ancestors") or ()):
+            return True
+    return False
+
+
+def _node_reads_selected(node: dict, samples: List[str], mode: str = READS_CLADE) -> int:
+    """Reads of *node* summed over the ticked *samples* only (the same numbers the matrix charts and the R export use)."""
+    by_s = (node.get("metrics") or {}).get("by_sample") or {}
+    return sum(_sample_reads(by_s.get(sid), mode) for sid in samples)
+
+
+def _sel_weighted(node: dict, samples: List[str], mode: str, getter, fallback) -> float:
+    """Reads-weighted mean of getter(per-sample metrics) over the ticked samples that hold reads of the node.
+    No per-sample breakdown at all -> *fallback()* (the node-level value); reads in none of the ticked samples -> 0."""
+    by_s = (node.get("metrics") or {}).get("by_sample") or {}
+    if not by_s:
+        return float(fallback())
+    num = den = 0.0
+    for sid in samples:
+        sm = by_s.get(sid)
+        if not sm:
+            continue
+        w = _sample_reads(sm, mode)
+        if w <= 0:
+            continue
+        num += float(getter(sm) or 0) * w
+        den += w
+    return num / den if den > 0 else 0.0
+
+
+def _node_damage_selected(node: dict, samples: List[str], mode: str = READS_CLADE) -> float:
+    return _sel_weighted(node, samples, mode, lambda sm: sm.get("mean_damage_score"), lambda: _node_damage(node))
+
+
+def _node_breadth_selected(node: dict, samples: List[str], mode: str = READS_CLADE) -> float:
+    return _sel_weighted(node, samples, mode,
+                         lambda sm: sm.get("best_reference_breadth") or sm.get("breadth_of_coverage"),
+                         lambda: _node_breadth(node))
+
+
+def _node_posterior_selected(node: dict, samples: List[str], mode: str = READS_CLADE) -> float:
+    return _sel_weighted(node, samples, mode, _posterior_of, lambda: _node_posterior(node))
 
 
 def _node_damage(node: dict) -> float:
@@ -284,14 +394,23 @@ def _node_tier(node: dict) -> Optional[int]:
     return 6 if int(t) == 0 else int(t)
 
 
+def _posterior_of(m: dict) -> float:
+    """W172: the real key is mean_posterior (viewer_sqlite writes it; nothing ever wrote posterior_probability, which
+    made every posterior in this panel 0). posterior_probability is kept only as a legacy fallback."""
+    v = m.get("mean_posterior")
+    if v is None:
+        v = m.get("posterior_probability")
+    return float(v or 0)
+
+
 def _node_posterior(node: dict) -> float:
-    return float((node.get("metrics") or {}).get("posterior_probability") or 0)
+    return _posterior_of(node.get("metrics") or {})
 
 
-def _node_by_sample(node: dict, samples: List[str]) -> Dict[str, int]:
+def _node_by_sample(node: dict, samples: List[str], mode: str = READS_CLADE) -> Dict[str, int]:
     m = node.get("metrics") or {}
     by_s = m.get("by_sample") or {}
-    return {sid: int((by_s.get(sid) or {}).get("hard_reads") or 0) for sid in samples}
+    return {sid: _sample_reads(by_s.get(sid), mode) for sid in samples}
 
 
 def _node_damage_by_sample(node: dict, samples: List[str]) -> Dict[str, float]:
@@ -322,12 +441,12 @@ def _drop_virtual_nodes(nodes: List[dict]) -> List[dict]:
     return [n for n in nodes if not n.get("is_virtual_node")]
 
 
-def _build_matrix(nodes: List[dict], samples: List[str]):
+def _build_matrix(nodes: List[dict], samples: List[str], mode: str = READS_CLADE):
     import numpy as np
-    names = [n.get("name") or str(n.get("taxid", "?")) for n in nodes]
+    names = [_node_label(n) for n in nodes]
     mat = np.zeros((len(nodes), len(samples)), dtype=np.int64)
     for i, node in enumerate(nodes):
-        by_s = _node_by_sample(node, samples)
+        by_s = _node_by_sample(node, samples, mode)
         for j, sid in enumerate(samples):
             mat[i, j] = by_s.get(sid, 0)
     return names, mat
@@ -377,15 +496,21 @@ def _pcoa(D):
 
 
 def _shannon(col):
+    """Shannon H'. NaN (undefined) for a sample with no reads."""
     import numpy as np
     p = col[col > 0]
+    if p.size == 0:
+        return float("nan")
     p = p / p.sum()
     return float(-np.sum(p * np.log(p)))
 
 
 def _simpson(col):
+    """Simpson 1-D. NaN (undefined) for a sample with no reads -- it used to return 1.0, the MAXIMUM diversity."""
     import numpy as np
     p = col[col > 0]
+    if p.size == 0:
+        return float("nan")
     p = p / p.sum()
     return float(1 - np.sum(p ** 2))
 
@@ -400,6 +525,38 @@ def _chao1(col):
     elif singletons > 0:
         return float(s_obs + singletons * (singletons - 1) / 2)
     return float(s_obs)
+
+
+def _rarefaction_expected(col, steps: int = 20):
+    """Expected richness at ``steps + 1`` evenly spaced depths: Hurlbert's analytic expectation
+    ``E[S_n] = sum_i (1 - C(N - N_i, n) / C(N, n))`` (the exact limit of averaging infinitely many random subsamples),
+    computed with lgamma over the DISTINCT read counts.  Deterministic, monotone, and O(distinct counts x steps) -- no
+    per-read pool, so it is instant even for tens of millions of reads (the old code built a Python list of every read,
+    redrew 20 random subsamples per sample on the GUI thread and gave a seed-dependent, non-monotone curve).
+    Returns (depths, richness)."""
+    from collections import Counter
+    counts = [int(c) for c in col if c > 0]
+    total = sum(counts)
+    if total == 0:
+        return [0], [0.0]
+    depths = list(dict.fromkeys(int(i * total // steps) for i in range(steps + 1)))
+    by_count = Counter(counts)
+    lg_total = math.lgamma(total + 1)
+    richness: List[float] = []
+    for d in depths:
+        if d <= 0:
+            richness.append(0.0)
+            continue
+        lg_nd = math.lgamma(total - d + 1)
+        s = 0.0
+        for c, k in by_count.items():
+            if total - c >= d:
+                s += k * (1.0 - math.exp(math.lgamma(total - c + 1) + lg_nd
+                                         - math.lgamma(total - c - d + 1) - lg_total))
+            else:
+                s += k
+        richness.append(s)
+    return depths, richness
 
 
 def _rarefaction_once(col, steps: int = 20, rng=None):
@@ -455,26 +612,41 @@ def _r_named_color_vec(d: Dict[int, str]) -> str:
 # a different sample subset than reads_total was aggregated over.
 _R_METRIC_COL_MAP: Dict[str, str] = {
     "reads": "reads_total_calc", "damage": "damage", "breadth": "breadth",
-    "posterior": "posterior", "tier": "tier",
+    "posterior": "mean_posterior", "tier": "tier",
 }
 
 
+def _node_breadth_by_sample(node: dict, samples: List[str]) -> Dict[str, float]:
+    """Per-sample best-reference breadth (the Box/Violin 'breadth' metric needs each sample's OWN value)."""
+    by_s = (node.get("metrics") or {}).get("by_sample") or {}
+    out = {}
+    for sid in samples:
+        sm = by_s.get(sid) or {}
+        out[sid] = float(sm.get("best_reference_breadth") or sm.get("breadth_of_coverage") or 0)
+    return out
+
+
 def _build_export_rows(nodes: List[dict], samples: List[str],
-                       color_fn=None) -> Tuple[List[str], List[list]]:
+                       color_fn=None, mode: str = READS_CLADE) -> Tuple[List[str], List[list]]:
     """Shared by _export_csv() and _export_reproducible() -- one row per
-    active node: taxon-level aggregates plus per-sample reads_<sid> AND
-    dmg_<sid> columns (the latter needed for the "Sample Damage" chart's R
-    export to use each sample's OWN damage distribution rather than the
-    taxon-level aggregate).
+    active node: taxon-level aggregates plus per-sample reads_<sid>,
+    dmg_<sid> and brd_<sid> columns (the latter two needed for the
+    "Sample Damage" and Box/Violin charts' R export to use each sample's OWN
+    values rather than the taxon-level aggregate).
+
+    W172: every number is computed over the TICKED samples only and with the same reads *mode* the charts use, so the
+    CSV / R script equal what is on screen: reads_total = the sum of the reads_<sid> columns; damage / breadth /
+    mean_posterior are reads-weighted over the ticked samples that hold reads of the taxon.
 
     Virtual nodes are omitted: they have no per-sample breakdown, so their
     reads_<sid> columns would all be 0 next to a non-zero reads_total."""
     nodes = _drop_virtual_nodes(nodes)
-    _, mat = _build_matrix(nodes, samples)
+    _, mat = _build_matrix(nodes, samples, mode)
     header = (
-        ["taxon", "taxid", "rank", "tier", "damage", "breadth", "posterior", "reads_total"]
+        ["taxon", "taxid", "rank", "tier", "damage", "breadth", "mean_posterior", "reads_total"]
         + [f"reads_{sid}" for sid in samples]
         + [f"dmg_{sid}" for sid in samples]
+        + [f"brd_{sid}" for sid in samples]
     )
     if color_fn is not None:
         header = header + ["taxon_color"]   # W34: the colour the viewer draws this taxon in
@@ -482,11 +654,14 @@ def _build_export_rows(nodes: List[dict], samples: List[str],
     for i, n in enumerate(nodes):
         t = _node_tier(n)
         dmg_by_sample = _node_damage_by_sample(n, samples)
+        brd_by_sample = _node_breadth_by_sample(n, samples)
         row = [
-            n.get("name", ""), n.get("taxid", ""), n.get("rank", ""),
-            t if t is not None else "", _node_damage(n), _node_breadth(n),
-            _node_posterior(n), _node_reads(n),
-        ] + list(mat[i]) + [dmg_by_sample.get(sid, 0.0) for sid in samples]
+            _node_label(n), n.get("taxid", ""), n.get("rank", ""),
+            t if t is not None else "", _node_damage_selected(n, samples, mode),
+            _node_breadth_selected(n, samples, mode),
+            _node_posterior_selected(n, samples, mode), int(mat[i].sum()),
+        ] + list(mat[i]) + [dmg_by_sample.get(sid, 0.0) for sid in samples] \
+          + [brd_by_sample.get(sid, 0.0) for sid in samples]
         if color_fn is not None:
             row.append(color_fn(n, i))
         rows.append(row)
@@ -558,6 +733,9 @@ taxon_cols <- taxon_cols[!duplicated(names(taxon_cols))]
 dmg_cols <- paste0("dmg_", samples)
 dmg_mat <- as.matrix(df[, dmg_cols, drop = FALSE])
 mode(dmg_mat) <- "numeric"
+brd_cols <- paste0("brd_", samples)
+brd_mat <- as.matrix(df[, brd_cols, drop = FALSE])
+mode(brd_mat) <- "numeric"
 
 '''
 
@@ -737,7 +915,7 @@ p <- ggplot(pie_df, aes(x = "", y = value, fill = taxon)) +
             colour = "#1a1a1a") +
   scale_fill_manual(values = pie_cols, breaks = levels(pie_df$taxon), name = NULL) +
   coord_polar(theta = "y") +
-  labs(title = if (pie_col == "reads_total_calc") "Composition (all samples merged)" else paste0("Composition — ", sub("^reads_", "", pie_col)),
+  labs(title = if (pie_col == "reads_total_calc") "Composition (ticked samples merged)" else paste0("Composition — ", sub("^reads_", "", pie_col)),
        fill = NULL, x = NULL, y = NULL) +
   fillet_theme() + theme(axis.text = element_blank(), panel.grid = element_blank())
 ''',
@@ -787,7 +965,8 @@ p <- ggplot(coords, aes(x = PC1, y = PC2, color = sample, label = sample)) +
   scale_color_manual(values = sample_colors) +
   labs(title = paste0("PCoA — ", ifelse(dist_method == "jaccard", "Jaccard", "Bray-Curtis")),
        x = sprintf("PC1 (%.1f%%)", var_exp[1]),
-       y = sprintf("PC2 (%.1f%%)", if (length(var_exp) > 1) var_exp[2] else 0)) +
+       y = sprintf("PC2 (%.1f%%)", if (length(var_exp) > 1) var_exp[2] else 0),
+       caption = "Exploratory: raw read counts (not rarefied, no library-size correction); not for statistical inference.") +
   fillet_theme()
 ''',
     "PCA": '''\
@@ -812,13 +991,14 @@ p <- ggplot(scores, aes(x = PC1, y = PC2, color = sample, label = sample)) +
   scale_color_manual(values = sample_colors) +
   labs(title = "PCA — taxa × samples matrix",
        x = sprintf("PC1 (%.1f%%)", var_exp[1]),
-       y = sprintf("PC2 (%.1f%%)", if (length(var_exp) > 1) var_exp[2] else 0)) +
+       y = sprintf("PC2 (%.1f%%)", if (length(var_exp) > 1) var_exp[2] else 0),
+       caption = "Exploratory: raw read counts (not rarefied, no library-size correction); not for statistical inference.") +
   fillet_theme()
 ''',
     "Alpha Diversity": '''\
 metric_name <- __ALPHA_METRIC__
-shannon <- function(col) { p <- col[col > 0]; p <- p / sum(p); -sum(p * log(p)) }
-simpson <- function(col) { p <- col[col > 0]; p <- p / sum(p); 1 - sum(p^2) }
+shannon <- function(col) { p <- col[col > 0]; if (length(p) == 0) return(NA_real_); p <- p / sum(p); -sum(p * log(p)) }
+simpson <- function(col) { p <- col[col > 0]; if (length(p) == 0) return(NA_real_); p <- p / sum(p); 1 - sum(p^2) }
 chao1 <- function(col) {
   col <- col[col > 0]
   s_obs <- length(col)
@@ -832,25 +1012,30 @@ metric_fn <- switch(metric_name,
   "Observed" = function(col) sum(col > 0), shannon)
 values <- apply(mat, 2, metric_fn)
 div_df <- data.frame(sample = factor(samples, levels = samples), value = values)
+div_df$label <- ifelse(is.na(div_df$value), "no reads", sprintf("%.2f", div_df$value))
 p <- ggplot(div_df, aes(x = sample, y = value, fill = sample)) +
-  geom_col(show.legend = FALSE) +
-  geom_text(aes(label = sprintf("%.2f", value)), vjust = -0.3, size = 3, colour = ink) +
+  geom_col(show.legend = FALSE, na.rm = TRUE) +
+  geom_text(aes(label = label), vjust = -0.3, size = 3, colour = ink, na.rm = TRUE) +
   scale_fill_manual(values = sample_colors) +
-  labs(title = paste0("Alpha diversity — ", metric_name), x = NULL, y = metric_name) +
+  labs(title = paste0("Alpha diversity — ", metric_name), x = NULL, y = metric_name,
+       caption = "Exploratory: raw read counts (not rarefied, no library-size correction); not for statistical inference.") +
   fillet_theme() +
   theme(axis.text.x = element_text(angle = 30, hjust = 1))
 ''',
     "Rarefaction Curves": '''\
-set.seed(42)
+# Expected richness (Hurlbert's analytic expectation of random subsampling): deterministic, no seed.
 rarefy_curve <- function(col, steps = 20) {
-  total <- sum(col)
+  cnt <- col[col > 0]
+  total <- sum(cnt)
   if (total == 0) return(data.frame(depth = 0, richness = 0))
-  depths <- unique(as.integer(floor(seq(0, total, length.out = steps + 1))))
-  pool <- rep(seq_along(col), times = col)
+  depths <- ((0:steps) * total) %/% steps
+  depths <- unique(depths)
   richness <- sapply(depths, function(d) {
-    if (d == 0) return(0)
-    sub <- sample(pool, size = min(d, length(pool)), replace = FALSE)
-    length(unique(sub))
+    if (d <= 0) return(0)
+    ok <- (total - cnt) >= d
+    r <- rep(1, length(cnt))
+    r[ok] <- 1 - exp(lgamma(total - cnt[ok] + 1) + lgamma(total - d + 1) - lgamma(total - cnt[ok] - d + 1) - lgamma(total + 1))
+    sum(r)
   })
   data.frame(depth = depths, richness = richness)
 }
@@ -860,7 +1045,8 @@ curves <- do.call(rbind, lapply(seq_along(samples), function(j) {
 p <- ggplot(curves, aes(x = depth, y = richness, color = sample)) +
   geom_line() + geom_point(size = 1) +
   scale_color_manual(values = sample_colors) +
-  labs(title = "Rarefaction curves", x = "Sequencing depth (reads)", y = "Observed richness") +
+  labs(title = "Rarefaction curves", x = "Sequencing depth (reads)", y = "Expected taxa (analytic)",
+       caption = "Exploratory: raw read counts (not rarefied, no library-size correction); not for statistical inference.") +
   fillet_theme()
 ''',
     "Sample Correlation": '''\
@@ -875,7 +1061,8 @@ p <- ggplot(long, aes(x = sample_x, y = sample_y, fill = r)) +
   geom_text(aes(label = sprintf("%.2f", r)), size = 3) +
   scale_fill_gradient2(low = "#e03838", mid = "#1c2536", high = "#50b840",
                        midpoint = 0, limits = c(-1, 1), name = "r") +
-  labs(title = paste0(tools::toTitleCase(method), " correlation — samples"), x = NULL, y = NULL) +
+  labs(title = paste0(tools::toTitleCase(method), " correlation — samples"), x = NULL, y = NULL,
+       caption = "Exploratory: raw read counts (not rarefied, no library-size correction); not for statistical inference.") +
   fillet_theme() +
   theme(axis.text.x = element_text(angle = 35, hjust = 1))
 ''',
@@ -883,6 +1070,7 @@ p <- ggplot(long, aes(x = sample_x, y = sample_y, fill = r)) +
 x_col <- __X_COL__
 y_col <- __Y_COL__
 df$reads_total_calc <- rowSums(mat)
+df <- df[df$reads_total_calc > 0, , drop = FALSE]     # taxa with no reads in the ticked samples are not plotted
 p <- ggplot(df, aes(x = .data[[x_col]], y = .data[[y_col]], color = tier_color, label = taxon)) +
   geom_point(size = 3, alpha = 0.8) +
   scale_color_identity() +
@@ -901,10 +1089,13 @@ if (metric == "reads") {
     data.frame(sample = samples[j], value = vals)
   }))
 } else {
-  vals_all <- df[[metric]]
-  vals_all <- vals_all[vals_all > 0]
-  if (length(vals_all) == 0) vals_all <- 0
-  long <- do.call(rbind, lapply(samples, function(s) data.frame(sample = s, value = vals_all)))
+  # damage / breadth: each sample's OWN value, for the taxa that have reads in that sample (a 0 is data)
+  src <- if (metric == "damage") dmg_mat else brd_mat
+  long <- do.call(rbind, lapply(seq_along(samples), function(j) {
+    vals <- src[mat[, j] > 0, j]
+    if (length(vals) == 0) return(NULL)
+    data.frame(sample = samples[j], value = vals)
+  }))
 }
 long$sample <- factor(long$sample, levels = samples)
 p <- ggplot(long, aes(x = sample, y = value, fill = sample))
@@ -919,22 +1110,26 @@ p <- p + scale_fill_manual(values = sample_colors) +
 ''',
     "Damage vs Reads": '''\
 df$reads_total_calc <- rowSums(mat)
+df <- df[df$reads_total_calc > 0, , drop = FALSE]
 p <- ggplot(df, aes(x = reads_total_calc, y = damage, color = tier_color, label = taxon)) +
   geom_point(size = 3, alpha = 0.8) +
   scale_color_identity() +
   scale_x_continuous(trans = scales::pseudo_log_trans(base = 10)) +
-  geom_hline(yintercept = 0.05, linetype = "dashed", color = "#c8a010") +
-  geom_hline(yintercept = 0.15, linetype = "dashed", color = "#50b840") +
-  labs(title = "Damage vs reads — authenticity fingerprint", x = "Reads (symlog)", y = "CT-damage score") +
+  geom_hline(yintercept = median(df$damage), linetype = "dashed", color = "#7890a0") +
+  labs(title = "Damage vs reads — authenticity fingerprint", x = "Reads (symlog)",
+       y = "Mean per-read damage score (diluted)",
+       subtitle = sprintf("dashed line = median of the plotted taxa (%.3f); no fixed value separates genuine from modern DNA", median(df$damage))) +
   fillet_theme()
 ''',
     "Damage vs Breadth": '''\
 df$reads_total_calc <- rowSums(mat)
+df <- df[df$reads_total_calc > 0, , drop = FALSE]
 p <- ggplot(df, aes(x = breadth, y = damage, color = tier_color, size = reads_total_calc, label = taxon)) +
   geom_point(alpha = 0.8) +
   scale_color_identity() +
   scale_size_continuous(range = c(2, 10), name = "Reads") +
-  labs(title = "Damage vs breadth of coverage", x = "Breadth of coverage", y = "CT-damage score") +
+  labs(title = "Damage vs breadth of coverage", x = "Breadth of coverage (best reference)",
+       y = "Mean per-read damage score (diluted)") +
   fillet_theme()
 ''',
     "Tier Summary": '''\
@@ -957,7 +1152,8 @@ if (stacked && length(samples) > 1) {
     labs(title = "Evidence tier counts per sample", x = NULL, y = "Number of taxa") +
     fillet_theme() + theme(axis.text.x = element_text(angle = 30, hjust = 1))
 } else {
-  counts <- sapply(tier_levels, function(t) sum(as.character(df$tier) == t, na.rm = TRUE))
+  has_reads <- rowSums(mat) > 0
+  counts <- sapply(tier_levels, function(t) sum(as.character(df$tier) == t & has_reads, na.rm = TRUE))
   tsum <- data.frame(tier = factor(tier_levels, levels = tier_levels), count = counts)
   p <- ggplot(tsum, aes(x = tier, y = count, fill = tier)) +
     geom_col(show.legend = FALSE) +
@@ -969,8 +1165,8 @@ if (stacked && length(samples) > 1) {
     "Sample Damage": '''\
 plot_type <- __SDMG_TYPE__
 long <- do.call(rbind, lapply(seq_along(samples), function(j) {
-  vals <- dmg_mat[, j]; vals <- vals[vals > 0]
-  if (length(vals) == 0) vals <- 0
+  vals <- dmg_mat[mat[, j] > 0, j]      # taxa with reads in this sample; a 0 is data
+  if (length(vals) == 0) return(NULL)
   data.frame(sample = samples[j], value = vals)
 }))
 long$sample <- factor(long$sample, levels = samples)
@@ -981,8 +1177,9 @@ if (plot_type == "Violin") {
   p <- p + geom_boxplot(show.legend = FALSE)
 }
 p <- p + scale_fill_manual(values = sample_colors) +
-  geom_hline(yintercept = 0.05, linetype = "dashed", color = "#c8a010") +
-  labs(title = "Per-sample CT-damage distribution", x = NULL, y = "CT-damage score") +
+  geom_hline(yintercept = median(long$value), linetype = "dashed", color = "#7890a0") +
+  labs(title = "Per-sample damage-score distribution", x = NULL, y = "Mean per-read damage score (diluted)",
+       subtitle = sprintf("dashed line = median over all plotted taxa (%.3f)", median(long$value))) +
   fillet_theme() + theme(axis.text.x = element_text(angle = 30, hjust = 1))
 ''',
 }
@@ -1348,6 +1545,10 @@ class _TaxaSelector(QWidget):
     # ── Data management ───────────────────────────────────────────────────────
 
     def populate(self, nodes: List[dict]) -> None:
+        # W172: the five virtual "Unclassified & Excluded" rows (No alignments, EM demoted, LCA too broad, Rank-capped,
+        # Contaminants) are read fates, not taxa: never listed, never ticked by "All", never plotted.  (The Read Fate
+        # tab shows them.)
+        nodes = _drop_virtual_nodes(nodes)
         self._original_order = list(nodes)
         self._populate_list(nodes, None)
 
@@ -1365,9 +1566,9 @@ class _TaxaSelector(QWidget):
 
             color_hex = _TIER_COLORS.get(tier, "#7890a0") if tier is not None else "#7890a0"
 
-            # Format: "Name  1,234r  d=0.08  p=0.92"
+            # Format: "Name (rank)  1,234r  d=0.08  p=0.92"  (reads = clade reads over all samples)
             reads_s = f"{reads:,}" if reads else "0"
-            label = f"{name[:28]}  {reads_s}r"
+            label = f"{_node_label(node)[:40]}  {reads_s}r"
             if damage > 0:
                 label += f"  d={damage:.2f}"
             if posterior > 0:
@@ -1483,6 +1684,7 @@ class _SampleSelector(QWidget):
         super().__init__(parent)
         self._original_order: List[str] = []
         self._colors: Dict[str, QColor] = {}
+        self._blanks: set = set()
         self._build_ui()
 
     def _build_ui(self) -> None:
@@ -1553,12 +1755,19 @@ class _SampleSelector(QWidget):
         samples: List[str],
         colors: Dict[str, QColor],
         active_samples: Optional[List[str]] = None,
+        blanks: Optional[set] = None,
     ) -> None:
+        """*blanks*: the negative-control / blank samples. They carry a "[blank]" badge and start UNTICKED (so a
+        blank-heavy contaminant cannot lead a composition chart); tick them to include them. If every sample is a
+        blank they all start ticked (nothing else to plot)."""
         first_time = not self._original_order
         self._original_order = list(samples)
         self._colors = dict(colors)
+        self._blanks = {str(b) for b in (blanks or ())} & set(samples)
         if active_samples is not None:
             keep = set(active_samples)
+            if keep - self._blanks:
+                keep -= self._blanks
         elif not first_time:
             keep = self._checked_set()
         else:
@@ -1568,13 +1777,22 @@ class _SampleSelector(QWidget):
     def _populate_list(self, samples: List[str], checked_set: Optional[set]) -> None:
         self._list.blockSignals(True)
         self._list.clear()
+        blanks = getattr(self, "_blanks", set())
+        all_blank = bool(samples) and all(s in blanks for s in samples)
         for sid in samples:
             c = self._colors.get(sid, QColor("#3498e0"))
-            item = QListWidgetItem(sid)
+            item = QListWidgetItem(f"{sid}  [blank]" if sid in blanks else sid)
             item.setData(Qt.UserRole, sid)
+            if sid in blanks:
+                item.setToolTip("Negative control / blank sample: unticked by default so its reads are not counted "
+                                "as sample content. Tick it to include it.")
             item.setIcon(_color_swatch_icon(c))
             item.setFlags(item.flags() | Qt.ItemIsUserCheckable | Qt.ItemIsDragEnabled)
-            check = Qt.Checked if (checked_set is None or sid in checked_set) else Qt.Unchecked
+            if checked_set is None:
+                on = (sid not in blanks) or all_blank
+            else:
+                on = sid in checked_set
+            check = Qt.Checked if on else Qt.Unchecked
             item.setCheckState(check)
             self._list.addItem(item)
         self._list.blockSignals(False)
@@ -1635,6 +1853,16 @@ class AnalysisPanel(QWidget):
         self._global_fig_h: float = 5.0
         self._pub_mode: bool = False   # True while rendering a throw-away export figure
         self._export_theme_active: Optional[str] = None   # 'light'/'dark' while a throw-away export renders
+        # Tier-symbol overlay on the charts (default OFF; settings keys analysis/tier_overlay/*)
+        self._overlay_settings = None          # QSettings-like; None = QSettings("TackleBox", "Fillet") on first use
+        self._overlay_opts = self._load_overlay_options()
+        # W172: how reads are counted. _reads_pref is the user's choice (global bar); _reads_mode is the EFFECTIVE mode
+        # of the chart being drawn/exported (a partition chart falls back to direct when the selection holds an ancestor
+        # together with a descendant). _chart_notes: one-line notes drawn under the figure.
+        self._reads_pref: str = READS_CLADE
+        self._reads_mode: str = READS_CLADE
+        self._chart_notes: List[str] = []
+        self._blank_samples: set = set()
         self._build_ui()
 
     # ── Public API ────────────────────────────────────────────────────────────
@@ -1651,9 +1879,13 @@ class AnalysisPanel(QWidget):
         self._sample_colors = dict(sample_colors)
         self._all_nodes = []
         if tree_data:
-            _walk_tree(tree_data, self._all_nodes, include_internal=False)
+            # W172: ALL ranks (leaves AND internal genus / family / ... nodes): reads LCA-assigned at a higher rank are
+            # real classified reads (40% of NZsub's), and a tree selection of an internal node must plot something.
+            _walk_tree(tree_data, self._all_nodes, include_internal=True)
+        self._blank_samples = self._find_blank_samples(self._all_nodes, self._all_samples)
         self._taxa_sel.populate(self._all_nodes)
-        self._sample_sel.populate(self._all_samples, self._sample_colors, active_samples=active_samples)
+        self._sample_sel.populate(self._all_samples, self._sample_colors, active_samples=active_samples,
+                                  blanks=self._blank_samples)
         self._rebuild_pie_sample_combo()
         # Re-apply active palette after populate (populate always uses tier colors).
         if self._active_palette != "Tier (evidence)" or self._taxa_colors:
@@ -1675,6 +1907,20 @@ class AnalysisPanel(QWidget):
             self._plausibility_audit_panel.set_data(tree_data, samples, sample_colors, active_samples)
         if getattr(self, "_simulation_panel", None) is not None:
             self._simulation_panel.set_data(tree_data, samples, sample_colors, active_samples)
+
+    @staticmethod
+    def _find_blank_samples(nodes: List[dict], samples: List[str]) -> set:
+        """Samples flagged as negative controls / blanks (is_negative_control on any taxon's per-sample metrics)."""
+        want = set(samples)
+        found: set = set()
+        for n in nodes:
+            by_s = (n.get("metrics") or {}).get("by_sample") or {}
+            for sid, sm in by_s.items():
+                if sid in want and sid not in found and (sm or {}).get("is_negative_control"):
+                    found.add(sid)
+            if len(found) == len(want):
+                break
+        return found
 
     def set_db_path(self, db_path: str) -> None:
         """Forward db_path to panels that query the SQLite database directly."""
@@ -1762,7 +2008,11 @@ class AnalysisPanel(QWidget):
                     self._global_font_size = font_size
                 nodes, samples, sample_colors = self._get_active()
                 renderer = self._renderer_for(self._current_chart)
-                if renderer and nodes and samples:
+                if not nodes or not samples:
+                    # W172: never write a blank image and call it a success
+                    raise NothingToPlotError(self._nothing_reason(nodes, samples))
+                self._prepare_render(self._current_chart, nodes, samples)
+                if renderer:
                     try:
                         renderer(nodes, samples, sample_colors)
                     except Exception as exc:
@@ -1770,13 +2020,14 @@ class AnalysisPanel(QWidget):
                         ax.text(0.5, 0.5, f"Render error:\n{exc}", ha="center", va="center",
                                 transform=ax.transAxes, color="#880000", fontsize=9)
                         ax.set_axis_off()
+                if not fig.get_axes():
+                    raise NothingToPlotError(
+                        f"nothing to plot for '{self._current_chart}' with the current selection "
+                        "(e.g. no reads in the ticked samples)")
                 if axes_bg:
                     for ax in fig.get_axes():
                         ax.set_facecolor(axes_bg)
-                try:
-                    fig.tight_layout(pad=1.2)
-                except Exception:
-                    pass
+                self._draw_notes(fig)
                 canvas.draw()
                 apply_export_theme(fig, theme)
                 if axes_bg:
@@ -1804,18 +2055,33 @@ class AnalysisPanel(QWidget):
         import os
         current = self._current_chart
         failures: List[Tuple[str, str]] = []
+        nothing: List[Tuple[str, str]] = []
         try:
             for name in _CHART_NAMES:
                 self._current_chart = name
                 fname = name.lower().replace(" ", "_").replace("/", "_") + ".png"
                 try:
                     self._save_export(os.path.join(folder, fname), theme, dpi=150)
+                except NothingToPlotError as exc:
+                    # W172: nothing drawn -> nothing written (no blank PNG) and it is reported, not counted as success
+                    _gui_log.info("export_all_charts: %r skipped: %s", name, exc)
+                    nothing.append((name, str(exc)))
                 except Exception as exc:
                     _gui_log.warning("export_all_charts: %r failed: %s", name, exc, exc_info=True)
                     failures.append((name, f"{type(exc).__name__}: {exc}"))
         finally:
             self._current_chart = current
+        if nothing and len(nothing) == len(_CHART_NAMES) and len({r for _, r in nothing}) == 1:
+            failures.append(("All charts", f"nothing to plot, no file written: {nothing[0][1]}"))
+        else:
+            failures.extend((n, f"nothing to plot, no file written: {r}") for n, r in nothing)
         return failures
+
+    def _tell_nothing_to_plot(self, exc) -> None:
+        """Tell the user an export was skipped because there is nothing to draw (W172: no blank files)."""
+        _gui_log.info("Analyze: export skipped: %s", exc)
+        from qtpy.QtWidgets import QMessageBox
+        QMessageBox.information(self, "Nothing to plot", f"Nothing was exported: {exc}.")
 
     def copy_to_clipboard(self, theme: Optional[str] = None) -> None:
         """Copy the current chart to the system clipboard as a PNG image (export theme: white by default)."""
@@ -1825,7 +2091,11 @@ class AnalysisPanel(QWidget):
         buf = io.BytesIO()
         from ..export_theme import THEMES, normalise_theme, get_export_theme
         th = normalise_theme(theme) if theme else get_export_theme()
-        fig = self._render_export_figure(th)
+        try:
+            fig = self._render_export_figure(th)
+        except NothingToPlotError as exc:
+            self._tell_nothing_to_plot(exc)
+            return
         fig.savefig(buf, format="png", dpi=150, bbox_inches="tight",
                     facecolor=THEMES[th]["fig_bg"], edgecolor="none")
         buf.seek(0)
@@ -1956,6 +2226,24 @@ class AnalysisPanel(QWidget):
 
         gl.addWidget(_vsep())
 
+        gl.addWidget(_lbl("Reads:"))
+        self._gl_reads = QComboBox()
+        self._gl_reads.addItem("Clade", READS_CLADE)
+        self._gl_reads.addItem("Direct", READS_DIRECT)
+        self._gl_reads.setFixedHeight(24)
+        self._gl_reads.setFixedWidth(72)
+        self._gl_reads.setToolTip(
+            "How a taxon's reads are counted, over the ticked samples:\n"
+            "Clade: the taxon plus everything below it (selecting a genus or family adds up its subtree).\n"
+            "Direct: only the reads assigned exactly at the taxon. Direct counts never overlap, so they are what\n"
+            "proportion, diversity and ordination charts need; those charts switch to Direct automatically when\n"
+            "the selection holds a taxon together with one of its descendants (the figure says so)."
+        )
+        self._gl_reads.currentIndexChanged.connect(self._on_global_changed)
+        gl.addWidget(self._gl_reads)
+
+        gl.addWidget(_vsep())
+
         gl.addWidget(_lbl("Font:"))
         btn_font_m = QPushButton("−")
         btn_font_m.setFixedSize(22, 22)
@@ -2047,6 +2335,9 @@ class AnalysisPanel(QWidget):
         gl.addStretch()
         rl.addWidget(global_bar)
 
+        # Tier-symbol overlay bar (default OFF; options persisted under analysis/tier_overlay/*)
+        rl.addWidget(self._build_overlay_bar())
+
         # Options bar (rebuilt per-chart)
         self._opts_bar = QWidget()
         self._opts_bar.setFixedHeight(38)
@@ -2089,8 +2380,8 @@ class AnalysisPanel(QWidget):
         btn_code.setFixedHeight(26)
         btn_code.setFixedWidth(46)
         btn_code.setToolTip(
-            "Export reproducible Python code + data CSV as a ZIP archive.\n"
-            "Includes a plot.py script and data.csv with the chart data.\n"
+            "Export reproducible R (ggplot2) code + data CSV as a ZIP archive.\n"
+            "Includes a plot.R script, data.csv with the chart data and a README.txt.\n"
             "Suitable for journal supplementary materials."
         )
         btn_code.clicked.connect(self._export_reproducible)
@@ -2410,7 +2701,11 @@ class AnalysisPanel(QWidget):
             "font.family": "sans-serif",
             "font.sans-serif": ["DejaVu Sans", "Helvetica Neue", "Arial", "Liberation Sans"],
         }
-        fig = self._render_export_figure(page, w=w, h=h, font_size=font_size, extra_rc=extra, axes_bg=axes_bg)
+        try:
+            fig = self._render_export_figure(page, w=w, h=h, font_size=font_size, extra_rc=extra, axes_bg=axes_bg)
+        except NothingToPlotError as exc:
+            self._tell_nothing_to_plot(exc)
+            return
         for ax in fig.get_axes():
             for sp in ax.spines.values():
                 sp.set_color(spine_color)
@@ -2422,10 +2717,12 @@ class AnalysisPanel(QWidget):
 
     # ── Taxa colour helpers ───────────────────────────────────────────────────
 
-    def _taxa_color_for(self, node: dict, index: int) -> str:
+    def _taxa_color_for(self, node: dict, index: int, categorical: bool = False) -> str:
         """Return hex color for a taxon node.
 
-        Priority: per-taxon override → active palette → tier color.
+        Priority: per-taxon override → active palette → tier color. *categorical* (Pie, Stacked Bar: charts whose
+        marks must be told apart one from another) replaces the tier-colour fallback by a distinct-colours palette
+        (W172: all the T1 slices of a pie used to be the same green); the tier is still shown by the symbol in the label.
         """
         taxid = str(node.get("taxid", ""))
         if taxid in self._taxa_colors:
@@ -2434,6 +2731,8 @@ class AnalysisPanel(QWidget):
         palette = _TAXA_PALETTES.get(palette_name, [])
         if palette:
             return palette[index % len(palette)]
+        if categorical:
+            return _CATEGORICAL_DEFAULT[index % len(_CATEGORICAL_DEFAULT)]
         # "Tier (evidence)" sentinel — fall back to tier color
         t = _node_tier(node)
         if t is not None:
@@ -2577,7 +2876,7 @@ class AnalysisPanel(QWidget):
         self._opts_layout.addWidget(_lbl("Sample:"))
         self._pie_sample = QComboBox()
         self._pie_sample.setFixedHeight(24)
-        self._pie_sample.addItem("All (merged)", "__all__")
+        self._pie_sample.addItem("All ticked samples", "__all__")
         for sid in self._all_samples:
             self._pie_sample.addItem(sid, sid)
         self._pie_sample.currentTextChanged.connect(self._refresh_chart)
@@ -2627,7 +2926,9 @@ class AnalysisPanel(QWidget):
         self._clear_opts()
         self._opts_layout.addWidget(_lbl("Metric:"))
         self._alpha_metric = QComboBox()
-        self._alpha_metric.addItems(["Shannon H′", "Simpson 1-D", "Chao1", "Observed"])
+        # W172: no Chao1 -- it estimates unseen taxa from singletons / doubletons, which are meaningless for read counts
+        # that have already passed Fillet's minimum-read gating.
+        self._alpha_metric.addItems(["Shannon H′", "Simpson 1-D", "Observed"])
         self._alpha_metric.setFixedHeight(24)
         self._alpha_metric.currentTextChanged.connect(self._refresh_chart)
         self._opts_layout.addWidget(self._alpha_metric)
@@ -2800,7 +3101,7 @@ class AnalysisPanel(QWidget):
             return
         self._pie_sample.blockSignals(True)
         self._pie_sample.clear()
-        self._pie_sample.addItem("All (merged)", "__all__")
+        self._pie_sample.addItem("All ticked samples", "__all__")
         for sid in self._all_samples:
             self._pie_sample.addItem(sid, sid)
         idx = self._pie_sample.findData(cur)
@@ -2808,12 +3109,198 @@ class AnalysisPanel(QWidget):
             self._pie_sample.setCurrentIndex(idx)
         self._pie_sample.blockSignals(False)
 
+    # ── Tier-symbol overlay ───────────────────────────────────────────────────
+
+    def show_evidence_heatmap(self) -> None:
+        """Analysis > Quick chart > Evidence heatmap: the Heatmap chart with a number in every cell and the tier symbols
+        switched on (this session only; the saved overlay choice is not changed)."""
+        if self._taxa_sel.get_mode() == "auto" and not self._taxa_sel._auto_taxids:
+            # nothing selected in the tree: show the 25 taxa with the most reads instead of an empty chart
+            # (W172: ranked by the reads assigned AT each taxon in the ticked samples, so a domain / phylum that merely
+            # sums its descendants does not crowd the list)
+            smp = self._sample_sel.get_active_samples()
+            pool = [n for n in _drop_virtual_nodes(self._all_nodes)
+                    if _node_tier(n) is not None and _node_reads_selected(n, smp, READS_DIRECT) > 0]
+            pool.sort(key=lambda n: _node_reads_selected(n, smp, READS_DIRECT), reverse=True)
+            self._taxa_sel.set_auto_taxids([str(n.get("taxid")) for n in pool[:25]])
+        self.select_chart("Heatmap")
+        for name in ("_hm_annot", "_hm_tier"):
+            w = getattr(self, name, None)
+            if w is not None:
+                w.setChecked(True)
+        o = self._overlay_opts
+        self._overlay_opts = o.with_(enabled=True)
+        self._sync_overlay_controls()
+        self._refresh_chart()
+
+    def export_evidence_heatmap(self, out_prefix: str, **kw) -> Dict[str, str]:
+        """Write the publication evidence heatmap (PDF, SVG, PNG, TSV) of the open .fillet file; see
+        :mod:`fillet.evidence_heatmap`. Raises ValueError when no file is open."""
+        from .. import evidence_heatmap as _eh
+        path = getattr(self, "_export_db_path", None)
+        if not path:
+            raise ValueError("no .fillet file is open")
+        return _eh.make_evidence_heatmap([path], out_prefix, **kw)
+
+    def export_evidence_heatmap_async(self, out_prefix: str, callback, **kw) -> None:
+        """Same as :meth:`export_evidence_heatmap`, but the read-table scan and the drawing run on a worker thread so the
+        window stays responsive. ``callback(paths, error)`` is called on the GUI thread (``error`` is a plain message or
+        None); it is not called when this panel was destroyed meanwhile. Raises ValueError when no file is open."""
+        from .. import evidence_heatmap as _eh
+        from .launch_wizard.workers import TaskRunner
+        path = getattr(self, "_export_db_path", None)
+        if not path:
+            raise ValueError("no .fillet file is open")
+        runner = getattr(self, "_eh_runner", None)
+        if runner is None:
+            runner = self._eh_runner = TaskRunner(self)
+
+        def work():
+            return _eh.make_evidence_heatmap([path], out_prefix, **kw)
+
+        runner.submit("evidence_heatmap", work, callback)
+
+    def _overlay_qsettings(self):
+        if self._overlay_settings is None:
+            try:
+                from qtpy.QtCore import QSettings
+                self._overlay_settings = QSettings("TackleBox", "Fillet")
+            except Exception:
+                return None
+        return self._overlay_settings
+
+    def _load_overlay_options(self) -> "_to.OverlayOptions":
+        s = self._overlay_qsettings()
+        return _to.OverlayOptions.from_settings(s) if s is not None else _to.OverlayOptions()
+
+    def _save_overlay_options(self) -> None:
+        s = self._overlay_qsettings()
+        if s is not None:
+            try:
+                self._overlay_opts.to_settings(s)
+            except Exception:
+                pass
+
+    def overlay_options(self) -> "_to.OverlayOptions":
+        return self._overlay_opts
+
+    def set_overlay_options(self, opts: "_to.OverlayOptions", *, persist: bool = True) -> None:
+        """Apply (and by default persist) overlay options; updates the controls and redraws the chart."""
+        self._overlay_opts = opts.clean()
+        self._sync_overlay_controls()
+        if persist:
+            self._save_overlay_options()
+        self._refresh_chart()
+
+    def _build_overlay_bar(self) -> QWidget:
+        bar = QWidget()
+        bar.setFixedHeight(32)
+        lay = QHBoxLayout(bar)
+        lay.setContentsMargins(6, 2, 6, 2)
+        lay.setSpacing(6)
+        o = self._overlay_opts
+        self._ov_on = QCheckBox("Tier symbols on chart")
+        self._ov_on.setToolTip(
+            "Draw a small evidence-tier symbol (hexagon = T1 ... X = flagged) on each taxon or taxon x sample mark.\n"
+            "Works on: " + ", ".join(_to.OVERLAY_CHARTS) + ". Off by default.")
+        self._ov_on.setChecked(o.enabled)
+        self._ov_on.toggled.connect(self._on_overlay_changed)
+        lay.addWidget(self._ov_on)
+        lay.addWidget(_vsep())
+        lay.addWidget(_lbl("Size:"))
+        self._ov_size = QSpinBox()
+        self._ov_size.setRange(_to.SIZE_MIN, _to.SIZE_MAX)
+        self._ov_size.setSuffix(" pt")
+        self._ov_size.setValue(o.size)
+        self._ov_size.setFixedHeight(24)
+        self._ov_size.setToolTip("Width of each tier symbol in points")
+        self._ov_size.valueChanged.connect(self._on_overlay_changed)
+        lay.addWidget(self._ov_size)
+        lay.addWidget(_lbl("Intensity:"))
+        self._ov_int = QSpinBox()
+        self._ov_int.setRange(_to.INTENSITY_MIN, _to.INTENSITY_MAX)
+        self._ov_int.setSuffix(" %")
+        self._ov_int.setValue(o.intensity)
+        self._ov_int.setFixedHeight(24)
+        self._ov_int.setToolTip("Opacity of the symbols: lower values let the cell colour show through")
+        self._ov_int.valueChanged.connect(self._on_overlay_changed)
+        lay.addWidget(self._ov_int)
+        self._ov_outline = QCheckBox("Outline")
+        self._ov_outline.setChecked(o.outline)
+        self._ov_outline.setToolTip("Black outline around the filled symbols (the flagged X has none)")
+        self._ov_outline.toggled.connect(self._on_overlay_changed)
+        lay.addWidget(self._ov_outline)
+        lay.addWidget(_vsep())
+        lay.addWidget(_lbl("Tiers:"))
+        self._ov_tier_boxes: Dict[int, QCheckBox] = {}
+        for t in _to.ALL_TIERS:
+            cb = QCheckBox(f"T{t}")
+            cb.setChecked(t in o.tiers)
+            cb.setToolTip(f"Show the symbol for tier {t}")
+            cb.toggled.connect(self._on_overlay_changed)
+            self._ov_tier_boxes[t] = cb
+            lay.addWidget(cb)
+        lay.addStretch()
+        self._sync_overlay_controls()
+        return bar
+
+    def _sync_overlay_controls(self) -> None:
+        """Push self._overlay_opts into the widgets without emitting change signals."""
+        o = self._overlay_opts
+        widgets = [self._ov_on, self._ov_size, self._ov_int, self._ov_outline] + list(self._ov_tier_boxes.values())
+        for w in widgets:
+            w.blockSignals(True)
+        self._ov_on.setChecked(o.enabled)
+        self._ov_size.setValue(o.size)
+        self._ov_int.setValue(o.intensity)
+        self._ov_outline.setChecked(o.outline)
+        for t, cb in self._ov_tier_boxes.items():
+            cb.setChecked(t in o.tiers)
+        for w in widgets:
+            w.blockSignals(False)
+        for w in [self._ov_size, self._ov_int, self._ov_outline] + list(self._ov_tier_boxes.values()):
+            w.setEnabled(o.enabled)
+
+    def _on_overlay_changed(self, *_args) -> None:
+        self._overlay_opts = _to.OverlayOptions(
+            self._ov_on.isChecked(), self._ov_size.value(), self._ov_int.value(), self._ov_outline.isChecked(),
+            frozenset(t for t, cb in self._ov_tier_boxes.items() if cb.isChecked())).clean()
+        self._sync_overlay_controls()
+        self._save_overlay_options()
+        self._refresh_chart()
+
+    def _overlay_active(self) -> bool:  # on/off toggle
+        return bool(self._overlay_opts.enabled)
+
+    def _overlay_cells(self, ax, nodes, samples, mat, *, y_down: bool) -> None:
+        if not self._overlay_active():
+            return
+        o = self._overlay_opts
+        _to.draw_marks(ax, _to.cell_marks(nodes, samples, mat, o, y_down=y_down), o)
+        _to.draw_key(ax, o, fontsize=max(5, self._global_font_size - 2))
+
+    def _overlay_rows(self, ax, nodes) -> None:
+        if not self._overlay_active():
+            return
+        o = self._overlay_opts
+        _to.widen_for_row_marks(ax, o, self._fig.get_figwidth() * 72.0 * 0.6)
+        _to.draw_marks(ax, _to.row_marks(nodes, o), o)
+        _to.draw_key(ax, o, fontsize=max(5, self._global_font_size - 2))
+
+    def _overlay_points(self, ax, nodes, xs, ys) -> None:
+        if not self._overlay_active():
+            return
+        o = self._overlay_opts
+        _to.draw_marks(ax, _to.point_marks(nodes, xs, ys, o), o)
+        _to.draw_key(ax, o, fontsize=max(5, self._global_font_size - 2))
+
     def _on_global_changed(self) -> None:
         """Called when any global option changes; updates instance vars and redraws."""
         self._global_show_labels = self._gl_labels.isChecked()
         self._global_show_legend = self._gl_legend.isChecked()
         self._global_show_support = self._gl_support.isChecked()
         self._global_scale = self._gl_scale.currentText()
+        self._reads_pref = self._gl_reads.currentData() or READS_CLADE
         self._refresh_chart()
 
     def _change_font_size(self, delta: int) -> None:
@@ -2859,6 +3346,53 @@ class AnalysisPanel(QWidget):
         colors = {s: (self._sample_colors.get(s, QColor("#3498e0")).name())
                   for s in samples}
         return nodes, samples, colors
+
+    @staticmethod
+    def _nothing_reason(nodes, samples) -> str:
+        if not nodes:
+            return "no taxa selected: select taxa in the tree or tick them in the Taxa list"
+        return "no samples ticked: tick samples in the Samples list"
+
+    def _effective_mode(self, chart: str, nodes: List[dict]) -> str:
+        """The reads mode *chart* is drawn (and exported) with: the user's choice, except that a partition chart falls
+        back to Direct when an ancestor and one of its descendants are both selected."""
+        if self._reads_pref == READS_CLADE and chart in _PARTITION_CHARTS and _has_ancestor_overlap(nodes):
+            return READS_DIRECT
+        return self._reads_pref
+
+    def _prepare_render(self, chart: str, nodes: List[dict], samples: List[str]) -> None:
+        """Fix the effective reads mode and the figure notes for the chart about to be drawn / exported."""
+        mode = self._effective_mode(chart, nodes)
+        notes: List[str] = []
+        if mode == READS_DIRECT:
+            if self._reads_pref == READS_CLADE:
+                notes.append("Direct reads used: one selected taxon contains another selected taxon, so clade counts "
+                             "would count the same reads twice.")
+            else:
+                notes.append("Reads: direct (assigned exactly at each taxon).")
+        if chart in _DIVERSITY_CHARTS:
+            notes.append(_EXPLORATORY_NOTE)
+        self._reads_mode = mode
+        self._chart_notes = notes
+
+    def _draw_notes(self, fig) -> None:
+        """tight_layout the figure, leaving room for (and drawing) the one-line notes under it."""
+        import textwrap
+        notes = list(self._chart_notes or [])
+        rect = None
+        text = ""
+        fs = max(6, getattr(self, "_global_font_size", 9) - 2)
+        if notes:
+            width = max(40, int(fig.get_figwidth() * 72 / (fs * 0.56)))
+            text = "\n".join(textwrap.fill(n, width) for n in notes)
+            n_lines = text.count("\n") + 1
+            rect = (0, min(0.35, 0.012 + n_lines * (fs * 1.5) / (fig.get_figheight() * 72)), 1, 1)
+        try:
+            fig.tight_layout(pad=1.2, rect=rect)
+        except Exception:
+            pass
+        if text:
+            fig.text(0.5, 0.004, text, ha="center", va="bottom", fontsize=fs, color="#7890a0")
 
     def _refresh_chart(self) -> None:
         if not self.isVisible():
@@ -2911,6 +3445,7 @@ class AnalysisPanel(QWidget):
             "Tier Summary":       self._render_tier_summary,
             "Sample Damage":      self._render_sample_damage,
         }.get(self._current_chart)
+        self._prepare_render(self._current_chart, nodes, samples)
         if renderer:
             try:
                 renderer(nodes, samples, sample_colors)
@@ -2920,11 +3455,16 @@ class AnalysisPanel(QWidget):
                         ha="center", va="center", transform=ax.transAxes,
                         color="#e03838", fontsize=9)
                 ax.set_axis_off()
-        # tight_layout after render so axes fill the figure cleanly
-        try:
-            self._fig.tight_layout(pad=1.2)
-        except Exception:
-            pass
+        if not self._fig.get_axes():
+            # W172: a chart that has nothing to draw says so instead of showing a blank canvas
+            ax = self._fig.add_subplot(111)
+            ax.set_facecolor(fig_bg)
+            ax.text(0.5, 0.5, "Nothing to plot for this chart with the current selection.\n"
+                              "(e.g. none of the selected taxa has reads in the ticked samples)",
+                    ha="center", va="center", transform=ax.transAxes, color="#7890a0", fontsize=11)
+            ax.set_axis_off()
+        # tight_layout after render so axes fill the figure cleanly (and room for the notes under it)
+        self._draw_notes(self._fig)
         if self._screen_is_light():
             # Light app theme: renderers hard-code light-on-dark colours (legend frames, tier labels,
             # halos); run the shared recolour pass so the on-screen chart is legible too.
@@ -2973,6 +3513,14 @@ class AnalysisPanel(QWidget):
         t = _node_tier(node)
         return _TIER_COLORS.get(t, "#9e9e9e") if t is not None else "#7890a0"
 
+    def _mat(self, nodes, samples):
+        """taxa x ticked-samples read matrix in the reads mode of the chart being drawn."""
+        return _build_matrix(nodes, samples, mode=self._reads_mode)
+
+    def _reads(self, node, samples) -> int:
+        """The node's reads over the ticked samples in the current reads mode (same numbers as the matrix / CSV / R)."""
+        return _node_reads_selected(node, samples, self._reads_mode)
+
     # ── Renderers ─────────────────────────────────────────────────────────────
 
     def _render_heatmap(self, nodes, samples, sample_colors) -> None:
@@ -3002,7 +3550,7 @@ class AnalysisPanel(QWidget):
         show_support = getattr(self, '_global_show_support', True)
 
         # Respect list order (nodes already in user's chosen order)
-        names, mat = _build_matrix(nodes, samples)
+        names, mat = self._mat(nodes, samples)
         if mat.size == 0:
             return
         data = mat.astype(float)
@@ -3063,6 +3611,8 @@ class AnalysisPanel(QWidget):
                                  fontsize=max(4, fs - 4), gid="on_cell",
                                  color=_cell_text_color(im, data[i, j]))
 
+        self._overlay_cells(ax_main, nodes, samples, mat, y_down=True)
+
         if use_strip:
             self._ax_style(ax_tier)
             tier_colors = [[_TIER_COLORS.get(_node_tier(n), "#7890a0") if _node_tier(n) is not None else "#7890a0"]
@@ -3104,7 +3654,7 @@ class AnalysisPanel(QWidget):
 
         # Respect list order; only cap if more than max_t
         disp_nodes = _drop_virtual_nodes(nodes)[:max_t]
-        names, mat = _build_matrix(disp_nodes, samples)
+        names, mat = self._mat(disp_nodes, samples)
         data = mat.astype(float)
         if proportional:
             col_sum = data.sum(axis=0, keepdims=True)
@@ -3124,7 +3674,7 @@ class AnalysisPanel(QWidget):
         bottoms = [0.0] * len(samples)
         x = list(range(len(samples)))
         for i, (name, node) in enumerate(zip(names, disp_nodes)):
-            color = self._taxa_color_for(node, i)
+            color = self._taxa_color_for(node, i, categorical=True)
             t = _node_tier(node)
             row = [data[i, j] for j in range(len(samples))]
             if show_support and t is not None:
@@ -3158,7 +3708,7 @@ class AnalysisPanel(QWidget):
         global_scale = getattr(self, '_global_scale', 'Linear')
 
         nodes = _drop_virtual_nodes(nodes)
-        names, mat = _build_matrix(nodes, samples)
+        names, mat = self._mat(nodes, samples)
         data = mat.astype(float)
         if log_sc or global_scale == 'Log':
             data = np.log1p(data)
@@ -3198,6 +3748,7 @@ class AnalysisPanel(QWidget):
         ax.set_ylim(-0.5, len(nodes) - 0.5)
         ax.set_title("Bubble plot — read counts")
         ax.grid(True, alpha=0.12)
+        self._overlay_cells(ax, nodes, samples, mat, y_down=False)
         if by_tier and show_support and show_legend:
             for tier, col in sorted(_TIER_COLORS.items(), key=lambda kv: tier_rank(kv[0])):
                 ax.scatter([], [], c=col, label=f"{_TIER_SHAPES[tier]} T{tier}", s=30)
@@ -3219,16 +3770,20 @@ class AnalysisPanel(QWidget):
         fs = getattr(self, '_global_font_size', 9)
         global_scale = getattr(self, '_global_scale', 'Linear')
 
+        # W172: reads of the TICKED samples (not the all-sample total with blanks); virtual read-fate rows are not taxa
+        nodes = _drop_virtual_nodes(nodes)
+        if not nodes:
+            return
         if sort_mode == "By reads":
-            disp_nodes = sorted(nodes, key=_node_reads, reverse=True)
+            disp_nodes = sorted(nodes, key=lambda n: self._reads(n, samples), reverse=True)
         elif sort_mode == "Alphabetical":
             disp_nodes = sorted(nodes, key=lambda n: (n.get("name") or ""))
         else:
             disp_nodes = list(nodes)  # list order
 
         disp_nodes = disp_nodes[:40]
-        names = [n.get("name") or str(n.get("taxid", "?")) for n in disp_nodes]
-        reads = [_node_reads(n) for n in disp_nodes]
+        names = [_node_label(n) for n in disp_nodes]
+        reads = [self._reads(n, samples) for n in disp_nodes]
 
         # Apply sqrt transform if global scale is Sqrt
         disp_reads = reads
@@ -3257,7 +3812,7 @@ class AnalysisPanel(QWidget):
         for n, nm in zip(disp_nodes, names):
             t = _node_tier(n)
             badge = (f" {_TIER_SHAPES.get(t,'')}T{t}" if t is not None else "") if show_support else ""
-            d = _node_damage(n)
+            d = _node_damage_selected(n, samples, self._reads_mode)
             dmg = f"  d={d:.2f}" if d > 0 else ""
             labels.append(f"{nm[:30]}{badge}{dmg}")
 
@@ -3276,6 +3831,7 @@ class AnalysisPanel(QWidget):
         ax.set_title("Read counts per taxon")
         ax.invert_yaxis()
         ax.grid(axis="x", alpha=0.2)
+        self._overlay_rows(ax, disp_nodes)
         if show_labels and any(r > 0 for r in reads):
             for bar, r in zip(bars, reads):
                 w = bar.get_width()
@@ -3284,9 +3840,12 @@ class AnalysisPanel(QWidget):
                             f" {r:,}", va="center", fontsize=max(4, fs - 3),
                             color="#e6edf3", alpha=0.8)
         if show_legend and color_mode == "By tier":
-            for tier, col in sorted(_TIER_COLORS.items(), key=lambda kv: tier_rank(kv[0])):
-                ax.barh([], [], color=col, label=f"{_TIER_SHAPES[tier]} {_TIER_LABELS[tier]}" if show_support else _TIER_LABELS[tier])
-            ax.legend(fontsize=max(5, fs - 2), framealpha=0.25, facecolor="#1c2536",
+            # (W172: Patch handles: the empty barh() legend entries all came out in the default blue, not the tier colour)
+            from matplotlib.patches import Patch
+            handles = [Patch(facecolor=col, edgecolor="#0d1220",
+                             label=f"{_TIER_SHAPES[tier]} {_TIER_LABELS[tier]}" if show_support else _TIER_LABELS[tier])
+                       for tier, col in sorted(_TIER_COLORS.items(), key=lambda kv: tier_rank(kv[0]))]
+            ax.legend(handles=handles, fontsize=max(5, fs - 2), framealpha=0.25, facecolor="#1c2536",
                       edgecolor="#2c3a4a", loc="lower right")
 
     def _render_pie(self, nodes, samples, sample_colors) -> None:
@@ -3296,12 +3855,14 @@ class AnalysisPanel(QWidget):
             sid = self._pie_sample.currentData()
             max_slices = self._pie_max.value()
 
-        names = [n.get("name") or str(n.get("taxid", "?")) for n in nodes]
+        nodes = _drop_virtual_nodes(nodes)
+        names = [_node_label(n) for n in nodes]
         if sid and sid != "__all__" and sid in samples:
-            counts = [_node_by_sample(n, samples).get(sid, 0) for n in nodes]
+            counts = [_node_by_sample(n, samples, self._reads_mode).get(sid, 0) for n in nodes]
         else:
-            counts = [_node_reads(n) for n in nodes]
+            counts = [self._reads(n, samples) for n in nodes]   # the ticked samples only (was: every sample + blanks)
 
+        idx_of = {id(n): i for i, n in enumerate(nodes)}
         pairs = [(nm, cnt, node) for nm, cnt, node in zip(names, counts, nodes) if cnt > 0]
         if not pairs:
             return
@@ -3315,8 +3876,9 @@ class AnalysisPanel(QWidget):
         labels = [f"{_TIER_SHAPES.get(_node_tier(nd), '')}{p[:24]}" if nd else p[:24]
                   for p, _, nd in pairs]
         values = [c for _, c, _ in pairs]
+        # colour by the taxon's position in the ticked list (not its slice rank) so Pie and the R export agree
         colors = [
-            self._taxa_color_for(nd, i) if nd else _COUNT_CMAP_COLORS[i % len(_COUNT_CMAP_COLORS)]
+            self._taxa_color_for(nd, idx_of[id(nd)], categorical=True) if nd else _COUNT_CMAP_COLORS[i % len(_COUNT_CMAP_COLORS)]
             for i, (_, _, nd) in enumerate(pairs)
         ]
 
@@ -3332,7 +3894,8 @@ class AnalysisPanel(QWidget):
             at.set_fontsize(7)
         ax.legend(wedges, labels, loc="center left", bbox_to_anchor=(1, 0.5),
                   fontsize=7, framealpha=0.2, facecolor="#1c2536", edgecolor="#2c3a4a")
-        title = f"Composition — {sid}" if sid and sid != "__all__" else "Composition (all samples merged)"
+        title = (f"Composition — {sid}" if sid and sid != "__all__" and sid in samples
+                 else "Composition (ticked samples merged)")
         ax.set_title(title, fontsize=10, color="#e6edf3")
 
     def _render_rank_abundance(self, nodes, samples, sample_colors) -> None:
@@ -3343,7 +3906,7 @@ class AnalysisPanel(QWidget):
         fs = getattr(self, '_global_font_size', 9)
         global_scale = getattr(self, '_global_scale', 'Linear')
 
-        reads_all = sorted([_node_reads(n) for n in nodes], reverse=True)
+        reads_all = sorted([self._reads(n, samples) for n in _drop_virtual_nodes(nodes)], reverse=True)
         reads_all = [r for r in reads_all if r > 0]
         if not reads_all:
             return
@@ -3376,7 +3939,7 @@ class AnalysisPanel(QWidget):
             ax.set_axis_off()
             return
         nodes = _drop_virtual_nodes(nodes)
-        _, mat = _build_matrix(nodes, samples)
+        _, mat = self._mat(nodes, samples)
         dist_name = getattr(self, "_pcoa_dist", None)
         dist_name = dist_name.currentText() if dist_name else "Bray-Curtis"
         show_lbl_opt = getattr(self, "_pcoa_labels", None)
@@ -3434,7 +3997,7 @@ class AnalysisPanel(QWidget):
         fs = getattr(self, '_global_font_size', 9)
 
         show_lbl = show_lbl_opt and show_labels
-        _, mat = _build_matrix(_drop_virtual_nodes(nodes), samples)
+        _, mat = self._mat(_drop_virtual_nodes(nodes), samples)
         X = mat.T.astype(float)
         X -= X.mean(axis=0)
         col_std = X.std(axis=0)
@@ -3475,7 +4038,7 @@ class AnalysisPanel(QWidget):
         fs = getattr(self, '_global_font_size', 9)
         global_scale = getattr(self, '_global_scale', 'Linear')
 
-        _, mat = _build_matrix(_drop_virtual_nodes(nodes), samples)
+        _, mat = self._mat(_drop_virtual_nodes(nodes), samples)
         metric_fn = {
             "Shannon H′": _shannon,
             "Simpson 1-D": _simpson,
@@ -3487,7 +4050,9 @@ class AnalysisPanel(QWidget):
         self._ax_style(ax)
         col_list = list(sample_colors.values())
         x = list(range(len(samples)))
-        bars = ax.bar(x, values, color=col_list, edgecolor="#0d1220", linewidth=0.4)
+        # W172: an undefined value (a sample with no reads: Simpson / Shannon are NaN) is not drawn as a bar
+        plot_vals = [0.0 if math.isnan(v) else v for v in values]
+        bars = ax.bar(x, plot_vals, color=col_list, edgecolor="#0d1220", linewidth=0.4)
         if global_scale == 'Log':
             ax.set_yscale('log')
         ax.set_xticks(x)
@@ -3495,8 +4060,11 @@ class AnalysisPanel(QWidget):
         ax.set_ylabel(metric_name)
         ax.set_title(f"Alpha diversity — {metric_name}")
         ax.grid(axis="y", alpha=0.2)
-        if show_labels:
-            for bar, val in zip(bars, values):
+        for bar, val in zip(bars, values):
+            if math.isnan(val):
+                ax.text(bar.get_x() + bar.get_width() / 2, 0, "no reads", ha="center", va="bottom",
+                        fontsize=max(5, fs - 2), color="#7890a0")
+            elif show_labels:
                 ax.text(bar.get_x() + bar.get_width() / 2, bar.get_height(),
                         f"{val:.2f}", ha="center", va="bottom", fontsize=max(5, fs - 2),
                         color="#e6edf3")
@@ -3511,20 +4079,20 @@ class AnalysisPanel(QWidget):
         fs = getattr(self, '_global_font_size', 9)
         global_scale = getattr(self, '_global_scale', 'Linear')
 
-        _, mat = _build_matrix(_drop_virtual_nodes(nodes), samples)
+        _, mat = self._mat(_drop_virtual_nodes(nodes), samples)
         ax = self._fig.add_subplot(111)
         self._ax_style(ax)
         col_list = list(sample_colors.values())
-        rng = np.random.default_rng(42)
         for j, sid in enumerate(samples):
             col = mat[:, j]
-            depths, richness = _rarefaction_once(col, steps=steps, rng=rng)
+            # analytic Hurlbert expectation (deterministic, monotone, instant): no per-read pool, no random draws
+            depths, richness = _rarefaction_expected(col, steps=steps)
             ax.plot(depths, richness, "-o", color=col_list[j % len(col_list)],
                     markersize=3, linewidth=1.2, label=sid, alpha=0.85)
         if global_scale == 'Log':
             ax.set_yscale('log')
         ax.set_xlabel("Sequencing depth (reads)")
-        ax.set_ylabel("Observed taxa")
+        ax.set_ylabel("Expected taxa (analytic rarefaction)")
         ax.set_title("Rarefaction curves")
         if show_legend:
             ax.legend(fontsize=max(5, fs - 2), framealpha=0.25, facecolor="#1c2536", edgecolor="#2c3a4a")
@@ -3536,7 +4104,7 @@ class AnalysisPanel(QWidget):
         method = method.currentText() if method else "Pearson"
         show_v = getattr(self, "_corr_annot", None)
         show_v = show_v.isChecked() if show_v else True
-        _, mat = _build_matrix(_drop_virtual_nodes(nodes), samples)
+        _, mat = self._mat(_drop_virtual_nodes(nodes), samples)
         n = len(samples)
         R = [[0.0] * n for _ in range(n)]
         for i in range(n):
@@ -3585,17 +4153,24 @@ class AnalysisPanel(QWidget):
         show_lbl = getattr(self, "_sc_labels", None)
         show_lbl = show_lbl.isChecked() if show_lbl else False
 
+        mode = self._reads_mode
+
         def _get(node, metric):
-            if metric == "reads":   return float(_node_reads(node))
-            if metric == "damage":  return _node_damage(node)
-            if metric == "breadth": return _node_breadth(node)
-            if metric == "posterior": return _node_posterior(node)
+            # W172: every metric is taken over the TICKED samples (reads-weighted), exactly as the CSV / R export do
+            if metric == "reads":   return float(_node_reads_selected(node, samples, mode))
+            if metric == "damage":  return _node_damage_selected(node, samples, mode)
+            if metric == "breadth": return _node_breadth_selected(node, samples, mode)
+            if metric == "posterior": return _node_posterior_selected(node, samples, mode)
             t = _node_tier(node)
             return float(t) if t is not None else float("nan")
 
+        # taxa with no reads in the ticked samples are not plotted (they would sit at 0 on every axis)
+        nodes = [n for n in _drop_virtual_nodes(nodes) if _node_reads_selected(n, samples, mode) > 0]
+        if not nodes:
+            return
         xs = [_get(n, x_met) for n in nodes]
         ys = [_get(n, y_met) for n in nodes]
-        names = [n.get("name") or str(n.get("taxid", "?")) for n in nodes]
+        names = [_node_label(n) for n in nodes]
 
         ax = self._fig.add_subplot(111)
         self._ax_style(ax)
@@ -3604,7 +4179,7 @@ class AnalysisPanel(QWidget):
             colors = [_TIER_COLORS.get(_node_tier(n), "#7890a0") if _node_tier(n) is not None else "#7890a0"
                       for n in nodes]
         else:
-            reads_all = [_node_reads(n) for n in nodes]
+            reads_all = [_node_reads_selected(n, samples, mode) for n in nodes]
             max_r = max(reads_all) or 1
             colors = [_COUNT_CMAP_COLORS[min(int(r / max_r * (len(_COUNT_CMAP_COLORS) - 1)),
                                              len(_COUNT_CMAP_COLORS) - 1)]
@@ -3622,8 +4197,11 @@ class AnalysisPanel(QWidget):
             for xi, yi, nm in zip(xs, ys, names):
                 ax.annotate(nm[:20], (xi, yi), textcoords="offset points",
                             xytext=(4, 3), fontsize=max(4, fs - 3), color="#c0ccd8", alpha=0.8)
-        ax.set_xlabel(x_met.capitalize())
-        ax.set_ylabel(y_met.capitalize())
+        _axis = {"reads": "Reads (ticked samples)", "damage": "Mean per-read damage score (diluted)",
+                 "breadth": "Breadth of coverage (best reference)", "tier": "Evidence tier",
+                 "posterior": "Mean posterior (not the probability the call is correct)"}
+        ax.set_xlabel(_axis.get(x_met, x_met.capitalize()))
+        ax.set_ylabel(_axis.get(y_met, y_met.capitalize()))
         ax.set_title(f"Scatter: {x_met} vs {y_met}")
         ax.grid(True, alpha=0.12)
         if show_legend and color_mode == "Colour by tier":
@@ -3639,33 +4217,42 @@ class AnalysisPanel(QWidget):
         metric = getattr(self, "_box_metric", None)
         metric = metric.currentText() if metric else "reads"
         nodes = _drop_virtual_nodes(nodes)
-        _, mat = _build_matrix(nodes, samples)
+        _, mat = self._mat(nodes, samples)
         ax = self._fig.add_subplot(111)
         self._ax_style(ax)
         col_list = list(sample_colors.values())
         data_cols = []
-        for j in range(len(samples)):
-            if metric == "damage":
-                col = np.array([_node_damage(n) for n in nodes])
-            elif metric == "breadth":
-                col = np.array([_node_breadth(n) for n in nodes])
+        for j, sid in enumerate(samples):
+            if metric in ("damage", "breadth"):
+                # W172: each sample's OWN value, for the taxa that have reads in that sample (a 0 is data). It used to
+                # be the one taxon-level vector repeated in every sample, so every box was identical.
+                key_fn = ((lambda sm: float(sm.get("mean_damage_score") or 0)) if metric == "damage" else
+                          (lambda sm: float(sm.get("best_reference_breadth") or sm.get("breadth_of_coverage") or 0)))
+                col = np.array([key_fn(((n.get("metrics") or {}).get("by_sample") or {}).get(sid) or {})
+                                for i, n in enumerate(nodes) if mat[i, j] > 0], dtype=float)
             else:
                 col = mat[:, j].astype(float)
-            data_cols.append(col[col > 0] if len(col[col > 0]) > 0 else [0.0])
+                col = col[col > 0]
+            data_cols.append(col)
         positions = list(range(1, len(samples) + 1))
+        drawn = [i for i, c in enumerate(data_cols) if len(c) > 0]
+        if not drawn:
+            return
+        d_cols = [data_cols[i] for i in drawn]
+        d_pos = [positions[i] for i in drawn]
         if plot_type == "Violin":
-            parts = ax.violinplot(data_cols, positions=positions, showmedians=True)
-            for i, pc in enumerate(parts.get("bodies", [])):
-                pc.set_facecolor(col_list[i % len(col_list)])
+            parts = ax.violinplot(d_cols, positions=d_pos, showmedians=True)
+            for k, pc in enumerate(parts.get("bodies", [])):
+                pc.set_facecolor(col_list[drawn[k] % len(col_list)])
                 pc.set_alpha(0.65)
         else:
-            bp = ax.boxplot(data_cols, positions=positions, patch_artist=True,
+            bp = ax.boxplot(d_cols, positions=d_pos, patch_artist=True,
                             medianprops=dict(color="#e6edf3"),
                             whiskerprops=dict(color="#7890a0"),
                             capprops=dict(color="#7890a0"),
                             flierprops=dict(color="#7890a0", markersize=3))
-            for i, patch in enumerate(bp["boxes"]):
-                patch.set_facecolor(col_list[i % len(col_list)])
+            for k, patch in enumerate(bp["boxes"]):
+                patch.set_facecolor(col_list[drawn[k] % len(col_list)])
                 patch.set_alpha(0.7)
         # Global options
         fs = getattr(self, '_global_font_size', 9)
@@ -3675,7 +4262,8 @@ class AnalysisPanel(QWidget):
             ax.set_yscale('log')
         ax.set_xticks(positions)
         ax.set_xticklabels(samples, rotation=30, ha="right", fontsize=fs - 1)
-        ax.set_ylabel(metric.capitalize())
+        ax.set_ylabel({"reads": "Reads per taxon", "damage": "Mean per-read damage score (diluted)",
+                       "breadth": "Breadth of coverage (best reference)"}.get(metric, metric.capitalize()))
         ax.set_title(f"{plot_type} — {metric} distribution per sample")
         ax.grid(axis="y", alpha=0.15)
 
@@ -3686,9 +4274,14 @@ class AnalysisPanel(QWidget):
         top_n = getattr(self, "_dmr_top", None)
         top_n = top_n.value() if top_n else 10
 
-        xs = [_node_reads(n) for n in nodes]
-        ys = [_node_damage(n) for n in nodes]
-        names = [n.get("name") or str(n.get("taxid", "?")) for n in nodes]
+        # W172: real taxa only (the virtual read-fate rows were drawn at damage 0), with reads in the ticked samples
+        mode = self._reads_mode
+        nodes = [n for n in _drop_virtual_nodes(nodes) if _node_reads_selected(n, samples, mode) > 0]
+        if not nodes:
+            return
+        xs = [_node_reads_selected(n, samples, mode) for n in nodes]
+        ys = [_node_damage_selected(n, samples, mode) for n in nodes]
+        names = [_node_label(n) for n in nodes]
 
         ax = self._fig.add_subplot(111)
         self._ax_style(ax)
@@ -3698,7 +4291,7 @@ class AnalysisPanel(QWidget):
                       for n in nodes]
         else:
             # By damage — use damage colormap
-            dmg_vals = [_node_damage(n) for n in nodes]
+            dmg_vals = ys
             max_d = max(dmg_vals) or 1
             d_cmap = self._damage_cmap()
             colors = [d_cmap(v / max_d) for v in dmg_vals]
@@ -3713,11 +4306,16 @@ class AnalysisPanel(QWidget):
                    edgecolors="#0d1220", linewidths=0.5)
         ax.set_xscale("symlog", linthresh=1)
         ax.set_xlabel("Reads (symlog)")
-        ax.set_ylabel("CT-damage score")
+        ax.set_ylabel("Mean per-read damage score (diluted)")
         ax.set_title("Damage vs reads — authenticity fingerprint")
-        ax.axhline(0.05, color="#c8a010", linewidth=0.8, linestyle="--", alpha=0.6, label="d=0.05")
-        ax.axhline(0.15, color="#50b840", linewidth=0.8, linestyle="--", alpha=0.6, label="d=0.15")
+        # W172: the old fixed lines (0.05 "threshold", 0.15) had no source: no fixed value separates genuine aDNA from
+        # modern DNA, and under -T 1 a genuine T1 taxon can sit at 0.085. The reference is the median of the plotted taxa.
+        import numpy as _np
+        med = float(_np.median(ys))
+        ax.axhline(med, color="#7890a0", linewidth=0.8, linestyle="--", alpha=0.8,
+                   label=f"median of plotted taxa ({med:.3f})")
         ax.grid(True, alpha=0.1)
+        self._overlay_points(ax, nodes, xs, ys)
         if show_labels:
             ranked = sorted(zip(xs, ys, names), reverse=True)[:top_n]
             for x, y, nm in ranked:
@@ -3737,10 +4335,14 @@ class AnalysisPanel(QWidget):
         show_lbl = getattr(self, "_dmb_labels", None)
         show_lbl = show_lbl.isChecked() if show_lbl else True
 
-        xs = [_node_breadth(n) for n in nodes]
-        ys = [_node_damage(n) for n in nodes]
-        names = [n.get("name") or str(n.get("taxid", "?")) for n in nodes]
-        reads = [_node_reads(n) for n in nodes]
+        mode = self._reads_mode
+        nodes = [n for n in _drop_virtual_nodes(nodes) if _node_reads_selected(n, samples, mode) > 0]
+        if not nodes:
+            return
+        xs = [_node_breadth_selected(n, samples, mode) for n in nodes]
+        ys = [_node_damage_selected(n, samples, mode) for n in nodes]
+        names = [_node_label(n) for n in nodes]
+        reads = [_node_reads_selected(n, samples, mode) for n in nodes]
 
         ax = self._fig.add_subplot(111)
         self._ax_style(ax)
@@ -3761,10 +4363,11 @@ class AnalysisPanel(QWidget):
         sizes = [max(10, min(200, math.sqrt(r + 1) * 3)) for r in reads]
         ax.scatter(xs, ys, c=colors, s=sizes, alpha=0.75,
                    edgecolors="#0d1220", linewidths=0.5)
-        ax.set_xlabel("Breadth of coverage")
-        ax.set_ylabel("CT-damage score")
+        ax.set_xlabel("Breadth of coverage (best reference)")
+        ax.set_ylabel("Mean per-read damage score (diluted)")
         ax.set_title("Damage vs breadth of coverage")
         ax.grid(True, alpha=0.1)
+        self._overlay_points(ax, nodes, xs, ys)
         if show_lbl or gl_show_labels:
             ranked = sorted(zip(reads, xs, ys, names), reverse=True)[:10]
             for _, x, y, nm in ranked:
@@ -3798,7 +4401,7 @@ class AnalysisPanel(QWidget):
                 for sid in samples:
                     cnt = sum(1 for n in nodes
                               if _node_tier(n) == tier
-                              and _node_by_sample(n, samples).get(sid, 0) > 0)
+                              and _node_by_sample(n, samples, self._reads_mode).get(sid, 0) > 0)
                     counts.append(cnt)
                 tier_label = (f"{_TIER_SHAPES[tier]} {_TIER_LABELS[tier]}"
                               if show_support else _TIER_LABELS[tier])
@@ -3815,6 +4418,8 @@ class AnalysisPanel(QWidget):
         else:
             tier_counts: Dict[int, int] = defaultdict(int)
             for n in nodes:
+                if (n.get("metrics") or {}).get("by_sample") and self._reads(n, samples) <= 0:
+                    continue   # no reads in the ticked samples: not a taxon of this view
                 t = _node_tier(n)
                 # Nodes with no tier data at all are excluded, not folded into
                 # tier 0 ("Rejected") -- matches the stacked branch above,
@@ -3846,28 +4451,35 @@ class AnalysisPanel(QWidget):
         self._ax_style(ax)
         col_list = list(sample_colors.values())
         data_cols = []
+        nodes = _drop_virtual_nodes(nodes)
         for sid in samples:
+            # W172: every taxon that has reads in this sample, INCLUDING a damage score of 0 (a 0 is data; dropping the
+            # zeros inflated the distribution); taxa absent from the sample are not counted
             vals = []
             for n in nodes:
                 sm = ((n.get("metrics") or {}).get("by_sample") or {}).get(sid) or {}
-                d = float(sm.get("mean_damage_score") or 0)
-                if d > 0:
-                    vals.append(d)
-            data_cols.append(vals if vals else [0.0])
+                if _sample_reads(sm, self._reads_mode) > 0:
+                    vals.append(float(sm.get("mean_damage_score") or 0))
+            data_cols.append(vals)
         positions = list(range(1, len(samples) + 1))
+        drawn = [i for i, c in enumerate(data_cols) if len(c) > 0]
+        if not drawn:
+            return
+        d_cols = [data_cols[i] for i in drawn]
+        d_pos = [positions[i] for i in drawn]
         if plot_type == "Violin":
-            parts = ax.violinplot(data_cols, positions=positions, showmedians=True)
-            for i, pc in enumerate(parts.get("bodies", [])):
-                pc.set_facecolor(col_list[i % len(col_list)])
+            parts = ax.violinplot(d_cols, positions=d_pos, showmedians=True)
+            for k, pc in enumerate(parts.get("bodies", [])):
+                pc.set_facecolor(col_list[drawn[k] % len(col_list)])
                 pc.set_alpha(0.65)
         else:
-            bp = ax.boxplot(data_cols, positions=positions, patch_artist=True,
+            bp = ax.boxplot(d_cols, positions=d_pos, patch_artist=True,
                             medianprops=dict(color="#e6edf3"),
                             whiskerprops=dict(color="#7890a0"),
                             capprops=dict(color="#7890a0"),
                             flierprops=dict(color="#7890a0", markersize=3))
-            for i, patch in enumerate(bp["boxes"]):
-                patch.set_facecolor(col_list[i % len(col_list)])
+            for k, patch in enumerate(bp["boxes"]):
+                patch.set_facecolor(col_list[drawn[k] % len(col_list)])
                 patch.set_alpha(0.7)
         # Global options
         show_legend = getattr(self, '_global_show_legend', True)
@@ -3878,10 +4490,12 @@ class AnalysisPanel(QWidget):
             ax.set_yscale('log')
         ax.set_xticks(positions)
         ax.set_xticklabels(samples, rotation=30, ha="right", fontsize=fs - 1)
-        ax.set_ylabel("CT-damage score")
-        ax.set_title("Per-sample CT-damage distribution")
-        ax.axhline(0.05, color="#c8a010", linewidth=0.8, linestyle="--",
-                   alpha=0.6, label="d=0.05 threshold")
+        ax.set_ylabel("Mean per-read damage score (diluted)")
+        ax.set_title("Per-sample damage-score distribution")
+        import numpy as _np
+        med = float(_np.median(_np.concatenate([_np.asarray(c, dtype=float) for c in d_cols])))
+        ax.axhline(med, color="#7890a0", linewidth=0.8, linestyle="--", alpha=0.8,
+                   label=f"median over all plotted taxa ({med:.3f})")
         if show_legend:
             ax.legend(fontsize=max(5, fs - 2), framealpha=0.25, facecolor="#1c2536", edgecolor="#2c3a4a")
         ax.grid(axis="y", alpha=0.15)
@@ -3906,17 +4520,24 @@ class AnalysisPanel(QWidget):
         if path:
             # Throw-away figure on the export theme (white page by default; 'Export: Dark' option);
             # SVG keeps <text> (figure_export vector defaults); the on-screen chart is untouched.
-            self._save_export(path, None, dpi=150)
+            try:
+                self._save_export(path, None, dpi=150)
+            except NothingToPlotError as exc:
+                self._tell_nothing_to_plot(exc)
 
     def _export_csv(self) -> None:
         import csv
         nodes, samples, _ = self._get_active()
+        if not nodes or not samples:
+            self._tell_nothing_to_plot(NothingToPlotError(self._nothing_reason(nodes, samples)))
+            return
         path, _ = QFileDialog.getSaveFileName(
             self, "Export data as CSV", "fillet_data.csv", "CSV (*.csv)",
         )
         if not path:
             return
-        header, rows = _build_export_rows(nodes, samples)
+        self._prepare_render(self._current_chart, nodes, samples)
+        header, rows = _build_export_rows(nodes, samples, mode=self._reads_mode)
         with open(path, "w", newline="", encoding="utf-8") as f:
             w = csv.writer(f)
             w.writerow(header)
@@ -3951,9 +4572,14 @@ class AnalysisPanel(QWidget):
             pie_sid = pie_sid.currentData() if pie_sid is not None else None
         except (RuntimeError, AttributeError):
             pie_sid = None
-        opts["pie_col"] = f"reads_{pie_sid}" if pie_sid and pie_sid != "__all__" else "reads_total_calc"
+        try:
+            ticked = set(self._sample_sel.get_active_samples())
+        except Exception:
+            ticked = None
+        opts["pie_col"] = (f"reads_{pie_sid}" if pie_sid and pie_sid != "__all__"
+                           and (ticked is None or pie_sid in ticked) else "reads_total_calc")
         opts["dist_method"] = "jaccard" if _text("_pcoa_dist", "Bray-Curtis") == "Jaccard" else "bray"
-        opts["alpha_metric"] = _text("_alpha_metric", "Shannon H'")
+        opts["alpha_metric"] = _text("_alpha_metric", "Shannon H'").replace("′", "'")   # R expects ASCII
         opts["corr_method"] = "spearman" if _text("_corr_method", "Pearson") == "Spearman" else "pearson"
         opts["x_col"] = _R_METRIC_COL_MAP.get(_text("_sc_x", "reads"), "reads_total_calc")
         opts["y_col"] = _R_METRIC_COL_MAP.get(_text("_sc_y", "damage"), "damage")
@@ -4067,13 +4693,16 @@ class AnalysisPanel(QWidget):
             except Exception:
                 dark = False
 
+        categorical = chart in _CATEGORICAL_CHARTS
+
         def _colour(node, i):
             try:
-                return self._taxa_color_for(node, i)
+                return self._taxa_color_for(node, i, categorical=categorical)
             except Exception:
                 return ""
 
-        header, rows = _build_export_rows(nodes, samples, color_fn=_colour)
+        self._prepare_render(chart, nodes, samples)
+        header, rows = _build_export_rows(nodes, samples, color_fn=_colour, mode=self._reads_mode)
         csv_buf = io.StringIO()
         w = _csv.writer(csv_buf)
         w.writerow(header)
@@ -4087,8 +4716,14 @@ class AnalysisPanel(QWidget):
             f"Fillet reproducible export — {chart}\n"
             "Files:\n"
             "  data.csv — taxon × sample read/metric matrix (reads_<sample>, dmg_<sample> per-sample\n"
-            "             columns; tier/damage/breadth/posterior are taxon-level aggregates;\n"
+            "             brd_<sample> columns; reads_total = the sum of the reads_<sample> columns;\n"
+            "             damage/breadth/mean_posterior are reads-weighted means over the ticked samples\n"
+            "             (damage = mean per-read damage score, diluted; mean_posterior is NOT the probability\n"
+            "             that the call is correct); tier is the taxon-level evidence tier;\n"
             "             taxon_color = the colour the viewer draws the taxon in)\n"
+            f"  Reads were counted: {self._reads_mode} ("
+            + ("the taxon plus everything below it" if self._reads_mode == READS_CLADE
+               else "only reads assigned exactly at each taxon") + ")\n"
             "             Columns: " + ", ".join(header) + "\n"
             "             Rows are in the order shown in the viewer (top to bottom for the Heatmap).\n"
             "  plot.R   — standalone R script that reproduces this chart (same colours, ordering,\n"

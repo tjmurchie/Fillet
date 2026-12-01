@@ -20,7 +20,7 @@ Settings you do not change keep Fillet's defaults, and a profile only lists sett
 
 ## Starting the wizard
 
-Once Fillet is installed with the GUI packages (`pip install fillet[gui]`), start the wizard from a terminal:
+Once Fillet is installed with the GUI packages (`pip install -e ".[gui]"` from the source folder), start the wizard from a terminal:
 
 ```bash
 fillet wizard                      # open the wizard
@@ -52,17 +52,17 @@ The steps are listed on the left; click one to jump to it (Alt+1 to Alt+9 jump t
 
 | Page | What you do there |
 |---|---|
-| Pre-setup | A skippable explanation of the three databases Fillet needs (NCBI nt, NCBI taxonomy, KrakenUniq screening database) and of the plausibility table, with buttons to set them up. Sizes and times quoted there were measured on our host (128 cores, 2 TB RAM): nt about 1.0 TB (about 13 h to download), taxonomy about 4.5 GB, full-size KrakenUniq database about 740 GB (about 20 h with 102 threads), and each regional batch later builds an alignment database of 450-560 GB in 40-48 h. They are single measurements, not guarantees |
+| Pre-setup | A skippable explanation of the three databases Fillet needs (NCBI nt, NCBI taxonomy, KrakenUniq screening database) and of the plausibility table, with buttons to set them up. Sizes and times quoted there were measured on a 128-core, 2 TB RAM Linux server: nt about 1.0 TB (about 13 h to download), full-size KrakenUniq database about 740 GB (about 20 h with about 100 threads), and each regional batch later builds an alignment database of 450-560 GB in 40-48 h. They are single measurements, not guarantees; the one table of sizes and times is the [Resources table](INSTALLATION.md#resources) |
 | Welcome | Read what Fillet needs, check the tools found on this computer (and whether the FlyGuide folder, needed for modern GBIF records in per-sample plausibility, was found; it is optional), open a recent profile |
 | Mode | Name the run and choose what you want to do |
 | Set up databases | Only for the database workflow: choose what to download or build and where it goes |
 | Site | Only for the site workflow: mark a place on the map, give the age, build a plausibility table (see below) |
 | Databases | One-time choice of the three databases (see the local database registry below) |
-| Samples | Point to the sample sheet (batch) or the reads or alignments (single sample, reclassify); the sheet is shown as a table that you can edit. Two tabs: Libraries (the columns a run needs) and Full metadata (all 28 columns); either can be popped out into its own window |
+| Samples | Point to the sample sheet (batch) or the reads or alignments (single sample, reclassify); the sheet is shown as a table that you can edit. Two tabs: Libraries (the columns a run needs) and Full metadata (every column of the sheet); either can be popped out into its own window |
 | Fossil | Optional: list the organisms already known from the excavation (a table with a taxon type-ahead, at site or sample level). Taxa listed here are treated as confirmed by the plausibility step |
 | Plausibility | Highly recommended, done after the sample metadata is loaded: say how ecological plausibility is checked (none, one regional table, or per sample) |
 | Key decisions | The few choices that change results the most, each with a recommended value and the reason |
-| Advanced | Every other option, grouped as in the pipeline, with its default and what it does (filter box on top) |
+| Advanced | Every other option, grouped as in the pipeline, with its default and what it does (filter box on top). In the alignment group, LAST aligns each read over its whole length by default (`lastal -T 1`), so terminal damage is measured rather than clipped away; `--no-last-whole-read` restores local alignment |
 | Compute | Threads and the output folder |
 | Review | The summary, the settings that differ from the defaults and why, the checks, and previews of the files that will be written |
 | Save and launch | Choose a folder, save, and optionally start the run |
@@ -74,22 +74,26 @@ A complete list of every option, its flag, default, status and reason is in [OPT
 
 ### Key decisions
 
-The Key decisions page asks the ten questions that change results the most. Each card shows the question, the recommended
-answer and why, the current value, what changes if you change it, and editors for the options involved (or a link to the
-page where they are set). Answering nothing keeps the defaults.
+The Key decisions page shows three choices worth a conscious decision (K1, K3, K8; two for a single sample, which has no shared database). Each card is one question with one
+badge (`Recommended: X`, or `Changed (recommended: X)` when you moved it), a one-line reason, the setting itself with a `?`
+right after its name, and a collapsed "More detail" (when to change it, risk, measured effect). "Decided on other pages"
+lists K5, K6, K7 and K10 with their live state (a `!` when there are no blank controls or a library lacks its UDG
+treatment) and a link. "More key decisions (advanced)" holds K2, K4 and K9; it opens by itself when something inside is changed
+or has an error. The options that moved to Advanced stay reachable ("Related fine-tuning (N settings, M changed) is on
+Advanced ->"), and "Reset all to recommended" still puts them back. Answering nothing keeps the defaults.
 
 | Card | Question | Where set |
 |---|---|---|
 | K1 | Which reference sequences should the database contain? (`--ref-mode`; default `organelles-prokaryotes`; the choices `organelles-only`, `organelles-markers` and `full` are not offered because per-kingdom caps override them for every taxon of known kingdom, so they would change nothing; they stay valid on the command line and a loaded profile that holds one still shows it) | on the card |
-| K2 | How strict should the first screening be? (`--min-kraken-unique-kmers`, `--min-kraken-reads`, screener) | on the card; screening database on Databases |
-| K3 | How should ancient-DNA damage be used? (`--damage-mode`) | on the card |
-| K4 | Should broad groups above genus also be judged by the second authenticity score? (composite authenticity cut-offs) | on the card; recommendation: keep every default |
-| K5 | Should geography and age inform the result? | Plausibility page |
-| K6 | Do you have negative controls (blanks)? | Samples page |
-| K7 | How were the libraries built? (platform, UDG treatment) | Samples page |
-| K8 | One shared reference database for the batch? (`--shared-db`, `--max-seqs-per-taxon`) | on the card; reuse of an existing LAST database on Databases |
-| K9 | Is the community of a special kind? (`--mode`) | on the card |
-| K10 | How much of the computer should the run use? | Compute page |
+| K2 | How strict should the first screening be? (`--min-kraken-unique-kmers`, `--min-kraken-reads`; the screener is on Advanced and Databases) | in "More key decisions" |
+| K3 | How should ancient-DNA damage be used? (`--damage-mode`; the damage threshold is on Advanced) | on the card |
+| K4 | Should broad groups above genus also be judged by the second authenticity score? (first cut-off, composite version, minimum direct reads; the v2 cut-offs and the outside-best-hit options are on Advanced) | in "More key decisions"; recommendation: keep every default |
+| K5 | Should geography and age inform the result? | checklist; Plausibility page |
+| K6 | Do you have negative controls (blanks)? | checklist; Samples page |
+| K7 | How were the libraries built? (platform, UDG treatment) | checklist; Samples page |
+| K8 | One shared reference database for the batch? (`--shared-db`; `--max-seqs-per-taxon` is on Advanced) | on the card; reuse of an existing LAST database on Databases |
+| K9 | Is the community of a special kind? (`--mode`; the profile `mixed` equals `auto` today) | in "More key decisions" |
+| K10 | How much of the computer should the run use? | checklist; Compute page |
 
 Every setting carries a four-part tooltip (what it is, why that default, what it changes, when to change it) and a status
 (validated, provisional, opt-in, experimental, deprecated) so that settings outside the validated v1 defaults are marked.
@@ -104,11 +108,9 @@ in the window with a progress screen or hand the build to the terminal (`fillet 
 reopens the wizard afterwards on the finished table). A regional table with none set raises a warning. Bounding box,
 margin and age are saved in the profile.
 
-A new run opens on the per-sample mode (the command-line default). The mode a new run opens with is one named constant,
-`NEW_RUN_DEFAULT_MODE` in `src/fillet/wizard/plausmodel.py`; setting it to `MODE_REGIONAL` opens new runs on the curated
-regional table instead (the route the validated runs used). This is a maintainer decision and is not changed by default.
-Plausibility is therefore ON for every new run (per-sample), and the top of the Plausibility page says so in one line
-("Plausibility is ON for this run ..." or, in the other modes, what is missing).
+A new run opens on per-sample plausibility (the command-line default), so plausibility is on for every new run; the top of
+the Plausibility page says so in one line ("Plausibility is ON for this run ..." or, in the other modes, what is missing). For
+offline or exactly repeatable runs, choose one curated regional table.
 
 #### Checking the plausibility setup, and what to do when it fails
 
@@ -225,11 +227,23 @@ The Save and launch page saves the files and then starts the run in the way you 
 | In this window | The run starts as a child of the wizard and its output appears in a console; closing the window stops it. |
 | Do not start | Only the files are written. |
 
+Before and after you press Save, the page lists the files with their full paths (a "Files" card: before Save it is titled
+"Files that Save writes", after Save "Saved N files into <folder>" with the paths that were written) and a "Commands" card
+with every command that starts and follows the run, each with a Copy button. "Copy all commands" puts them on the
+clipboard; "Save commands to file..." writes them to a text file you choose (default `<folder>/<name>.commands.txt`) and
+then says "Commands saved" with the full path. The commands file is written only by that button, never by Save.
+
 You can also start a saved run later: `bash launch_<name>.sh` (background), `bash launch_<name>.sh --print` (show the
 command and start nothing) or `bash launch_<name>.sh --foreground` (run in the terminal).
 
 ### Checks and reminders before launch
 
+* **Already have the databases?** The top of the Pre-setup page has a card where you enter the folder of each database you
+  already have (NCBI nt BLAST, NCBI taxonomy, KrakenUniq). Each folder is checked as you type; "Find them in a folder..."
+  looks for all three; "Save and register" registers the good ones in the database registry (`registered_manually`) and
+  stores them in the per-user paths file (`~/.config/fillet/user_paths.toml`, or the file named by `FILLET_USER_PATHS`), and
+  the confirmation names both files. Every new run is filled from that file when it reaches the Databases step. The card
+  is open while a database is missing and collapses once all three are valid.
 * **Database status.** The Pre-setup and Databases pages show, for each of the three databases, a green check when it is
   set up, its snapshot date and build information (read from manifests and file dates only; the screening database
   itself is never opened). If one is already set up the page says so and offers a secondary "Create new". A pairing
@@ -247,15 +261,16 @@ command and start nothing) or `bash launch_<name>.sh --foreground` (run in the t
 
 * **Autosave and recovery.** The wizard keeps an autosaved draft of the run you are setting up (profile, edited sample
   sheet, fossil table) with a short history of snapshots. After a crash or an accidental close the next start offers
-  "Recover your work": Recover draft, Open draft (read only), Keep for later, Discard draft, Decide later. Discarding moves
-  the files to a `_discarded` folder; nothing is deleted. The folder is `~/.config/fillet/wizard_drafts`
+  "Recover your work": Recover draft, Open draft (read only), Keep for later, Delete draft, Decide later. Delete draft asks
+  first, then deletes the draft's folder for good (it cannot be undone); a draft that an open wizard window is using is
+  never deleted, and only folders directly inside the drafts folder can be deleted. The folder is `~/.config/fillet/wizard_drafts`
   (`$FILLET_DRAFTS_DIR` overrides it).
 * **Templates.** A templates bar offers empty tables with the real column names (metadata sheet in Essential, Ecology and
   Full variants, fossil table, plausible-taxa, never-implausible and captive-prone lists, regional table) with an
   explanatory columns file. Fill one in with a spreadsheet program, save it as tab-separated text and load it with "Load a
   filled template"; the wizard says in plain words whether a run can read it. A file is never overwritten.
-* **Per-user paths.** Database folders you choose are remembered per user in `fillet_user_paths.local.toml` and pre-fill
-  later runs.
+* **Per-user paths.** Database folders you choose are remembered in `~/.config/fillet/user_paths.toml` (`$FILLET_USER_PATHS`
+  overrides it) and pre-fill later runs.
 * **Reproducibility manifest.** Every save also writes `<name>.fillet_run.manifest.json`: time, Fillet version, tool
   versions, database identities and dates, input file sizes and times (a checksum only for small files), the profile's
   checksum and the non-default settings. It never makes a save fail.
@@ -367,7 +382,7 @@ per-library folder. Only with `--no-shared-db` does it hold one sub-folder per l
 
 ## Troubleshooting
 
-* **"The launch wizard window needs the optional GUI packages".** Install them with `pip install fillet[gui]`, or use
+* **"The launch wizard window needs the optional GUI packages".** Install them with `pip install -e ".[gui]"` from the source folder, or use
   `fillet wizard --text`.
 * **The window does not appear over SSH.** Use `fillet wizard --text`, or run `fillet wizard` where a display is
   available and move the saved profile to the server; `fillet run --profile` works without a display.

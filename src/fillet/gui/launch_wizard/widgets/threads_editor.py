@@ -152,6 +152,9 @@ class ThreadsEditor(QWidget):
 
     def showEvent(self, event: Any) -> None:  # noqa: N802
         super().showEvent(event)
+        from .scroll_page import widget_in_transit
+        if widget_in_transit(self):
+            return
         self.refresh_host()
 
     # ------------------------------------------------------------------ editing

@@ -1,6 +1,6 @@
 """Advanced page (design 6.8): every other setting, grouped by pipeline stage.
 
-A toolbar (filter text, level, "changed only", preset and Reset all) sits above collapsible sections in pipeline
+A one-line toolbar (filter text, the "Show" buttons Commonly changed / All / Changed only, preset and Reset all) sits above collapsible sections in pipeline
 order. Rows are created the first time a section opens, and a filter only touches rows whose visibility changes, so
 the page stays fast with several hundred settings. A changed value is always shown, whatever the level or the filter
 text would say, so a hidden change cannot go unnoticed. Settings that have no effect in this version are listed at the
@@ -12,7 +12,7 @@ from __future__ import annotations
 from typing import Any, Dict, Optional
 
 from qtpy.QtCore import Qt, QTimer
-from qtpy.QtWidgets import (QCheckBox, QComboBox, QHBoxLayout, QLabel, QLineEdit, QPushButton, QVBoxLayout, QWidget)
+from qtpy.QtWidgets import (QButtonGroup, QComboBox, QHBoxLayout, QLabel, QLineEdit, QPushButton, QVBoxLayout, QWidget)
 
 from fillet.wizard import optionrows as rows
 
@@ -50,16 +50,27 @@ class AdvancedPage(RowPageBase):
         bar = QHBoxLayout()
         bar.setSpacing(SPACE_S)
         self.filter_edit = QLineEdit()
-        self.filter_edit.setPlaceholderText("Filter by name or text")
+        self.filter_edit.setPlaceholderText("Filter by name, flag or text")
         self.filter_edit.setClearButtonEnabled(True)
         self.filter_edit.setAccessibleName("Filter settings")
         self.filter_edit.setToolTip("Search the name, summary, command-line flag and key (Ctrl+F)")
-        self.level_combo = QComboBox()
-        for level in rows.SHOWN_LEVELS:
-            self.level_combo.addItem("Level: %s" % rows.LEVEL_TITLES[level], level)
-        self.level_combo.setAccessibleName("Level shown")
-        self.level_combo.setToolTip("Common shows the most used settings; Advanced adds the rest; Expert adds internals")
-        self.changed_only = QCheckBox("Changed only")
+        show_label = QLabel("Show:")
+        show_label.setProperty("role", "dim")
+        # Segmented buttons replace the level combo and the "changed only" check box. "Commonly changed" is the common
+        # level, "All" is every level (the Expert internals stay at the end), "Changed only" lists just what you changed.
+        self.show_common = QPushButton("Commonly changed")
+        self.show_all = QPushButton("All")
+        self.changed_only = QPushButton("Changed only")
+        self._show_group = QButtonGroup(self)
+        self._show_group.setExclusive(True)
+        for b, tip in ((self.show_common, "The most used settings"),
+                       (self.show_all, "Every setting, including the expert internals at the end"),
+                       (self.changed_only, "Only the settings you changed")):
+            b.setCheckable(True)
+            b.setAutoDefault(False)
+            b.setToolTip(tip)
+            self._show_group.addButton(b)
+        self.show_common.setChecked(True)
         self.preset_combo = QComboBox()
         self.preset_combo.setAccessibleName("Preset")
         self.apply_button = QPushButton("Apply")
@@ -68,27 +79,39 @@ class AdvancedPage(RowPageBase):
         self.reset_button = QPushButton("Reset all")
         self.reset_button.setAutoDefault(False)
         self.reset_button.setToolTip("Put every changed setting back to its default (paths and the Samples and Databases pages are kept)")
-        for combo in (self.level_combo, self.preset_combo):
-            combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
-            combo.setMinimumContentsLength(14)
-        for w, stretch in ((self.filter_edit, 1), (self.level_combo, 0), (self.changed_only, 0)):
-            bar.addWidget(w, stretch)
+        self.preset_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.preset_combo.setMinimumContentsLength(7)
+        self.preset_combo.setMaximumWidth(150)
+        self.filter_edit.setMinimumWidth(110)
+        # Two short lines (filter and Show buttons; preset and Reset all) so nothing is cut off beside the help panel.
+        bar.addWidget(self.filter_edit, 1)
+        bar.addWidget(show_label)
+        for b in (self.show_common, self.show_all, self.changed_only):
+            bar.addWidget(b)
         lay.addLayout(bar)
         bar2 = QHBoxLayout()
         bar2.setSpacing(SPACE_S)
-        for w, stretch in ((self.preset_combo, 1), (self.apply_button, 0), (self.reset_button, 0)):
-            bar2.addWidget(w, stretch)
+        preset_label = QLabel("Preset:")
+        preset_label.setProperty("role", "dim")
+        bar2.addWidget(preset_label)
+        for w in (self.preset_combo, self.apply_button):
+            bar2.addWidget(w)
+        bar2.addStretch(1)
+        bar2.addWidget(self.reset_button)
         lay.addLayout(bar2)
 
+        counts = QVBoxLayout()                  # the two counter lines wrap instead of widening the page
+        counts.setSpacing(0)
         self.count_label = QLabel("")
         self.count_label.setAccessibleName("Changed settings count")
         self.count_label.setWordWrap(True)
         self.shown_label = QLabel("")
-        self.shown_label.setWordWrap(True)
         self.shown_label.setProperty("role", "dim")
         self.shown_label.setAccessibleName("Settings shown")
-        lay.addWidget(self.count_label)
-        lay.addWidget(self.shown_label)
+        self.shown_label.setWordWrap(True)
+        counts.addWidget(self.count_label)
+        counts.addWidget(self.shown_label)
+        lay.addLayout(counts)
 
         self.sections_layout = QVBoxLayout()
         self.sections_layout.setSpacing(SPACE_S)
@@ -100,7 +123,8 @@ class AdvancedPage(RowPageBase):
         self._filter_timer.setInterval(FILTER_DELAY_MS)
         self._filter_timer.timeout.connect(self.apply_filter)
         self.filter_edit.textChanged.connect(lambda _text: self._filter_timer.start())
-        self.level_combo.currentIndexChanged.connect(lambda _index: self._on_level())
+        self.show_common.toggled.connect(lambda checked: checked and self._on_level())
+        self.show_all.toggled.connect(lambda checked: checked and self._on_level())
         self.changed_only.toggled.connect(lambda _checked: self.apply_filter())
         self.apply_button.clicked.connect(lambda _checked=False: self.apply_selected_preset())
         self.reset_button.clicked.connect(lambda _checked=False: self.reset_all())
@@ -113,12 +137,12 @@ class AdvancedPage(RowPageBase):
         return dict(self._sections)
 
     def shown_level(self) -> str:
-        return str(self.level_combo.currentData() or "common")
+        """``common`` for "Commonly changed"; ``expert`` (every level) for "All" and "Changed only"."""
+        return "common" if self.show_common.isChecked() else "expert"
 
     def set_level(self, level: str) -> None:
-        idx = self.level_combo.findData(level)
-        if idx >= 0:
-            self.level_combo.setCurrentIndex(idx)
+        """``common`` selects "Commonly changed"; ``advanced`` and ``expert`` select "All"."""
+        (self.show_common if level == "common" else self.show_all).setChecked(True)
 
     def _clear_sections(self) -> None:
         for section in list(self._sections.values()) + ([self._not_wired] if self._not_wired else []):
@@ -136,7 +160,7 @@ class AdvancedPage(RowPageBase):
         self._workflow = state.workflow
         self.rebuilds += 1
         for plan in rows.section_plan(state.workflow):
-            section = CollapsibleSection(plan.group_id, plan.title, plan.records, self._row_factory)
+            section = CollapsibleSection(plan.group_id, plan.title, plan.records, self._row_factory, show_total=True)
             self._sections[plan.group_id] = section
             self.sections_layout.addWidget(section)
         unwired = rows.unwired_records(state.workflow)
@@ -182,7 +206,7 @@ class AdvancedPage(RowPageBase):
         if rec is None:
             return False
         if self.changed_only.isChecked():
-            self.changed_only.setChecked(False)
+            self.show_common.setChecked(True)
         if self.filter_edit.text():
             self.filter_edit.clear()
         cat = state.catalogue
@@ -223,10 +247,13 @@ class AdvancedPage(RowPageBase):
             total_shown += len(ids)
             total_hidden += sum(1 for r in section.records if r.id not in shown
                                 and rows.visible_in_advanced(state, r, "expert", tokens, changed_only))
-        text = "Showing %d setting%s at this level." % (total_shown, "" if total_shown == 1 else "s")
+        what = "changed" if changed_only else ("commonly changed" if level == "common" else "")
+        text = "Showing %d %ssetting%s" % (total_shown, what + " " if what else "", "" if total_shown == 1 else "s")
         if total_hidden:
-            text += " %d more match%s at a higher level." % (total_hidden, "es" if total_hidden == 1 else "")
-        self.shown_label.setText(text)
+            text += " (%d more in All)" % total_hidden
+        self.shown_label.setText("- " + text + ".")
+        for section in self._sections.values():
+            section.set_changed_count(section.changed_count())
 
     def _on_level(self) -> None:
         self._fill_presets()

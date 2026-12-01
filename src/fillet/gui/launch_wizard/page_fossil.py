@@ -13,7 +13,7 @@ from __future__ import annotations
 import os
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-from qtpy.QtCore import QModelIndex, QStringListModel, Qt, QTimer
+from qtpy.QtCore import QEvent, QModelIndex, QStringListModel, Qt, QTimer
 from qtpy.QtWidgets import (QComboBox, QCompleter, QFileDialog, QGridLayout, QGroupBox, QHBoxLayout, QLabel, QLineEdit, QListWidget,
                             QListWidgetItem, QMenu, QMessageBox, QPushButton, QSizePolicy, QToolButton, QVBoxLayout, QWidget)
 
@@ -242,6 +242,7 @@ class FossilPage(WizardPageBase):
         self.taxon_edit.setPlaceholderText("start typing: bison, Bovidae, Jefferson's ground sloth, Poaceae ...")
         self.taxon_edit.setClearButtonEnabled(True)
         self.taxon_edit.textEdited.connect(self._on_taxon_edited)
+        self.taxon_edit.installEventFilter(self)                 # focusing the box asks for the lookup (never merely showing the page)
         self.taxon_edit.returnPressed.connect(self._on_taxon_enter)
         self._completion_model = QStringListModel(self)
         self._completer = QCompleter(self._completion_model, self)
@@ -266,14 +267,17 @@ class FossilPage(WizardPageBase):
         self.scope_combo.addItem("Chosen samples", ft.SCOPE_SAMPLE)
         self.scope_combo.setAccessibleName("Applies to")
         self.scope_combo.currentIndexChanged.connect(self._apply_scope)
-        grid.addWidget(self.scope_combo, r, 1)
+        grid.addWidget(self.scope_combo, r, 1, 1, 3)
+        r += 1                                      # the site gets its own line: two combos side by side did not fit
         self.site_label = QLabel("Site")
-        grid.addWidget(self.site_label, r, 2)
+        grid.addWidget(self.site_label, r, 0)
         self.site_combo = QComboBox()
         self.site_combo.setEditable(True)
         self.site_combo.setAccessibleName("Site")
         self.site_combo.currentTextChanged.connect(self._refresh_samples)
-        grid.addWidget(self.site_combo, r, 3)
+        grid.addWidget(self.site_combo, r, 1, 1, 3)
+        for combo in (self.scope_combo, self.site_combo):
+            combo.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         r += 1
         self.samples_label = QLabel("Samples")
         grid.addWidget(self.samples_label, r, 0, Qt.AlignmentFlag.AlignTop)
@@ -309,6 +313,9 @@ class FossilPage(WizardPageBase):
         self.evidence_combo.addItem("")
         self.evidence_combo.addItems(list(ft.EVIDENCE_TYPES))
         self.evidence_combo.setAccessibleName("Evidence type")
+        self.evidence_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.evidence_combo.setMinimumContentsLength(9)
+        self.evidence_combo.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         grid.addWidget(self.evidence_combo, r, 1)
         grid.addWidget(QLabel("Source"), r, 2)
         self.source_edit = QLineEdit()
@@ -568,7 +575,7 @@ class FossilPage(WizardPageBase):
         if self._index_files is not None and files.key() == self._index_files.key() and self._index_state in ("loading", "ready"):
             return
         if not self._index_wanted():
-            # Reading the full taxonomy is slow: wait until the page is shown, a taxon is typed or the table has records.
+            # Reading the full taxonomy is slow (about 30 s): wait until the user asks (types or focuses the taxon box, loads a table).
             self._index_files = None
             self._index_state = "waiting"
             self._index_pending = state
@@ -582,7 +589,7 @@ class FossilPage(WizardPageBase):
                            lambda result, error: self._on_index_loaded(files, result, error))
 
     def _index_wanted(self) -> bool:
-        return bool(self._index_demand or self.isVisible() or self._model.sheet().rows or self.taxon_edit.text().strip())
+        return bool(self._index_demand or self.taxon_edit.text().strip())
 
     def ensure_index(self) -> None:
         """Start reading the run's taxonomy now when it was held back (a hidden page does not read it until needed)."""
@@ -590,10 +597,11 @@ class FossilPage(WizardPageBase):
         if self._index_pending is not None and self._state is not None:
             self._start_index(self._state)
 
-    def showEvent(self, event: Any) -> None:  # noqa: N802
-        super().showEvent(event)
-        if self._index_pending is not None:
+    def eventFilter(self, obj: Any, event: Any) -> bool:  # noqa: N802
+        taxon_edit = getattr(self, "taxon_edit", None)           # the page's own content filter fires while it is being built
+        if taxon_edit is not None and obj is taxon_edit and event.type() == QEvent.Type.FocusIn:
             self.ensure_index()
+        return super().eventFilter(obj, event)
 
     def _on_index_loaded(self, files: ft.TaxonomyFiles, index: Any, error: Optional[str]) -> None:
         if self._index_files is None or files.key() != self._index_files.key():
@@ -627,7 +635,7 @@ class FossilPage(WizardPageBase):
         text = {
             "none": "No NCBI taxonomy is set on the Databases page, so taxa cannot be looked up. A taxon you type is saved "
                     "exactly as typed; use the scientific name or the NCBI taxid.",
-            "waiting": "The NCBI taxonomy of this run is read for the taxon lookup when you first use this page.",
+            "waiting": "Name lookup loads when you type (takes about 30 s the first time).",
             "loading": "Reading the NCBI taxonomy for the taxon lookup. This can take a minute; the table can be edited meanwhile.",
             "ready": "Taxon lookup is ready: it works offline from the NCBI taxonomy of this run.",
             "failed": "The taxonomy could not be read (%s), so taxa cannot be looked up. A taxon you type is saved as typed." % (self.taxonomy_error or "unknown error"),
@@ -746,6 +754,8 @@ class FossilPage(WizardPageBase):
         finally:
             self._loading = False
         self._set_option(path)
+        if path:
+            self.ensure_index()                                 # the user chose a table: its names get resolved
         self._load_path(path)
         return True
 
@@ -765,6 +775,8 @@ class FossilPage(WizardPageBase):
             return
         self._owned = False
         self._set_option(path)
+        if path:
+            self.ensure_index()
         self._load_path(path)
 
     def _load_path(self, path: str) -> None:
@@ -814,8 +826,6 @@ class FossilPage(WizardPageBase):
         self._after_set()
 
     def _after_set(self) -> None:
-        if self._index_pending is not None and self._model.sheet().rows:
-            self.ensure_index()
         self._fit_columns()
         self._model.revalidate()
         self._update_status()

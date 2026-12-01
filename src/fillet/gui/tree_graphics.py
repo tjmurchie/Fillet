@@ -40,6 +40,9 @@ def set_spoke_context(ctx) -> None:
 from .spider_widget import _NA_RADIUS_FRAC as _SPIDER_NA_RADIUS_FRAC
 from ..authenticity_spokes import worst_sample_tier_and_badge
 from ..authenticity_spokes import TIER_SHORT as _TIER_SHORT, TIER_GLYPHS as _TIER_GLYPHS
+from .. import tier_symbols as _tier_symbols
+from .. import badges as _badges
+from ..tier_symbols import paint_tier_symbol as _paint_tier_symbol, html_glyph as _tier_html_glyph  # noqa: F401
 from ..authenticity_spokes import tier_fraction_text as _tier_fraction_text, node_tier_scheme as _node_tier_scheme
 from ..authenticity_spokes import damage_counted as _spoke_damage_counted  # noqa: F401  (kept for importers)
 from ..authenticity_spokes import (
@@ -593,14 +596,16 @@ def _node_passes_support(node: "_LayoutNode", sf: str) -> bool:
 
 # ─── Graphics items ────────────────────────────────────────────────────────────
 
+# Tier-mode node fill = the tier SYMBOL colours (one variable, one colour code: tier 1 is gold everywhere).
+# Source of truth: tier_symbols.palette() / FLAG_RED.
 _AUTH_TIER_COLORS = {
-    1: QColor("#50b840"),   # logo green  — highest authenticity
-    2: QColor("#3498e0"),   # logo blue
-    3: QColor("#c8a010"),   # logo gold
-    4: QColor("#e08028"),   # logo orange
-    5: QColor("#7890a0"),   # blue-grey   — minimal evidence
-    0: QColor("#e03838"),   # logo red    — flagged (c5 / legacy files)
-    6: QColor("#e03838"),   # logo red    — flagged (scheme c6, W24)
+    1: QColor(_tier_symbols.fill_colour(1)),   # gold
+    2: QColor(_tier_symbols.fill_colour(2)),   # silver
+    3: QColor(_tier_symbols.fill_colour(3)),   # sky blue
+    4: QColor(_tier_symbols.fill_colour(4)),   # reddish purple
+    5: QColor(_tier_symbols.fill_colour(5)),   # grey
+    0: QColor(_tier_symbols.FLAG_RED),         # red    — flagged (c5 / legacy files)
+    6: QColor(_tier_symbols.FLAG_RED),         # red    — flagged (scheme c6, W24)
 }
 
 
@@ -748,6 +753,89 @@ def _comparison_color(node: "_LayoutNode", sample_a: str, sample_b: str) -> "QCo
         return _CMP_B_COLOR.lighter(int(100 + 60 * (1 - strength)))
 
 
+class _BadgeConfig:
+    """Badge display settings shared by every node of one tree view (families on, size in px, detail, intensity)."""
+
+    def __init__(self, view=None):
+        self.view = view
+        self.families = frozenset(_badges.FAMILIES)
+        self.size: int = _badges.DEFAULT_SIZE
+        self.detail: str = _badges.DEFAULT_DETAIL
+        self.intensity: int = _badges.DEFAULT_INTENSITY
+
+    def zoom(self) -> float:
+        try:
+            return float(self.view.transform().m11()) if self.view is not None else 1.0
+        except Exception:
+            return 1.0
+
+
+class _BadgeStripItem(QGraphicsItem):
+    """The node's badge strip: a child item at a CONSTANT screen size (ItemIgnoresTransformations), drawn to the right
+    of the node rim, never on top of the node. One strip paints all of the node's badges via ``badges.paint_strip``,
+    the same painter the Legend uses. What is drawn depends on the detail setting and the zoom (level of detail)."""
+
+    def __init__(self, node_item: "_NodeItem", badges_list, cfg: _BadgeConfig):
+        super().__init__(node_item)
+        self.setFlag(QGraphicsItem.ItemIgnoresTransformations, True)
+        self.setAcceptedMouseButtons(Qt.NoButton)   # clicks fall through to the view's own hit-testing
+        self.setAcceptHoverEvents(True)             # hovering the strip shows the node's caption card
+        self._node = node_item
+        self._badges = list(badges_list)
+        self._cfg = cfg
+
+    # -- level of detail -------------------------------------------------------------------------------------
+    def focused(self) -> bool:
+        n = self._node
+        return bool(n.isSelected() or n._selected_override or n._multi_selected or n._hovered)
+
+    def overview(self) -> bool:
+        return _badges.is_overview(self._cfg.zoom())
+
+    def shown(self) -> list:
+        return _badges.visible_badges(self._badges, self._cfg.families, self._cfg.detail,
+                                      overview=self.overview(), focused=self.focused())
+
+    def badge_px(self) -> float:
+        """Drawn size in screen pixels (overview strips are slightly smaller)."""
+        s = float(self._cfg.size)
+        if self._cfg.detail != "all" and self.overview() and not self.focused():
+            s *= _badges.OVERVIEW_SCALE
+        return s
+
+    def shown_width_px(self) -> float:
+        return _badges.strip_width(len(self.shown()), self.badge_px())
+
+    # -- geometry (screen pixels; the item ignores the view transform) --------------------------------------------
+    def _max_width(self) -> float:
+        fams = [b for b in self._badges if b.family in self._cfg.families]
+        return _badges.strip_width(len(fams), float(self._cfg.size))
+
+    def boundingRect(self) -> QRectF:
+        h = float(self._cfg.size) * 1.15 + 4.0
+        return QRectF(0.0, -h / 2.0, _badges.RIM_GAP + self._max_width() + 3.0, h)
+
+    def shape(self) -> QPainterPath:
+        path = QPainterPath()
+        h = float(self._cfg.size) * 1.15
+        path.addRect(QRectF(_badges.RIM_GAP, -h / 2.0, max(0.0, self.shown_width_px()), h))
+        return path
+
+    def paint(self, painter, option=None, widget=None) -> None:
+        shown = self.shown()
+        if not shown:
+            return
+        painter.setOpacity(max(0.0, min(1.0, self._cfg.intensity / 100.0)))
+        _badges.paint_strip(painter, shown, _badges.RIM_GAP, 0.0, self.badge_px())
+
+    # -- forward hover to the node so the caption card (tooltip) works over the strip too ------------------------
+    def hoverEnterEvent(self, event) -> None:
+        self._node.hoverEnterEvent(event)
+
+    def hoverLeaveEvent(self, event) -> None:
+        self._node.hoverLeaveEvent(event)
+
+
 class _NodeItem(QGraphicsEllipseItem):
     """A clickable node circle (pie chart or coxcomb for multi-sample).
 
@@ -759,8 +847,11 @@ class _NodeItem(QGraphicsEllipseItem):
                  color: QColor, sample_colors: Dict[str, QColor],
                  review_mark: str = "", display_mode: str = "pie",
                  ltr_layout: bool = False, dark_taxon: bool = False,
-                 color_by: str = "support"):
+                 color_by: str = "support",
+                 badge_cfg: Optional[_BadgeConfig] = None, rim_extra: float = 0.0):
         super().__init__(-radius, -radius, radius * 2, radius * 2)
+        self._strip: Optional[_BadgeStripItem] = None
+        self._hovered = False
         self.layout_node = layout_node
         self._dark_taxon = dark_taxon
         self._color = _DARK_TAXON_COLOR if dark_taxon else color
@@ -819,6 +910,29 @@ class _NodeItem(QGraphicsEllipseItem):
             self.setBrush(QBrush(color))
             self.setPen(QPen(color.darker(140), 1.2))
 
+        # Badge strip (badges.py): ordered data model + ONE child item at constant screen size beside the node.
+        self._badge_list = _badges.node_badges(layout_node, review_mark)
+        if badge_cfg is not None and self._badge_list:
+            self._strip = _BadgeStripItem(self, self._badge_list, badge_cfg)
+            self._strip.setPos(radius + rim_extra, 0.0)
+
+    def badge_list(self):
+        return list(self._badge_list)
+
+    def update(self, *args) -> None:      # keep the strip (level of detail follows selection/hover) in step
+        super().update(*args)
+        strip = getattr(self, "_strip", None)
+        if strip is not None:
+            strip.update()
+
+    def itemChange(self, change, value):
+        out = super().itemChange(change, value)
+        if change == QGraphicsItem.ItemSelectedHasChanged:
+            strip = getattr(self, "_strip", None)
+            if strip is not None:
+                strip.update()
+        return out
+
     def set_label(self, text: str, font: QFont, color: QColor,
                   offset_x: float, offset_y: float) -> None:
         """Attach a text label as a child item at the given node-relative offset."""
@@ -831,7 +945,9 @@ class _NodeItem(QGraphicsEllipseItem):
         self._label_item = lbl
 
     def hoverEnterEvent(self, event) -> None:
-        """Show tooltip immediately on hover — bypasses the OS delay."""
+        """Show tooltip immediately on hover — bypasses the OS delay. Hovering also shows the node's full badge strip."""
+        self._hovered = True
+        self.update()
         tip = self.toolTip()
         if tip:
             sp = event.screenPos()
@@ -841,6 +957,8 @@ class _NodeItem(QGraphicsEllipseItem):
         super().hoverEnterEvent(event)
 
     def hoverLeaveEvent(self, event) -> None:
+        self._hovered = False
+        self.update()
         QToolTip.hideText()
         super().hoverLeaveEvent(event)
 
@@ -1104,140 +1222,12 @@ class _NodeItem(QGraphicsEllipseItem):
             painter.setPen(pen)
             painter.drawEllipse(rect.adjusted(-3, -3, 3, 3))
 
-        # Review mark badge (top-right of node)
-        if self._review_mark in _REVIEW_COLORS:
-            badge_r = max(4.0, r * 0.45)
-            bx = r - badge_r * 0.5
-            by = -r - badge_r * 0.5
-            badge_color = _REVIEW_COLORS[self._review_mark]
-            painter.setBrush(QBrush(badge_color))
-            painter.setPen(QPen(QColor("#0d1117"), 1.0))
-            painter.drawEllipse(QRectF(bx - badge_r, by - badge_r, badge_r * 2, badge_r * 2))
-            font = QFont("Segoe UI", max(5, int(badge_r * 1.1)), QFont.Bold)
-            painter.setFont(font)
-            painter.setPen(QPen(QColor("#0d1117")))
-            painter.drawText(
-                QRectF(bx - badge_r, by - badge_r, badge_r * 2, badge_r * 2),
-                Qt.AlignCenter, _REVIEW_LABELS[self._review_mark]
-            )
-
-        # Evidence tier badge (bottom-left of node)
-        if self._auth_badge and self._auth_tier is not None:
-            tier_color = _AUTH_TIER_COLORS.get(self._auth_tier, QColor("#7890a0"))
-            badge_r = max(4.0, r * 0.42)
-            bx = -r + badge_r * 0.5
-            by = r - badge_r * 0.5
-            painter.setBrush(QBrush(tier_color))
-            painter.setPen(QPen(QColor("#0d1117"), 0.8))
-            painter.drawEllipse(QRectF(bx - badge_r, by - badge_r, badge_r * 2, badge_r * 2))
-            font = QFont("Segoe UI", max(5, int(badge_r * 1.0)))
-            painter.setFont(font)
-            painter.setPen(QPen(QColor("#0d1117")))
-            painter.drawText(
-                QRectF(bx - badge_r, by - badge_r, badge_r * 2, badge_r * 2),
-                Qt.AlignCenter, self._auth_badge
-            )
-
-        # Fossil support badge (bottom-right of node) — shown when fos_support=True
-        if self._fos_support:
-            badge_r = max(4.0, r * 0.42)
-            bx = r - badge_r * 0.5
-            by = r - badge_r * 0.5
-            painter.setBrush(QBrush(QColor(_FOSSIL_BADGE_COLOR)))
-            painter.setPen(QPen(QColor("#0d1117"), 0.8))
-            painter.drawEllipse(QRectF(bx - badge_r, by - badge_r, badge_r * 2, badge_r * 2))
-            font = QFont("Segoe UI", max(4, int(badge_r * 0.85)))
-            painter.setFont(font)
-            painter.setPen(QPen(QColor("#e8d5ff")))
-            painter.drawText(
-                QRectF(bx - badge_r, by - badge_r, badge_r * 2, badge_r * 2),
-                Qt.AlignCenter, "\U0001F9B4"  # 🦴
-            )
-
-        # Ecological plausibility badge (top-right of node) — teal globe when
-        # eco_support=True (taxon confirmed present in the GBIF/palaeo regional-taxa
-        # list), or a red globe when eco_implausibility_flag/organelle_gap_flag
-        # fired instead (Phase 4 of the graduated-plausibility plan -- these two
-        # states are mutually exclusive: the flag only fires when eco_support is
-        # confidently False, see eco_implausibility_weight's own docstring). Red
-        # intensity is scaled by eco_gate_weight -- closer to 0 (more severe
-        # penalty) draws more saturated/opaque, closer to 1.0 (near no-op, e.g.
-        # the gate fired but the enable_* flag is off so nothing was actually
-        # multiplied) draws lighter, matching plausibility_audit's own "flagged
-        # but not necessarily suppressed" semantics -- this badge is a visual
-        # pointer to check the Plausibility Audit tab, not a verdict on its own.
-        if self._eco_support:
-            badge_r = max(4.0, r * 0.42)
-            bx = r - badge_r * 0.5
-            by = -r + badge_r * 0.5
-            painter.setBrush(QBrush(QColor(_ECO_BADGE_COLOR)))
-            painter.setPen(QPen(QColor("#0d1117"), 0.8))
-            painter.drawEllipse(QRectF(bx - badge_r, by - badge_r, badge_r * 2, badge_r * 2))
-            font = QFont("Segoe UI", max(4, int(badge_r * 0.85)))
-            painter.setFont(font)
-            painter.setPen(QPen(QColor("#d5fff5")))
-            painter.drawText(
-                QRectF(bx - badge_r, by - badge_r, badge_r * 2, badge_r * 2),
-                Qt.AlignCenter, "\U0001F30D"  # 🌍
-            )
-        elif self._eco_gate_flagged:
-            badge_r = max(4.0, r * 0.42)
-            bx = r - badge_r * 0.5
-            by = -r + badge_r * 0.5
-            severity = max(0.0, min(1.0, 1.0 - self._eco_gate_weight))  # 0=no-op .. 1=most severe
-            flag_color = QColor(_ECO_FLAG_BADGE_COLOR).lighter(int(160 - 60 * severity))
-            painter.setBrush(QBrush(flag_color))
-            painter.setPen(QPen(QColor("#0d1117"), 0.8))
-            painter.drawEllipse(QRectF(bx - badge_r, by - badge_r, badge_r * 2, badge_r * 2))
-            font = QFont("Segoe UI", max(4, int(badge_r * 0.85)))
-            painter.setFont(font)
-            painter.setPen(QPen(QColor("#fff5f0")))
-            painter.drawText(
-                QRectF(bx - badge_r, by - badge_r, badge_r * 2, badge_r * 2),
-                Qt.AlignCenter, "\U0001F30D"  # 🌍
-            )
-
-        # Deconvolution badge (top-left of node) — teal "D" when node was deconvolved
-        if self._deconv_sensitivity:
-            badge_r = max(4.0, r * 0.42)
-            bx = -r + badge_r * 0.5
-            by = -r - badge_r * 0.5
-            painter.setBrush(QBrush(QColor(_DECONV_BADGE_COLOR)))
-            painter.setPen(QPen(QColor("#0d1117"), 0.8))
-            painter.drawEllipse(QRectF(bx - badge_r, by - badge_r, badge_r * 2, badge_r * 2))
-            font = QFont("Segoe UI", max(5, int(badge_r * 1.0)), QFont.Bold)
-            painter.setFont(font)
-            painter.setPen(QPen(QColor("#ffffff")))
-            painter.drawText(
-                QRectF(bx - badge_r, by - badge_r, badge_r * 2, badge_r * 2),
-                Qt.AlignCenter, "D"
-            )
-
-        # Conflicted-read fraction badge (bottom-centre) — amber "~" when ≥50% of
-        # direct reads carry the conflicted_cross_clade flag.  Only shown for real
-        # (non-virtual) nodes to avoid confusing the unclassified branch display.
-        # Threshold 0.50: high enough to avoid false alarms at family/order level
-        # (which naturally accumulate cross-clade reads), low enough to catch
-        # genuine cross-species artifacts (marine mammals in terrestrial bone).
-        if (not self._is_virtual_node
-                and self._conflicted_fraction >= 0.50
-                and self.layout_node.direct_reads > 0):
-            badge_r = max(4.0, r * 0.42)
-            bx = 0.0
-            by = r + badge_r * 0.5
-            painter.setBrush(QBrush(QColor(_CONFLICTED_BADGE_COLOR)))
-            painter.setPen(QPen(QColor("#0d1117"), 0.8))
-            painter.drawEllipse(QRectF(bx - badge_r, by - badge_r, badge_r * 2, badge_r * 2))
-            font = QFont("Segoe UI", max(5, int(badge_r * 1.1)), QFont.Bold)
-            painter.setFont(font)
-            painter.setPen(QPen(QColor("#0d1117")))
-            painter.drawText(
-                QRectF(bx - badge_r, by - badge_r, badge_r * 2, badge_r * 2),
-                Qt.AlignCenter, "~"
-            )
+        # Badges (tier symbol, review mark, ecological context, read caveats) are NOT painted here: they live in the
+        # node's _BadgeStripItem child (badges.py painter), beside the node at a constant screen size, so they never
+        # cover the node fill and stay legible at any zoom.
 
     def boundingRect(self) -> QRectF:
-        r = self._radius + 20  # extra room for badges inc. bottom-centre conflicted badge
+        r = self._radius + 6   # selection / search / multi-select rings (badges are a separate child item)
         return QRectF(-r, -r, r * 2, r * 2)
 
 
@@ -1360,25 +1350,20 @@ class _OverlayPanel(QWidget):
 
 # ─── Main view ─────────────────────────────────────────────────────────────────
 
-_REVIEW_COLORS = {
-    "reviewed":     QColor("#50b840"),   # green
-    "uncertain":    QColor("#c8a010"),   # yellow
-    "rejected":     QColor("#e03838"),   # red
-    "contaminant":  QColor("#b040c0"),   # purple
-}
-_REVIEW_LABELS = {
+# Aliases kept for one release so stray imports do not break; the single source of truth is badges.py
+# (colours, glyph painter, wording). Review marks keep the same four state strings and stored per-file data.
+_REVIEW_COLORS = {k: QColor(v) for k, v in _badges.REVIEW_COLORS.items()}
+_REVIEW_LABELS = {          # plain-text marks for places that can only show text (menus); the tree paints vector glyphs
     "reviewed":    "✓",
     "uncertain":   "?",
     "rejected":    "✗",
     "contaminant": "C",
 }
-# Named so the Legend panel (main_window.ColorLegendPanel) can source its
-# "Node badges" section from these instead of duplicating hex literals.
-_FOSSIL_BADGE_COLOR = "#7b5ea7"       # muted purple
-_ECO_BADGE_COLOR = "#26a69a"          # teal-green
-_ECO_FLAG_BADGE_COLOR = "#e74c3c"     # red -- eco_implausibility_flag/organelle_gap_flag fired
-_DECONV_BADGE_COLOR = "#00b4d8"       # teal
-_CONFLICTED_BADGE_COLOR = "#e69f00"   # amber
+_FOSSIL_BADGE_COLOR = _badges.CONTEXT_COLORS["fossil"]
+_ECO_BADGE_COLOR = _badges.CONTEXT_COLORS["regional"]
+_ECO_FLAG_BADGE_COLOR = _badges.CONTEXT_COLORS["flagged"]
+_DECONV_BADGE_COLOR = _badges.CAVEAT_COLORS["deconvolved"]
+_CONFLICTED_BADGE_COLOR = _badges.CAVEAT_COLORS["conflicted"]
 
 
 class TaxonGraphicsTree(QGraphicsView):
@@ -1428,6 +1413,7 @@ class TaxonGraphicsTree(QGraphicsView):
         self._max_direct_reads: int = 1          # max direct_reads across all nodes
         self._node_size_factor: float = 1.0     # user-adjustable node radius multiplier
         self._review_marks: Dict[str, str] = {}    # taxid -> "reviewed"/"uncertain"/"rejected"
+        self._badge_cfg = _BadgeConfig(self)        # badge families / size / detail / intensity (Display > Badges)
         self._dark_taxids: Set[str] = set()         # taxids with no reference sequences in DB
 
         # Comparison mode
@@ -2027,6 +2013,71 @@ class TaxonGraphicsTree(QGraphicsView):
         self._review_marks = dict(marks)
         self._relayout()
 
+    # ─── Badge strip settings (Display > Badges) ───────────────────────────────────────────────────────────────
+
+    def badge_families(self) -> frozenset:
+        return self._badge_cfg.families
+
+    def badge_size(self) -> int:
+        return self._badge_cfg.size
+
+    def badge_detail(self) -> str:
+        return self._badge_cfg.detail
+
+    def badge_intensity(self) -> int:
+        return self._badge_cfg.intensity
+
+    def set_badge_families(self, families) -> None:
+        fams = frozenset(f for f in families if f in _badges.FAMILIES)
+        if fams != self._badge_cfg.families:
+            self._badge_cfg.families = fams
+            self._relayout()
+
+    def set_badge_size(self, size_px) -> None:
+        v = _badges.clamp_size(size_px)
+        if v != self._badge_cfg.size:
+            self._badge_cfg.size = v
+            self._relayout()
+
+    def set_badge_detail(self, mode: str) -> None:
+        v = _badges.clean_detail(mode)
+        if v != self._badge_cfg.detail:
+            self._badge_cfg.detail = v
+            self._relayout()
+
+    def set_badge_intensity(self, pct) -> None:
+        v = _badges.clamp_intensity(pct)
+        if v != self._badge_cfg.intensity:
+            self._badge_cfg.intensity = v
+            self._relayout()
+
+    def badge_state_counts(self) -> Dict[tuple, int]:
+        """{(family, state): number of taxa in the loaded file carrying it} for the Legend (all nodes, incl. collapsed)."""
+        if self._root is None:
+            return {}
+        nodes: List[_LayoutNode] = []
+        stack = [self._root]
+        while stack:
+            n = stack.pop()
+            nodes.append(n)
+            stack.extend(n.children)
+        return _badges.count_states(nodes, self._review_marks)
+
+    def _strip_px_for(self, node: "_LayoutNode", mark: str) -> float:
+        """Screen width (px, incl. the gap to the rim) the badge strip of this node takes at the CURRENT zoom/settings."""
+        cfg = self._badge_cfg
+        bl = _badges.node_badges(node, mark)
+        if not bl:
+            return 0.0
+        zoom = cfg.zoom()
+        shown = _badges.visible_badges(bl, cfg.families, cfg.detail, overview=_badges.is_overview(zoom), focused=False)
+        if not shown:
+            return 0.0
+        size = float(cfg.size)
+        if cfg.detail != "all" and _badges.is_overview(zoom):
+            size *= _badges.OVERVIEW_SCALE
+        return _badges.RIM_GAP + _badges.strip_width(len(shown), size)
+
     def set_branch_style(self, style: str) -> None:
         """Set branch drawing style: 'square' (Manhattan) or 'rounded' (S-curve bezier)."""
         if style != self._branch_style:
@@ -2193,11 +2244,18 @@ class TaxonGraphicsTree(QGraphicsView):
         # Node circle drawn on top of branch lines
         mark = self._review_marks.get(node.taxid, "")
         is_dark = node.taxid in self._dark_taxids
+        # A collapsed node draws its collapse triangle in the first ~10 units beside the rim: start the strip after it.
+        rim_extra = 10.0 if (node.collapsed and node.children) else 0.0
         node_item = _NodeItem(node, radius, color, self._sample_colors, review_mark=mark,
                               display_mode=self._node_display_mode, ltr_layout=self._ltr_layout,
-                              dark_taxon=is_dark, color_by=self._color_by)
+                              dark_taxon=is_dark, color_by=self._color_by,
+                              badge_cfg=self._badge_cfg, rim_extra=rim_extra)
+        # Space the badge strip takes beside the node, in scene units at the current zoom (labels/counts step aside).
+        _zoom = max(0.05, self._badge_cfg.zoom())
+        _strip_px = self._strip_px_for(node, mark) if node_item._strip is not None else 0.0
+        strip_scene = (_strip_px / _zoom + rim_extra) if _strip_px > 0 else 0.0
         node_item.setPos(px, py)
-        node_item.setToolTip(self._build_tooltip(node))
+        node_item.setToolTip(self._build_tooltip(node, mark))
         self._scene.addItem(node_item)
         self._node_items[node.taxid] = node_item
 
@@ -2214,7 +2272,7 @@ class TaxonGraphicsTree(QGraphicsView):
                 cnt_item.setFont(cnt_font)
                 cnt_item.setDefaultTextColor(color.lighter(140))
                 if self._ltr_layout:
-                    cnt_item.setPos(px + radius + 12, py - cnt_font.pointSizeF() - 2)
+                    cnt_item.setPos(px + radius + 12 + strip_scene, py - cnt_font.pointSizeF() - 2)
                 else:
                     cnt_item.setPos(px - cnt_font.pointSizeF(), py + radius + 11)
                 cnt_item.setFlag(QGraphicsItem.ItemIsSelectable, False)
@@ -2234,8 +2292,8 @@ class TaxonGraphicsTree(QGraphicsView):
                  -lbl_w / 2, -radius - lbl_h - gap),                         # above (primary)
                 (px - lbl_w / 2, py + radius + gap,
                  -lbl_w / 2, radius + gap),                                   # below
-                (px + radius + _LABEL_OFFSET, py - lbl_h / 2,
-                 radius + _LABEL_OFFSET, -lbl_h / 2),                         # right
+                (px + radius + _LABEL_OFFSET + strip_scene, py - lbl_h / 2,
+                 radius + _LABEL_OFFSET + strip_scene, -lbl_h / 2),           # right (after the badge strip)
                 (px - radius - lbl_w - _LABEL_OFFSET, py - lbl_h / 2,
                  -radius - lbl_w - _LABEL_OFFSET, -lbl_h / 2),                # left
             ]
@@ -2324,7 +2382,7 @@ class TaxonGraphicsTree(QGraphicsView):
     # Wording is about EVIDENCE LINES (a yes/no tally over the lines assessable for the taxon, scheme c5),
     # deliberately not "authentic"/"modern": the authenticity read-out is the spider chart's A score.
     # The glyph is NOT part of the label: the tooltip prints the node's own badge glyph first (the same
-    # glyph as the legend and the on-tree badge: star, circle, diamond, triangle, hollow circle, cross).
+    # symbol as the legend and the on-tree badge: hexagon, pentagon, square, diamond, triangle, X).
     _TIER_LABELS = {t: f"Evidence tier {t} — {_TIER_SHORT[t]}" for t in (1, 2, 3, 4, 5, 6, 0)}
     # Descriptions for every flag summarize_assignments() (relic_lca.py) can
     # actually write into TaxonSummary.flags. Keep this in sync with that
@@ -2348,7 +2406,7 @@ class TaxonGraphicsTree(QGraphicsView):
     }
 
     @staticmethod
-    def _build_tooltip(node: _LayoutNode) -> str:
+    def _build_tooltip(node: _LayoutNode, review_mark: str = "") -> str:
         if node.is_virtual_node:
             return _build_virtual_tooltip(node)
         m = node.data.get("metrics") or {}
@@ -2393,7 +2451,7 @@ class TaxonGraphicsTree(QGraphicsView):
         # Evidence tier with full description (glyph = the legend/badge glyph for this tier)
         if auth_tier is not None:
             tier_label = TaxonGraphicsTree._TIER_LABELS.get(auth_tier, f"Evidence tier {auth_tier}")
-            _glyph = auth_badge or _TIER_GLYPHS.get(auth_tier, "")
+            _glyph = _tier_html_glyph(auth_tier)
             try:
                 _frac = _tier_fraction_text(m, _SPOKE_CTX[0])
                 _sch = _node_tier_scheme(m, _SPOKE_CTX[0])
@@ -2411,6 +2469,16 @@ class TaxonGraphicsTree(QGraphicsView):
                 pass
             badge_str = f"{_glyph}  {tier_label}" if _glyph else tier_label
             rows.append(_row("Evidence tier", badge_str))
+
+        # Caption card for the badge strip: one row per active non-tier family, with the very glyph the strip draws.
+        _FAM_ROW = {"review": "Your review", "context": "Context", "caveat": "Caveat"}
+        for _b in _badges.node_badges(node, review_mark):
+            if _b.family == "tier":
+                continue
+            _img = _badges.html_img(_b.family, _b.state, 14)
+            _col = WARN if _b.attention else FG
+            _txt = _b.label if _b.family == "review" else (_b.detail or _b.label)
+            rows.append(_row(_FAM_ROW[_b.family], f"{_img}&nbsp; {_txt}", _col))
 
         # Coverage / breadth
         if breadth > 0:
@@ -2489,14 +2557,7 @@ class TaxonGraphicsTree(QGraphicsView):
                              "legacy truth-based colouring; re-score to enable called-here colouring",
                              WARN))
 
-        # Deconvolution badge row
-        deconv_row = ""
-        if node.deconvolution_sensitivity:
-            deconv_row = (
-                f'<tr><td colspan="2" style="color:#00b4d8; padding-top:6px;">'
-                f'&#9672; Deconvolved ({node.deconvolution_sensitivity} sensitivity)'
-                f'</td></tr>'
-            )
+        deconv_row = ""   # (deconvolution is now one of the "Caveat" rows of the caption card above)
 
         return (
             f'<table style="font-family:Consolas,monospace; font-size:9pt; '
@@ -2569,6 +2630,8 @@ class TaxonGraphicsTree(QGraphicsView):
             hit_items = self.items(QRect(ep.x() - 5, ep.y() - 5, 11, 11))
             item = next((it for it in hit_items if isinstance(it, _NodeItem)), None)
             if item is None:
+                item = self._strip_owner_at(ep)     # a click on the badge strip selects its node
+            if item is None:
                 # Walk parent chain for any hit subitem
                 scene_pos = self.mapToScene(ep)
                 top = self._scene.itemAt(scene_pos, QTransform())
@@ -2636,12 +2699,22 @@ class TaxonGraphicsTree(QGraphicsView):
             return
         super().mouseReleaseEvent(event)
 
+    def _strip_owner_at(self, ep) -> Optional["_NodeItem"]:
+        """The node whose badge strip lies under view position ``ep`` (strips ignore the view transform, so the plain
+        scene hit-test with an identity device transform cannot find them; view-level items() can)."""
+        for it in self.items(QRect(ep.x() - 1, ep.y() - 1, 3, 3)):
+            if isinstance(it, _BadgeStripItem):
+                return it.parentItem()
+        return None
+
     def mouseDoubleClickEvent(self, event: QMouseEvent) -> None:
         if event.button() == Qt.LeftButton:
             scene_pos = self.mapToScene(event.pos())
             item = self._scene.itemAt(scene_pos, QTransform())
             while item is not None and not isinstance(item, _NodeItem):
                 item = item.parentItem()
+            if item is None:
+                item = self._strip_owner_at(event.pos())
             if isinstance(item, _NodeItem):
                 node = item.layout_node
                 if node.children:
@@ -2670,6 +2743,8 @@ class TaxonGraphicsTree(QGraphicsView):
         item = self._scene.itemAt(scene_pos, QTransform())
         while item is not None and not isinstance(item, _NodeItem):
             item = item.parentItem()
+        if item is None:
+            item = self._strip_owner_at(event.pos())
 
         menu = QMenu(self)
         if isinstance(item, _NodeItem):
@@ -2999,7 +3074,7 @@ class TaxonGraphicsTree(QGraphicsView):
                 return f"{node.name}  ({dmg:.2f})"
             return node.name
         if self._label_mode == "name_tier":
-            badge = node.authenticity_badge
+            badge = _TIER_GLYPHS.get(node.authenticity_tier, "") if node.authenticity_badge else ""
             if node.reads > 0 and badge:
                 return f"{node.name}  {badge}"
             return node.name

@@ -44,7 +44,7 @@ class TestTierBadgeVisibility:
         panel = AuthenticationPanel()
         panel.load_node(_node(tier=1))
         assert panel._tier_badge.isHidden() is False
-        assert panel._tier_badge.text().startswith("★ T1")
+        assert panel._tier_badge.text().startswith("⬢ T1")   # hexagon
         assert "Excellent" not in panel._tier_badge.text()
         assert "lines)" in panel._tier_badge.text()   # n/N (legacy fixture: n/7)
 

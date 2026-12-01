@@ -12,13 +12,14 @@ from .explainers import Explainer, register, support_levels, tier_colours
 
 _TREE = "src/fillet/gui/tree_graphics.py"
 _MAIN = "src/fillet/gui/main_window.py"
+_BADGES = "src/fillet/badges.py"
 _SPOKES = "src/fillet/authenticity_spokes.py"
 _ETIER = "src/fillet/evidence_tier.py"
 _RUN = "src/fillet/gui/run_dialog.py"
 _CFG = "src/fillet/data/default_config.toml"
 
-_COLOUR_WORD = {"#50b840": "green", "#3498e0": "blue", "#c8a010": "gold", "#e08028": "orange",
-                "#7890a0": "blue-grey", "#e03838": "red"}
+_COLOUR_WORD = {"#f5c400": "gold", "#d9dee4": "silver", "#56b4e9": "sky blue", "#cc79a7": "purple",
+                "#8c8c8c": "grey", "#d62728": "red"}
 
 
 def _g(x) -> str:
@@ -28,13 +29,19 @@ def _g(x) -> str:
 
 # ── dynamic builders (live constants) ───────────────────────────────────────────────────────────────────────────────
 
+def _shape_cell(t: int) -> str:
+    """Plain shape name for the tier (MetaMerge set: hexagon, pentagon, square, diamond, triangle, X) -- names, not glyphs."""
+    from .tier_symbols import SHAPE_NAMES
+    return SHAPE_NAMES[t]
+
+
 def _tier_rows() -> str:
     from . import authenticity_spokes as S
     cols = tier_colours()
     rows = ["| Tier | Badge | Colour | Meaning |"]
     for t in (1, 2, 3, 4, 5, 6):
         c = cols.get(t, "")
-        rows.append(f"| {t} | {S.TIER_GLYPHS[t]} | {_COLOUR_WORD.get(c, c)} | {S.TIER_WORDING_C6[t]} |")
+        rows.append(f"| {t} | {_shape_cell(t)} | {_COLOUR_WORD.get(c, c)} | {S.TIER_WORDING_C6[t]} |")
     return "\n".join(rows)
 
 
@@ -44,7 +51,7 @@ def _tier_short_rows() -> str:
     rows = ["| Badge | Colour | Evidence tier | In one phrase |"]
     for t in (1, 2, 3, 4, 5, 6):
         c = cols.get(t, "")
-        rows.append(f"| {S.TIER_GLYPHS[t]} | {_COLOUR_WORD.get(c, c)} | {t} | {S.TIER_SHORT[t]} |")
+        rows.append(f"| {_shape_cell(t)} | {_COLOUR_WORD.get(c, c)} | {t} | {S.TIER_SHORT[t]} |")
     return "\n".join(rows)
 
 
@@ -199,10 +206,10 @@ register(Explainer(
 
 register(Explainer(
     id="details.conflicted", area="details", level="medium",
-    title="Conflicted reads and the ~ badge",
+    title="Conflicted reads (amber wave badge)",
     tooltip="Reads whose candidate taxa sit in unrelated branches of the tree, so no single group fits comfortably.",
     short=("A conflicted read matches taxa in different, unrelated branches. When half or more of a taxon's direct reads are "
-           "conflicted, the tree shows an amber ~ badge: treat that call as tentative."),
+           "conflicted, the tree shows an amber wave badge: treat that call as tentative."),
     learn_more=(
         "A read is conflicted when the taxa it could belong to do not share a close home in the tree, for example one candidate "
         "is a marine mammal and another a terrestrial one. The program then assigns the read to a common ancestor and marks it. "
@@ -210,7 +217,7 @@ register(Explainer(
         "- Conflicted reads: how many of this taxon's reads carry the mark.",
         "- Conflicted fraction: the share of the taxon's direct reads that are conflicted. It appears when it is above zero, "
         "and a [~] marker is added at 50 percent or more.",
-        "- On the tree, the amber ~ appears at the bottom of the node under the same 50 percent rule, only for taxa with direct reads. "
+        "- On the tree, the amber wave badge appears beside the node under the same 50 percent rule, only for taxa with direct reads. "
         "In Assembly readiness, species of one genus whose average conflicted fraction is 0.30 or more are flagged as competing. "
         "See {{#assembly.readiness|Assembly readiness}}.",
         "Higher ranks such as family and order collect conflicted reads naturally; the badge is most informative on species and genera.",
@@ -352,18 +359,21 @@ register(Explainer(
     id="tier.legend", area="tier", level="high",
     title="The tier legend and badges",
     tooltip="Each evidence tier has a badge shape and a colour; the same pair is used on tree nodes, the legend and the tooltips.",
-    short=("Every tier has one badge and one colour. The badge sits at the bottom-left of a tree node. The same shapes and colours "
+    short=("Every tier has one badge and one colour. The badge is the first icon of the strip beside a tree node, and in the "
+           "evidence-tier colour mode the node fill uses the same colour. The same shapes and colours "
            "appear in the legend, the hover text and the Top Taxa T column."),
     learn_more=(
         _tier_short_rows,
-        "The badge is drawn on every node that has a tier, whatever the colour mode. Older files that use tier 0 for flagged show "
-        "the same cross.",
+        "The shapes follow the MetaMerge heatmap legend: tier 1 is a gold hexagon, tier 2 a pentagon, tier 3 a square, tier 4 a "
+        "diamond, tier 5 a triangle and tier 6 (flagged) a red X; every filled shape has a black outline. The badge is drawn on "
+        "every node that has a tier, whatever the colour mode, and the node itself is filled with the tier colour when the colour mode is "
+        "Evidence tier (one colour code for one variable). Older files that use tier 0 for flagged show the same X.",
         "For what each tier requires, see {{#tier.evidence|Evidence tier}}. The Top Taxa table shows the same badge in its T column: "
         "see {{#toptaxa.table|Top Taxa}}.",
     ),
     limits="The tier is a tally of evidence lines, not a probability; see the limits on the Evidence tier page.",
     related=("tier.evidence", "tree.badges", "toptaxa.table"),
-    source=(f"{_SPOKES}:1817-1830", f"{_TREE}:596-604", f"{_MAIN}:3152-3158", f"{_TREE}:1123-1138"),
+    source=(f"{_SPOKES}:1817-1830", f"{_TREE}:596-604", f"{_MAIN}:3152-3158", f"{_BADGES}:1-60"),
 ))
 
 # ── toolbar ────────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -420,9 +430,9 @@ register(Explainer(
 register(Explainer(
     id="tree.node", area="tree", level="high",
     title="Reading a tree node",
-    tooltip="Size shows reads, colour shows the metric you chose, and small corner badges show extra evidence.",
+    tooltip="Size shows reads, colour shows the metric you chose, and a small badge strip beside the node shows extra evidence.",
     short=("Each node is a taxon. Its size follows the number of reads, its colour shows one metric at a time, and small badges "
-           "in the corners show extra evidence or your own marks."),
+           "beside it show extra evidence or your own marks."),
     learn_more=(
         "## Size and shape",
         "- Size follows the read count, using your choices of {{#display.count_norm|Count, Norm and Node scale}}.",
@@ -431,7 +441,7 @@ register(Explainer(
         "## Colour",
         "Colour shows one metric at a time: see {{#tree.color_by|Colour by}}. Hover a node for its numbers; click it for the details panel.",
         "## Badges and collapse triangle",
-        "Small badges at the corners add extra evidence or your own marks: see {{#tree.badges|Node badges}}. A triangle with a number "
+        "A strip of small badges beside the node adds extra evidence or your own marks: see {{#tree.badges|Node badges}}. A triangle with a number "
         "on a collapsed node shows how many descendants are hidden.",
         "## What the tree hides",
         "Some taxa may be hidden by {{#toolbar.min_support|Min. support}} and the Rank and Clade filters.",
@@ -443,24 +453,36 @@ register(Explainer(
 register(Explainer(
     id="tree.badges", area="tree", level="high",
     title="Node badges",
-    tooltip="Small icons on a tree node: your review mark, the evidence tier, fossil and ecological support, and warnings.",
-    short=("The small round icons around a node add evidence without changing its colour. Where a badge sits tells you what it is. "
-           "They show regardless of the colour mode."),
+    tooltip="The small icon strip beside a tree node: evidence tier, your review mark, ecological context and read caveats.",
+    short=("Beside each node sits a short strip of small icons, in four families: the evidence tier, your own review mark, "
+           "ecological context and read caveats. The strip never covers the node, keeps the same size at any zoom, and shows "
+           "regardless of the colour mode."),
     learn_more=(
-        "| Position | Badge | Meaning |",
+        "| Family (strip order) | Icon | Meaning |",
         "| --- | --- | --- |",
-        "| bottom-left | star, circle, diamond, triangle, hollow circle or cross | the {{#tier.legend|evidence tier}} of the taxon |",
-        "| top-right (above) | check, question mark, cross or C, in green, gold, red or purple | your own review mark; see {{#review.marks|Review marks}} |",
-        "| top-right | teal globe | the taxon is supported by the regional plausibility table |",
-        "| top-right | red globe | a plausibility check doubted the taxon; see {{#plausibility.audit|Plausibility audit}} |",
-        "| bottom-right | purple bone | a fossil or palaeo record supports the taxon |",
-        "| top-left | teal D | the node went through {{#details.deconvolution|deconvolution}} |",
-        "| bottom-centre | amber ~ | at least half of its direct reads are {{#details.conflicted|conflicted}}: treat as tentative |",
-        "The globe is red when a check flagged the taxon, teal when it is supported; the two never show together. The red globe points "
-        "you to the Plausibility Audit tab; it is not a verdict by itself.",
+        "| 1 Evidence tier | hexagon, pentagon, square, diamond, triangle (each with a black outline) or a red X | the {{#tier.legend|evidence tier}} of the taxon; shown on every node with reads |",
+        "| 2 Your review | rounded tag: green check, grey question mark, red cross, or violet open C | your own review mark (reviewed, uncertain, rejected, contaminant); see {{#review.marks|Review marks}} |",
+        "| 3 Ecological context | teal disc with a circle and grid lines | the taxon is on the regional species list (GBIF or your regional table) |",
+        "| 3 Ecological context | teal disc with a bone | a fossil or palaeo record supports the taxon (also drawn when the taxon is on the regional list as well) |",
+        "| 3 Ecological context | hollow orange ring with an exclamation mark | a plausibility check doubted the taxon; see {{#plausibility.audit|Plausibility audit}} |",
+        "| 4 Read caveats | amber disc with a wave | at least half of its direct reads are {{#details.conflicted|conflicted}}: treat as tentative |",
+        "| 4 Read caveats | amber disc, left half filled | the node went through {{#details.deconvolution|deconvolution}} |",
+        "| 4 Read caveats | split disc with a wave | both of the above |",
+        "The flagged ring points you to the Plausibility Audit tab; it is not a verdict by itself, and it is never shown together with the regional-list icon. "
+        "Every icon is drawn from vector shapes (no emoji, no special font), so it looks the same on every computer.",
+        "## Controlling the strip",
+        "In the Display panel (Node badges): tick or untick each family, set the badge size (9 to 20 pixels, default 12), choose the "
+        "detail level and the colour intensity. The detail levels are:",
+        "- Auto (the default): only the tier symbol and warnings while the tree is zoomed out; the full strip when you zoom in, hover a node or select it.",
+        "- Always all: everything at every zoom.",
+        "- Warnings only: the tier symbol plus rejected or contaminant marks, flagged context and read caveats.",
+        "- Hidden: no strip at all (a clean figure export).",
+        "## In the Legend",
+        "The Legend dock paints the very same icons, grouped by family, with the number of nodes in the open file. By default it lists only what "
+        "occurs in the file; tick Show all entries to see the rest. In the tier colour mode the node fill is the same colour as the tier icon.",
     ),
     related=("tree.node", "tier.legend", "review.marks", "plausibility.audit", "details.conflicted"),
-    source=(f"{_TREE}:1106-1236", f"{_TREE}:1362-1380", f"{_MAIN}:3374-3393"),
+    source=(f"{_BADGES}:1-60", f"{_BADGES}:130-215", f"{_TREE}:757-840"),
 ))
 
 register(Explainer(

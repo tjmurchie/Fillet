@@ -2,7 +2,9 @@
 
 ``tests/fixtures/wizard/parser_baseline_v1_help.json`` was dumped from the parser of the pinned
 commit (``parser_baseline_7af0e9e.json``, kept alongside) and then refreshed for help-text-only
-changes (missing help strings added, one shared --last-m text). Every one of its 34 subcommands
+changes (missing help strings added, one shared --last-m text) and for the four memory/IO options of
+follow-up 1 (``--keep-kraken-cached`` and ``--prewarm-last-db`` on ``batch`` and ``metagenome``: the ONLY
+parser changes since, plus ``--tier-filter`` and ``--cells`` on ``plot`` for the evidence heatmap). Every one of its 34 subcommands
 (option strings, dests, defaults, choices, nargs, types, help text and group titles) must still
 match; the only additions allowed are ``run``, ``wizard`` and ``db`` (the local database registry).
 """

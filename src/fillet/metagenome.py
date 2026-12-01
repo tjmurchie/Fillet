@@ -421,7 +421,7 @@ def print_preprocess_stats(prep_stats: Dict[str, Any], sample_id: str) -> None:
         print(f"{_p}Adapter-trimmed:     {_n(s['adapter_trimmed_reads'])}", flush=True)
     if isinstance(s.get("merged_reads"), int):
         um = s.get("unmerged_reads", 0)
-        _um = f"  (+ {_n(um)} unmerged pairs kept)" if um else ""
+        _um = f"  (+ {_n(um)} unmerged mates kept (2 per pair))" if um else ""
         print(f"{_p}Merged (PE overlap): {_n(s['merged_reads'])}{_um}", flush=True)
     after_trim = s.get("after_trim")
     after_ac = s.get("after_adapter_check")
@@ -710,6 +710,8 @@ def run_metagenome_pipeline(
     last_db_prefix: Optional[str | Path] = None,
     skip_build_if_exists: bool = True,
     skip_db_healthcheck: bool = False,
+    release_kraken_cache: bool = False,
+    prewarm_last_db: str = "off",
     custom_ref_fastas: Optional[List[str | Path]] = None,
     max_seed_rank: str = "family",
     max_seqs_per_taxon: Optional[int] = None,
@@ -1192,6 +1194,12 @@ def run_metagenome_pipeline(
                     track_dropped_reads=track_dropped_reads,
                     track_read_fate=track_read_fate,
                 )
+
+            # Screening is finished for this single-sample run: hand the Kraken database's page-cache
+            # memory back before alignment (opt out: --keep-kraken-cached). Never raises.
+            if release_kraken_cache:
+                from .dbcache import release_kraken_db
+                release_kraken_db(str(kraken_db), screener, log=(disp.info if verbose else (lambda _t: None)))
 
             if not raw_taxids:
                 raise RuntimeError(
@@ -1860,6 +1868,14 @@ def run_metagenome_pipeline(
     _chunk_plan_path = last_db_prefix.parent / "chunk_plan.json"
     _use_chunked_align = chunked_db and _chunk_plan_path.exists()
 
+    # Optional (--prewarm-last-db): read the LAST database into the page cache in the background
+    # while lastal starts. Never raises; it is stopped when the alignment ends.
+    _prewarm_thread = None
+    if _from != 4 and prewarm_last_db and str(prewarm_last_db).lower() != "off":
+        from .dbcache import start_prewarm
+        _prewarm_thread = start_prewarm(prewarm_last_db, str(last_db_prefix),
+                                        log=(disp.info if verbose else (lambda _t: None)))
+
     if _from == 4:
         # Alignment skipped — MAF already validated above
         result["align_resumed"] = "skipped"
@@ -1958,6 +1974,9 @@ def run_metagenome_pipeline(
                 f"Chunks:    {align_result.chunks_total:,}  (resumed: {align_result.resumed_chunks:,})",
                 f"Output:    {aligned}",
             ])
+
+    if _prewarm_thread is not None:
+        _prewarm_thread.stop(5.0)
 
     # ── STAGE: RELIC-LCA classification ──────────────────────────────────────
     stage += 1
@@ -2560,6 +2579,10 @@ class AlignClassifyConfig:
     min_kraken_unique_kmers: int = 50
     max_kraken_dup_rate: Optional[float] = None
     skip_db_healthcheck: bool = False
+    # Memory/IO tweaks that never touch classification: release the Kraken database pages from the page
+    # cache once this run's screening stage is over, and optionally pre-warm the LAST database.
+    release_kraken_cache: bool = False
+    prewarm_last_db: str = "off"
     # Batch callers set True and call report.rebuild_combined_exports() once
     # per output folder after all samples finish.
     defer_combined_exports: bool = False

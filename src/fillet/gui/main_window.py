@@ -18,16 +18,18 @@ from qtpy.QtWidgets import (
     QCheckBox, QProgressBar, QLineEdit,
     QShortcut, QSpinBox, QDoubleSpinBox, QInputDialog, QMenu, QAction,
     QDialog, QDialogButtonBox, QFormLayout, QGroupBox, QTabWidget,
-    QPlainTextEdit, QSplitter, QTabBar, QToolButton,
+    QPlainTextEdit, QSplitter, QTabBar, QToolButton, QSlider,
 )
 from qtpy.QtGui import (
     QIcon, QPixmap, QPainter, QColor, QBrush, QPen,
-    QFont, QKeySequence, QDesktopServices,
+    QFont, QKeySequence, QDesktopServices, QTextDocument,
 )
 from qtpy.QtCore import Qt, QSize, QRect, QPoint, QSettings, Signal, QTimer, QUrl, QObject, QThread, QEvent
 
 from .explainer_widgets import ExplainerButton, ExplainerHub, attach_explainer, explainer_label   # W41a
 from fillet.authenticity_spokes import worst_sample_tier_and_badge
+from fillet.tier_symbols import html_glyph as _tier_html_glyph  # noqa: F401
+from fillet import tier_symbols as _tier_symbols_mod
 from fillet.authenticity_spokes import (
     TIER_SHORT as _TIER_SHORT, TIER_GLYPHS as _TIER_GLYPHS, TIER_LEGACY_NOTE as _TIER_LEGACY_NOTE,
     tier_legend_text as _tier_legend_text, tier_tooltip_text as _tier_tooltip_text,
@@ -589,8 +591,8 @@ class TopTaxaTable(QTableWidget):
         self.setColumnCount(len(cols))
         self.setHorizontalHeaderLabels(cols)
         self.setRowCount(len(filtered))
-        _mark_labels = {"reviewed": "✓", "uncertain": "?", "rejected": "✗"}
-        _mark_colors = {"reviewed": C_GREEN, "uncertain": C_YELLOW, "rejected": C_RED}
+        _mark_labels = {"reviewed": "✓", "uncertain": "?", "rejected": "✗", "contaminant": "C"}
+        _mark_colors = {"reviewed": C_GREEN, "uncertain": C_YELLOW, "rejected": C_RED, "contaminant": C_DIM}
         for row, n in enumerate(filtered):
             reads = int((n.get("metrics") or {}).get("hard_reads") or 0)
             wt = float((n.get("metrics") or {}).get("weighted_reads") or 0)
@@ -623,9 +625,17 @@ class TopTaxaTable(QTableWidget):
                 QTableWidgetItem("; ".join(flags)),
             ]
             for col, it in enumerate(items):
-                if col == 5:  # Mark column — use mark color
+                if col == 5:  # Mark column — the same vector glyph the tree strip draws (badges.py), text as fallback
                     it.setForeground(QBrush(mark_color))
                     it.setTextAlignment(Qt.AlignCenter)
+                    if mark in ("reviewed", "uncertain", "rejected", "contaminant"):
+                        try:
+                            from .. import badges as _bd
+                            it.setIcon(QIcon(QPixmap.fromImage(_bd.badge_image("review", mark, 14, 2.0))))
+                            it.setText("")
+                            it.setToolTip(_bd.state_label("review", mark))
+                        except Exception:
+                            pass
                 else:
                     it.setForeground(QBrush(color if reads > 0 else C_DIM))
                 it.setFlags(Qt.ItemIsSelectable | Qt.ItemIsEnabled)
@@ -856,7 +866,7 @@ class TaxonDetailPanel(QWidget):
             "Sidak-corrected); otherwise n/a. 95% LB = one-sided Wilson lower bound (shown when the peak was "
             "measured on this taxon itself). Position 1 alone is not used (0 under -T 0, about 1.5x under -T 1).",
         "Authenticity":
-            "Damage scores and the evidence tier (★/●/◆/▲/○/✕). The tier is a yes/no tally of evidence lines, "
+            "Damage scores and the evidence tier (hexagon, pentagon, square, diamond, triangle, X). The tier is a yes/no tally of evidence lines, "
             "not an authenticity verdict.",
         "Evidence tier": _tier_legend_text(None) + "\n" + _TIER_LEGACY_NOTE,
         "RPM":
@@ -1379,8 +1389,8 @@ class TaxonDetailPanel(QWidget):
         if top_dmg > 0 or (auth_tier is not None and auth_badge):
             vbox.addWidget(self._make_section_header(
                 "Damage and evidence",
-                "Damage scores (C→T deamination), the evidence tier (★ tier 1 = every assessable evidence line "
-                "met; a yes/no tally, not an authenticity verdict), and the estimated damage rate.",
+                "Damage scores (C→T deamination), the evidence tier (hexagon = tier 1 = every assessable evidence line "
+                "met;a yes/no tally, not an authenticity verdict), and the estimated damage rate.",
                 "details.damage",
             ))
             g3 = self._make_grid()
@@ -1398,7 +1408,7 @@ class TaxonDetailPanel(QWidget):
                     self._add_metric_row(g3, r, "Peak measured on", _tdmg["source_name"]); r += 1
             if auth_tier is not None and auth_badge:
                 self._add_metric_row(g3, r, "Evidence tier",
-                                     f"{auth_badge}  tier {auth_tier}  ({_tier_fraction_text(m, getattr(self, '_spoke_ctx', None))} lines)"); r += 1
+                                     f"{_TIER_GLYPHS.get(auth_tier, auth_badge)}  tier {auth_tier}  ({_tier_fraction_text(m, getattr(self, '_spoke_ctx', None))} lines)"); r += 1
                 _tt = _tier_tooltip_text(m, getattr(self, "_spoke_ctx", None))
                 _fl = self._field_labels.get("Evidence tier")
                 if _fl is not None and self._tips_enabled:
@@ -1765,7 +1775,7 @@ class TaxonDetailPanel(QWidget):
             nd_dmg = float(m.get("mean_damage_score") or 0)
             nd_tier = m.get("authenticity_tier")
             nd_badge = m.get("authenticity_badge") or ""
-            tier_str = f"{nd_tier}{nd_badge}" if nd_tier is not None else "—"
+            tier_str = f"{nd_tier}{_TIER_GLYPHS.get(nd_tier, '') if nd_badge else ''}" if nd_tier is not None else "—"
             color_hex = {1: "#50b840", 2: "#3498e0", 3: "#c8a010",
                          4: "#e08028", 5: "#7890a0", 0: "#e03838", 6: "#e03838"}.get(
                 nd_tier if nd_tier is not None else -1, "#e6edf3"
@@ -3130,10 +3140,20 @@ class ColorLegendPanel(QWidget):
             _exp_row.addWidget(ExplainerButton(_eid))
         _exp_row.addStretch()
         layout.addLayout(_exp_row)
+        self._show_all_cb = QCheckBox("Show all entries")
+        self._show_all_cb.setFont(QFont("Segoe UI", 8))
+        self._show_all_cb.setToolTip(
+            "Off (default): the badge and tier key lists only what occurs in the loaded file, with node counts.\n"
+            "On: every badge and tier the viewer can draw, the ones not in this file dimmed."
+        )
+        layout.addWidget(self._show_all_cb)
         self._text = QTextEdit()
         self._text.setReadOnly(True)
         self._text.setMinimumWidth(160)
         layout.addWidget(self._text)
+        self._settings = None                       # QSettings (set_settings); persists legend/showAllEntries
+        self._badge_counts: Optional[Dict[tuple, int]] = None   # {(family, state): nodes}; None = no file loaded
+        self._show_all_cb.toggled.connect(self._on_show_all_toggled)
         self._sample_colors: Dict[str, QColor] = {}
         self._sample_types: Dict[str, str] = {}
         self._color_mode: str = "tier"
@@ -3141,6 +3161,36 @@ class ColorLegendPanel(QWidget):
         # "Simulation truth" falls back to the legacy truth-based colouring.
         self._sim_legacy_basis: bool = False
         self._render({}, {})
+
+    def set_settings(self, settings) -> None:
+        """Attach the QSettings that persists the 'Show all entries' choice (key legend/showAllEntries, default off)."""
+        self._settings = settings
+        try:
+            on = bool(settings.value("legend/showAllEntries", False, type=bool))
+        except Exception:
+            on = False
+        self._show_all_cb.blockSignals(True)
+        self._show_all_cb.setChecked(on)
+        self._show_all_cb.blockSignals(False)
+        self._render(self._sample_colors, self._sample_types)
+
+    def show_all_entries(self) -> bool:
+        return self._show_all_cb.isChecked()
+
+    def set_show_all_entries(self, on: bool) -> None:
+        self._show_all_cb.setChecked(bool(on))
+
+    def _on_show_all_toggled(self, checked: bool) -> None:
+        if self._settings is not None:
+            self._settings.setValue("legend/showAllEntries", bool(checked))
+        self._render(self._sample_colors, self._sample_types)
+
+    def set_badge_counts(self, counts: Optional[Dict[tuple, int]]) -> None:
+        """Per-file badge/tier counts {(family, state): n nodes} from the tree (None = no file: list everything)."""
+        counts = dict(counts) if counts is not None else None
+        if counts != self._badge_counts:
+            self._badge_counts = counts
+            self._render(self._sample_colors, self._sample_types)
 
     def set_simulation_legacy_basis(self, legacy: bool) -> None:
         """Tell the legend whether simulation colouring is the legacy
@@ -3171,8 +3221,10 @@ class ColorLegendPanel(QWidget):
     # verdict (that is the spider chart's A score). Glyphs come from authenticity_spokes.TIER_GLYPHS.
     _AUTH_TIERS = [
         (t, _TIER_GLYPHS[t], col, f"Evidence tier {t} — {_TIER_SHORT[t]}")
-        for t, col in ((1, "#50b840"), (2, "#3498e0"), (3, "#c8a010"), (4, "#e08028"), (5, "#7890a0"), (6, "#e03838"))
-    ]   # W24: scheme c6 numbers flagged as tier 6 (files made with c5/legacy use 0 for it; see _TIER_LEGACY_NOTE)
+        for t, col in ((1, _tier_symbols_mod.fill_colour(1)), (2, _tier_symbols_mod.fill_colour(2)),
+                       (3, _tier_symbols_mod.fill_colour(3)), (4, _tier_symbols_mod.fill_colour(4)),
+                       (5, _tier_symbols_mod.fill_colour(5)), (6, _tier_symbols_mod.FLAG_RED))
+    ]   # colours = the tier symbol palette: tier-mode node fill == symbol colour   # W24: scheme c6 numbers flagged as tier 6 (files made with c5/legacy use 0 for it; see _TIER_LEGACY_NOTE)
 
     # Simulation-truth categories (colours from _SIM_CATEGORY_COLORS, best-to-worst)
     _SIM_LEGEND = [
@@ -3285,6 +3337,8 @@ class ColorLegendPanel(QWidget):
         # showing the unrelated Tier 1-5 key with no indication of what the
         # tree's TP/FP/FN colours meant).
         mode = self._color_mode
+        show_all = self._show_all_cb.isChecked()
+        imgs: Dict[str, object] = {}      # image resources used by this render (name -> QImage)
         if mode in ("simulation", "simulation_flat"):
             mode_title = "Simulation truth"
             if self._sim_legacy_basis:
@@ -3349,18 +3403,27 @@ class ColorLegendPanel(QWidget):
             )
         else:  # "tier" (default) and any unrecognised mode fall back to the tier key
             mode_title = "Evidence-tier badges"
-            mode_note = ("(shown on tree nodes; a yes/no tally of the evidence lines assessable for the taxon, one per spoke "
+            mode_note = ("(node colour = the tier symbol's colour; shown on tree nodes; a yes/no tally of the evidence lines assessable for the taxon, one per spoke "
                          "(damage, Coverage, posterior, reads, blank control, Robustness, Identity) plus ecological plausibility. "
                          "Tier 1 is strongest; tier 6 is flagged. Provisional scheme; not the A score. " + _TIER_LEGACY_NOTE + ")")
             mode_rows = []
+            n_hidden_tiers = 0
             for _tier, shape, color, label in self._AUTH_TIERS:
+                n = self._count_of("tier", _tier)
+                if not show_all and n == 0:
+                    n_hidden_tiers += 1
+                    continue
+                dim = (n == 0)     # only reached in show-all mode
                 mode_rows.append(
                     f'<tr>'
-                    f'<td style="padding-right:8px; font-size:11pt; color:{color}; '
-                    f'text-align:center; vertical-align:middle;">{shape}</td>'
-                    f'<td style="color:{FG}; font-size:8pt; white-space:nowrap;">{label}</td>'
+                    f'{self._swatch_td(color)}'
+                    f'<td style="padding-right:6px;">{self._badge_img_tag("tier", _tier, imgs)}</td>'
+                    f'<td style="color:{DIM if dim else FG}; font-size:8pt;">{label}</td>'
+                    f'{self._count_td(n, DIM)}'
                     f'</tr>'
                 )
+            if n_hidden_tiers:
+                mode_rows.append(self._hidden_note(n_hidden_tiers, DIM))
 
         html = (
             f'<html><body style="background:{BG}; color:{FG}; '
@@ -3382,32 +3445,45 @@ class ColorLegendPanel(QWidget):
         if not sample_rows:
             html += f'<p style="color:{DIM}; font-style:italic;">No database loaded.</p>'
 
-        # Lazy import: tree_graphics.py imports FROM main_window.py at module
-        # level, so a top-level import here would be circular.
-        from .tree_graphics import (
-            _REVIEW_COLORS, _REVIEW_LABELS, _FOSSIL_BADGE_COLOR, _ECO_BADGE_COLOR,
-            _ECO_FLAG_BADGE_COLOR, _DECONV_BADGE_COLOR, _CONFLICTED_BADGE_COLOR,
-        )
-        node_badges = [
-            (_REVIEW_COLORS[key].name(), f"Review: {key} ({_REVIEW_LABELS[key]})")
-            for key in ("reviewed", "uncertain", "rejected", "contaminant")
-        ] + [
-            (_FOSSIL_BADGE_COLOR, "Fossil/palaeo occurrence support"),
-            (_ECO_BADGE_COLOR, "Ecological plausibility support (GBIF/regional taxa)"),
-            (_ECO_FLAG_BADGE_COLOR, "Ecological-implausibility/organelle-gap flagged (see Plausibility Audit tab)"),
-            (_DECONV_BADGE_COLOR, 'Deconvolved node ("D")'),
-            (_CONFLICTED_BADGE_COLOR, "≥50% conflicted cross-clade reads (\"~\")"),
-        ]
-        badge_rows = "".join(
-            f'<tr>{self._swatch_td(color)}<td style="color:{FG}; font-size:8pt;">{label}</td></tr>'
-            for color, label in node_badges
-        )
+        # Node badges: grouped by family, REAL glyphs (the very painter the tree uses), per-file counts, only the
+        # entries present in the loaded file unless "Show all entries" is ticked.
+        from .. import badges as _bd
+        html_badges = ""
+        n_absent_total = 0
+        for fam in _bd.FAMILIES:
+            if fam == "tier" and mode not in ("simulation", "simulation_flat") and mode not in self._THRESHOLD_LEGENDS \
+                    and mode != "sample":
+                continue         # tier-colour mode: the tier key above already shows disc + symbol per tier
+            title, expl, entries = _bd.LEGEND[fam]
+            rows = []
+            for state, label in entries:
+                n = self._count_of(fam, state)
+                if n == 0 and not show_all:
+                    n_absent_total += 1
+                    continue
+                rows.append(
+                    f'<tr><td>{self._badge_img_tag(fam, state, imgs)}</td><td width="6"></td>'
+                    f'<td style="color:{DIM if n == 0 else FG}; font-size:8pt;">{label}</td>'
+                    f'{self._count_td(n, DIM)}</tr>'
+                )
+            if not rows:
+                continue
+            html_badges += (
+                f'<p style="color:{FG}; margin:6px 0 0 0; font-size:8pt; font-weight:bold;">{title}</p>'
+                f'<p style="color:{DIM}; font-size:7pt; margin:0 0 2px 0;">{expl}</p>'
+                f'<table cellpadding="2" cellspacing="0">{"".join(rows)}</table>'
+            )
         html += (
             f'<p style="color:{DIM}; margin:10px 0 4px 0; font-weight:bold;">Node badges</p>'
             f'<p style="color:{DIM}; font-size:7pt; margin:0 0 4px 0;">'
-            f'(small overlay icons shown on tree nodes regardless of Color-by mode)</p>'
-            f'<table cellpadding="2" cellspacing="0">{badge_rows}</table>'
+            f'(small icons in the strip beside each node, regardless of Color-by mode; '
+            f'badges are listed in the order they appear: tier, your review, context, caveats)</p>'
+            f'{html_badges}'
         )
+        if n_absent_total:
+            html += (f'<p style="color:{DIM}; font-size:7pt; margin:4px 0 0 0;">{n_absent_total} badge '
+                     f'{"entry is" if n_absent_total == 1 else "entries are"} not in this file: tick '
+                     f'"Show all entries" to list {"it" if n_absent_total == 1 else "them"}.</p>')
 
         if mode_title:
             note_html = (
@@ -3421,7 +3497,36 @@ class ColorLegendPanel(QWidget):
             )
 
         html += '</body></html>'
+        doc = self._text.document()
+        for name, img in imgs.items():       # register the glyph images the HTML refers to (same painter as the tree)
+            doc.addResource(QTextDocument.ImageResource, QUrl(name), img)
         self._text.setHtml(html)
+        for name, img in imgs.items():       # setHtml may drop resources: make sure they are there for layout
+            doc.addResource(QTextDocument.ImageResource, QUrl(name), img)
+        self._img_names = sorted(imgs)
+
+    # --- legend helpers ---
+    def _count_of(self, family: str, state) -> int:
+        """Nodes in the loaded file carrying this entry; with no file loaded (counts None) every entry counts as present."""
+        if self._badge_counts is None:
+            return 1
+        return int(self._badge_counts.get((family, state), 0))
+
+    def _count_td(self, n: int, dim: str) -> str:
+        if self._badge_counts is None:
+            return '<td></td>'
+        return f'<td align="right" style="color:{dim}; font-size:8pt; padding-left:8px;">{n if n else "-"}</td>'
+
+    def _hidden_note(self, n: int, dim: str) -> str:
+        return (f'<tr><td colspan="4" style="color:{dim}; font-size:7pt;">{n} not in this file '
+                f'(tick "Show all entries")</td></tr>')
+
+    @staticmethod
+    def _badge_img_tag(family: str, state, imgs: Dict[str, object], size_px: int = 14) -> str:
+        from .. import badges as _bd
+        name = f"badge:{family}/{state}"
+        imgs[name] = _bd.badge_image(family, state, size_px, 2.0)
+        return f'<img src="{name}" width="{size_px + 4}" height="{size_px + 4}">'
 
 
 # ─── Batch status panel ───────────────────────────────────────────────────────
@@ -5339,6 +5444,73 @@ class _TreeOptionsPanel(QFrame):
 
         outer.addLayout(form)
 
+        # ── Badges (the strip beside each node: tier symbol, your review, ecological context, read caveats) ──────
+        from .. import badges as _bd
+        bsep = QFrame()
+        bsep.setFrameShape(QFrame.HLine)
+        bsep.setStyleSheet("color: #3a4a5a;")
+        outer.addWidget(bsep)
+        badge_lbl = QLabel("Node badges")
+        badge_lbl.setStyleSheet("font-weight: bold; font-size: 9pt;")
+        outer.addWidget(badge_lbl)
+        bform = QFormLayout()
+        bform.setLabelAlignment(Qt.AlignRight)
+        bform.setSpacing(4)
+
+        fam_row = QHBoxLayout()
+        fam_row.setSpacing(6)
+        self._badge_checks: Dict[str, QCheckBox] = {}
+        for fam, text in (("tier", "Tier"), ("review", "Review"), ("context", "Context"), ("caveat", "Caveats")):
+            cb = QCheckBox(text)
+            cb.setChecked(True)
+            cb.setToolTip({
+                "tier": "Evidence-tier symbol (hexagon ... X). The primary badge: on every node with reads.",
+                "review": "Your own right-click review marks (reviewed, uncertain, rejected, contaminant).",
+                "context": "Ecological context: on the regional species list, fossil record, or flagged as implausible here.",
+                "caveat": "Read caveats: conflicted cross-clade reads and deconvolved nodes.",
+            }[fam])
+            self._badge_checks[fam] = cb
+            fam_row.addWidget(cb)
+        fam_row.addStretch()
+        bform.addRow(explainer_label("Show:", "tree.badges"), fam_row)
+
+        size_row = QHBoxLayout()
+        self._badge_size_slider = QSlider(Qt.Horizontal)
+        self._badge_size_slider.setRange(_bd.SIZE_MIN, _bd.SIZE_MAX)
+        self._badge_size_slider.setValue(_bd.DEFAULT_SIZE)
+        self._badge_size_slider.setToolTip(
+            "Badge size in screen pixels. Badges keep this size at every zoom level and for every node size."
+        )
+        self._badge_size_lbl = QLabel(f"{_bd.DEFAULT_SIZE} px")
+        self._badge_size_lbl.setMinimumWidth(34)
+        size_row.addWidget(self._badge_size_slider)
+        size_row.addWidget(self._badge_size_lbl)
+        bform.addRow("Badge size:", size_row)
+
+        self._badge_detail_combo = QComboBox()
+        for key, label in _bd.DETAIL_MODES:
+            self._badge_detail_combo.addItem(label, key)
+        self._badge_detail_combo.setFixedHeight(26)
+        self._badge_detail_combo.setToolTip(
+            "Auto: zoomed out you see the tier symbol and warnings only; zoom in, hover or select a node for the full strip.\n"
+            "Always all: every badge of the chosen families at every zoom.\n"
+            "Warnings only: tier symbol plus rejected/contaminant marks, flagged context and read caveats.\n"
+            "Hidden: no badges at all (clean figure export)."
+        )
+        bform.addRow("Detail:", self._badge_detail_combo)
+
+        int_row = QHBoxLayout()
+        self._badge_intensity_slider = QSlider(Qt.Horizontal)
+        self._badge_intensity_slider.setRange(_bd.INTENSITY_MIN, _bd.INTENSITY_MAX)
+        self._badge_intensity_slider.setValue(_bd.DEFAULT_INTENSITY)
+        self._badge_intensity_slider.setToolTip("Badge colour intensity (opacity). Lower it to let the tree show through.")
+        self._badge_intensity_lbl = QLabel(f"{_bd.DEFAULT_INTENSITY}%")
+        self._badge_intensity_lbl.setMinimumWidth(34)
+        int_row.addWidget(self._badge_intensity_slider)
+        int_row.addWidget(self._badge_intensity_lbl)
+        bform.addRow("Colour intensity:", int_row)
+        outer.addLayout(bform)
+
         sep = QFrame()
         sep.setFrameShape(QFrame.HLine)
         sep.setStyleSheet("color: #3a4a5a;")
@@ -5389,6 +5561,40 @@ class _TreeOptionsPanel(QFrame):
         self._label_filter_combo.currentIndexChanged.connect(self._on_label_filter)
         self._min_reads_spin.valueChanged.connect(self._on_min_reads)
         self._min_damage_spin.valueChanged.connect(self._on_min_damage)
+        for cb in self._badge_checks.values():
+            cb.toggled.connect(self._on_badges)
+        self._badge_size_slider.valueChanged.connect(self._on_badges)
+        self._badge_detail_combo.currentIndexChanged.connect(self._on_badges)
+        self._badge_intensity_slider.valueChanged.connect(self._on_badges)
+
+    # --- badge settings (Display > Node badges) ---
+    def badge_state(self):
+        """(families on, size px, detail key, intensity %) as currently shown in the controls."""
+        fams = frozenset(f for f, cb in self._badge_checks.items() if cb.isChecked())
+        return (fams, int(self._badge_size_slider.value()), self._badge_detail_combo.currentData(),
+                int(self._badge_intensity_slider.value()))
+
+    def set_badge_state(self, families, size, detail, intensity) -> None:
+        """Set the controls WITHOUT emitting change signals (used when loading saved settings)."""
+        widgets = list(self._badge_checks.values()) + [self._badge_size_slider, self._badge_detail_combo,
+                                                        self._badge_intensity_slider]
+        for w in widgets:
+            w.blockSignals(True)
+        for f, cb in self._badge_checks.items():
+            cb.setChecked(f in families)
+        self._badge_size_slider.setValue(int(size))
+        idx = self._badge_detail_combo.findData(detail)
+        self._badge_detail_combo.setCurrentIndex(idx if idx >= 0 else 0)
+        self._badge_intensity_slider.setValue(int(intensity))
+        for w in widgets:
+            w.blockSignals(False)
+        self._badge_size_lbl.setText(f"{int(size)} px")
+        self._badge_intensity_lbl.setText(f"{int(intensity)}%")
+
+    def _on_badges(self, *_args):
+        self._badge_size_lbl.setText(f"{self._badge_size_slider.value()} px")
+        self._badge_intensity_lbl.setText(f"{self._badge_intensity_slider.value()}%")
+        self._mw._on_badge_settings_changed()
 
     # --- signal handlers call into main window ---
     def _on_layout(self):
@@ -6486,10 +6692,20 @@ class FilletMainWindow(QMainWindow):
             _act = QAction(_chart_name, self)
             _act.triggered.connect(lambda checked, n=_chart_name: self._goto_chart(n))
             quick_menu.addAction(_act)
+        self._act_evidence_heatmap = QAction("Evidence heatmap", self)
+        self._act_evidence_heatmap.setToolTip(
+            "Taxa x samples, one number per cell, each cell marked with its evidence tier symbol")
+        self._act_evidence_heatmap.triggered.connect(self._goto_evidence_heatmap)
+        quick_menu.addAction(self._act_evidence_heatmap)
+        self._act_evidence_heatmap_files = QAction("Export evidence heatmap files…", self)
+        self._act_evidence_heatmap_files.setToolTip(
+            "Write the evidence heatmap of the open file as PDF (editable text), SVG, PNG and a TSV of the numbers")
+        self._act_evidence_heatmap_files.triggered.connect(self._export_evidence_heatmap_files)
+        am.addAction(self._act_evidence_heatmap_files)
 
         am.addSeparator()
 
-        act_exp_png = QAction("Export chart as &PNG…", self)
+        act_exp_png =QAction("Export chart as &PNG…", self)
         act_exp_png.triggered.connect(lambda: self._analysis_panel._export("png"))
         am.addAction(act_exp_png)
 
@@ -6630,8 +6846,9 @@ class FilletMainWindow(QMainWindow):
         act_sel_auth.triggered.connect(self._sel_authentic)
         self._sel_menu.addAction(act_sel_auth)
 
-        act_sel_dmg = QAction("Select Da&maged (CT > 0.02)", self)
-        act_sel_dmg.setToolTip("Select taxa with mean CT damage score > 0.02")
+        act_sel_dmg = QAction("Select Da&maged (damage > 0.02)", self)
+        act_sel_dmg.setToolTip("Select taxa whose mean per-read damage score (a fraction) is above 0.02. A convenience filter, not a verdict:\n"
+            "no fixed value separates genuine ancient DNA from modern DNA.")
         act_sel_dmg.triggered.connect(self._sel_damaged)
         self._sel_menu.addAction(act_sel_dmg)
 
@@ -7385,6 +7602,7 @@ class FilletMainWindow(QMainWindow):
         self._legend_dock.setObjectName("dock_legend")
         self._legend_dock.setAllowedAreas(Qt.LeftDockWidgetArea | Qt.RightDockWidgetArea)
         self._legend_panel = ColorLegendPanel()
+        self._legend_panel.set_settings(self._settings)     # persists legend/showAllEntries
         self._legend_dock.setWidget(self._legend_panel)
         self.addDockWidget(Qt.LeftDockWidgetArea, self._legend_dock)
         self.tabifyDockWidget(self._sample_dock, self._legend_dock)
@@ -8719,6 +8937,7 @@ class FilletMainWindow(QMainWindow):
         self._update_simulation_explorer_state()
         self._tree_widget.set_color_by(self._color_by_combo.currentData())
         self._legend_panel.set_color_mode(self._color_by_combo.currentData())
+        self._update_legend_badge_counts()
         self._apply_tree_filters()
         # Mark list/krona/data/analyze/dark_taxa dirty — built lazily when the
         # user first visits. For large multi-sample comparison files this
@@ -8882,7 +9101,7 @@ class FilletMainWindow(QMainWindow):
         reads = int(m.get("hard_reads") or 0)
         _tier  = m.get("authenticity_tier")
         _badge = m.get("authenticity_badge") or ""
-        _tier_str = f"  tier {_tier}{_badge}" if _tier is not None else ""
+        _tier_str = f"  tier {_tier}{_TIER_GLYPHS.get(_tier, '') if _badge else ''}" if _tier is not None else ""
         _gui_log.info(
             "Selected: %s  (taxid=%s  rank=%s  reads=%s%s)",
             name, taxid, rank, f"{reads:,}", _tier_str,
@@ -8901,7 +9120,7 @@ class FilletMainWindow(QMainWindow):
         if dmg > 0:
             parts.append(f"mean damage score {dmg * 100:.1f}%")
         if tier is not None:
-            parts.append(f"tier {tier} {badge}")
+            parts.append(f"tier {tier} {_TIER_GLYPHS.get(tier, '') if badge else ''}")
         self._status_label.setText("  ".join(parts))
         self._bottom_bar.set_selection(name, reads)
 
@@ -9464,7 +9683,18 @@ class FilletMainWindow(QMainWindow):
                 sample_colors=effective,
             )
             self._tree_widget.set_color_by(self._color_by_combo.currentData())
+            self._update_legend_badge_counts()
             self._apply_tree_filters()
+
+    def _update_legend_badge_counts(self) -> None:
+        """Give the Legend the per-file badge/tier counts (only entries present in the file are listed by default)."""
+        try:
+            lp = getattr(self, "_legend_panel", None)
+            if lp is None:
+                return
+            lp.set_badge_counts(self._tree_widget.badge_state_counts() if self._tree_data is not None else None)
+        except Exception:
+            _gui_log.exception("legend badge counts failed")
 
     # ── Tree image export ───────────────────────────────────────────────────────
 
@@ -9719,6 +9949,41 @@ class FilletMainWindow(QMainWindow):
     def _on_label_visibility_changed(self, mode: str = "direct_major") -> None:
         self._tree_widget.set_label_visibility(mode)
 
+    def _on_badge_settings_changed(self) -> None:
+        """Display > Node badges changed: push the four settings to the tree and persist them."""
+        fams, size, detail, intensity = self._display_opts_panel.badge_state()
+        tw = self._tree_widget
+        tw.set_badge_families(fams)
+        tw.set_badge_size(size)
+        tw.set_badge_detail(detail)
+        tw.set_badge_intensity(intensity)
+        self._save_badge_settings()
+
+    def _save_badge_settings(self) -> None:
+        from .. import badges as _bd
+        fams, size, detail, intensity = self._display_opts_panel.badge_state()
+        s = self._settings
+        s.setValue("tree/badges/families", _bd.families_to_setting(fams))
+        s.setValue("tree/badges/size", int(size))
+        s.setValue("tree/badges/detail", detail)
+        s.setValue("tree/badges/intensity", int(intensity))
+
+    def _load_badge_settings(self) -> None:
+        """Read tree/badges/* (missing or garbled values fall back to the defaults: all families, 12 px, Auto, 100%)."""
+        from .. import badges as _bd
+        s = self._settings
+        fams = _bd.families_from_setting(s.value("tree/badges/families", None))
+        size = _bd.clamp_size(s.value("tree/badges/size", _bd.DEFAULT_SIZE))
+        detail = _bd.clean_detail(s.value("tree/badges/detail", _bd.DEFAULT_DETAIL))
+        intensity = _bd.clamp_intensity(s.value("tree/badges/intensity", _bd.DEFAULT_INTENSITY))
+        self._display_opts_panel.set_badge_state(fams, size, detail, intensity)
+        if hasattr(self, "_tree_widget"):
+            tw = self._tree_widget
+            tw.set_badge_families(fams)
+            tw.set_badge_size(size)
+            tw.set_badge_detail(detail)
+            tw.set_badge_intensity(intensity)
+
     def _on_cumulative_counts_changed(self, checked: bool) -> None:
         """Backward-compat shim; prefer _on_count_display_changed."""
         self._on_count_display_changed("cumulative" if checked else "direct")
@@ -9861,6 +10126,7 @@ class FilletMainWindow(QMainWindow):
             self._settings.remove(key)
         # Sync top taxa table to reflect the new mark
         self._top_table.set_review_marks(self._tree_widget._review_marks)
+        self._update_legend_badge_counts()      # the Legend's "Your review" counts follow the marks
 
     # ── Analysis panel helpers ─────────────────────────────────────────────────
 
@@ -9868,6 +10134,45 @@ class FilletMainWindow(QMainWindow):
         """Switch to Analyze view and select the named chart."""
         self._switch_view("analyze")
         self._analysis_panel.select_chart(chart_name)
+
+    def _goto_evidence_heatmap(self) -> None:
+        """Analysis > Quick chart > Evidence heatmap."""
+        self._switch_view("analyze")
+        self._analysis_panel.show_evidence_heatmap()
+
+    def _export_evidence_heatmap_files(self) -> None:
+        """Analysis > Export evidence heatmap files...: PDF + SVG + PNG + TSV of the open file."""
+        import os
+        from qtpy.QtWidgets import QFileDialog, QMessageBox
+        if not getattr(self, "_db_path", None):
+            QMessageBox.information(self, "Evidence heatmap", "Open a .fillet file first.")
+            return
+        start = os.path.splitext(self._db_path)[0] + "_evidence_heatmap"
+        path, _flt = QFileDialog.getSaveFileName(self, "Save evidence heatmap (PDF, SVG, PNG and TSV are written)",
+                                                 start, "Figure (*.pdf)")
+        if not path:
+            return
+        if getattr(self, "_evidence_export_busy", False):
+            self.statusBar().showMessage("An evidence heatmap export is already running.", 5000)
+            return
+        self._evidence_export_busy = True
+        self._act_evidence_heatmap_files.setEnabled(False)
+        self.statusBar().showMessage("Writing the evidence heatmap (reading the read table; large files take a while)...")
+
+        def done(paths, error) -> None:
+            self._evidence_export_busy = False
+            self._act_evidence_heatmap_files.setEnabled(True)
+            if error:   # plain message, never a traceback dialog
+                self.statusBar().clearMessage()
+                QMessageBox.warning(self, "Evidence heatmap", f"Could not write the heatmap: {error}")
+                return
+            self.statusBar().showMessage(
+                "Evidence heatmap written: " + ", ".join(os.path.basename(p) for p in paths.values()), 8000)
+
+        try:
+            self._analysis_panel.export_evidence_heatmap_async(path, done)
+        except Exception as exc:
+            done(None, str(exc))
 
     def _copy_chart_to_clipboard(self) -> None:
         """Copy the current analysis chart image to the clipboard."""
@@ -10322,6 +10627,7 @@ class FilletMainWindow(QMainWindow):
             self._tree_widget.set_label_visibility(
                 s.value("tree/label_visibility", "direct_major")
             )
+        self._load_badge_settings()
 
     def _save_toolbar_settings(self) -> None:
         """Persist current toolbar state so it survives across sessions."""
@@ -10342,6 +10648,7 @@ class FilletMainWindow(QMainWindow):
         s.setValue("defaults/minDamage", self._min_damage_spin.value())
         s.setValue("defaults/tipsEnabled", self._tips_btn.isChecked())
         s.setValue("display/branchStyle", "rounded" if self._act_branch_style.isChecked() else "square")
+        self._save_badge_settings()
 
     # ── Settings dialog ────────────────────────────────────────────────────────
 
@@ -10797,7 +11104,8 @@ class FilletMainWindow(QMainWindow):
             # else in the app uses for Tier 0. Use the real canonical palette
             # directly so this can't drift out of sync again.
             if tier in _AUTH_TIER_COLORS:
-                tier_td = f'<td style="color:{_legible(_AUTH_TIER_COLORS[tier].name())};">{badge}</td>'
+                from ..tier_symbols import svg_symbol as _tier_svg   # painted symbol (black outline + tier fill)
+                tier_td = f'<td style="color:{_legible(_AUTH_TIER_COLORS[tier].name())};">{_tier_svg(tier, 14)} T{tier}</td>'
             else:
                 tier_td = "<td></td>"
             flag_td = f'<td style="color:{_legible("#e08028")};">{flags}</td>' if flags else "<td></td>"

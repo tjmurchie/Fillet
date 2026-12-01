@@ -17,7 +17,9 @@ Rules that keep user work safe:
 * history keeps the newest ``HISTORY_LIMIT`` automatic snapshots plus the newest snapshot of each page change; only
   automatic snapshots (kinds ``auto`` and ``page``) are ever pruned, and never in a session that is kept;
 * saved, close, restore and recover snapshots are never pruned;
-* nothing else is ever deleted: discarding a session moves its folder into ``_discarded``.
+* the only thing ever deleted is a whole session folder, and only when the user chooses "Delete draft" and confirms
+  (:func:`discard`): it must sit directly in the drafts folder, hold a manifest, not be a symlink and not belong to an
+  open window. Deleted drafts cannot be recovered. Everything else is kept.
 """
 from __future__ import annotations
 
@@ -42,7 +44,7 @@ HISTORY_LIMIT = 20
 PRUNABLE_KINDS = ("auto", "page")
 LEASE_TTL = 90.0                    # seconds a heartbeat from another computer counts as alive
 SAME_HOST_TTL = 3600.0              # a heartbeat from this computer counts as alive this long while its process exists
-DISCARDED = "_discarded"
+DISCARDED = "_discarded"            # legacy: older versions moved discarded drafts here; nothing is moved there now
 OPEN, CLOSED_CLEAN, CLOSED_UNSAVED = "open", "closed_clean", "closed_unsaved"
 
 MANIFEST = "manifest.json"
@@ -557,18 +559,28 @@ def set_deferred(info: DraftInfo, value: bool = True) -> None:
         _atomic_write(info.path / MANIFEST, json.dumps(data, indent=1, sort_keys=True))
 
 
-def discard(info: DraftInfo, root: Optional[os.PathLike] = None) -> Path:
-    """Move a session into ``_discarded`` (never deleted). Returns the new folder."""
-    base = Path(root) if root is not None else info.path.parent
-    target_dir = base / DISCARDED
-    target_dir.mkdir(parents=True, exist_ok=True)
-    target = target_dir / info.path.name
-    n = 1
-    while target.exists():
-        n += 1
-        target = target_dir / ("%s-%d" % (info.path.name, n))
-    shutil.move(str(info.path), str(target))
-    return target
+def discard(info: DraftInfo, root: Optional[os.PathLike] = None, protect: Sequence[str] = ()) -> None:
+    """Delete a draft session folder for good (it cannot be recovered afterwards).
+
+    Guards, each raising ``ValueError`` and deleting nothing: the folder must be a direct child of the drafts root
+    (*root*, else the folder's own parent, which must then equal the real :func:`drafts_root`-style location given by
+    the caller), must not be a symlink or start with ``.``/``_``, must hold a ``manifest.json``, and must not be
+    the session of an open wizard window (a live lease, or an id in *protect*). A folder that is already gone raises
+    ``FileNotFoundError`` (an ``OSError``), so callers can treat both failure kinds alike."""
+    path = Path(info.path)
+    base = Path(root) if root is not None else path.parent
+    if path.is_symlink():
+        raise ValueError("refusing to delete a symbolic link: %s" % path)
+    if not path.exists():
+        raise FileNotFoundError("the draft folder is already gone: %s" % path)
+    if path.resolve().parent != base.resolve() or path.name.startswith((".", "_")):
+        raise ValueError("refusing to delete a folder outside the drafts folder: %s" % path)
+    if not (path / MANIFEST).is_file():
+        raise ValueError("refusing to delete a folder that is not a draft (no %s): %s" % (MANIFEST, path))
+    current = info_for(path)
+    if info.session_id in protect or (current is not None and current.live):
+        raise ValueError("this draft belongs to an open wizard window and cannot be deleted: %s" % path)
+    shutil.rmtree(path)
 
 
 def adopt(info: DraftInfo) -> DraftSession:

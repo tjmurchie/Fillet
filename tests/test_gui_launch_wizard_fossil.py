@@ -6,7 +6,8 @@ import os
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import pytest  # noqa: E402
-from qtpy.QtCore import Qt  # noqa: E402
+from qtpy.QtCore import QEvent, Qt  # noqa: E402
+from qtpy.QtGui import QFocusEvent  # noqa: E402
 from qtpy.QtTest import QTest  # noqa: E402
 from qtpy.QtWidgets import QApplication, QMessageBox  # noqa: E402
 
@@ -78,22 +79,74 @@ def test_hidden_page_does_not_read_the_taxonomy_until_needed(tmp_path):
     page = FossilPage()
     page.set_state(state)
     settle()
-    assert page.index is None and page._index_state == "waiting" and "first use" in page.taxonomy_label.text()
+    assert page.index is None and page._index_state == "waiting" and "when you type" in page.taxonomy_label.text()
     page.taxon_edit.textEdited.emit("bis")                      # typing a taxon asks for the lookup
     settle()
     assert page.index is not None and page.index.ready
 
 
-def test_showing_the_page_reads_the_taxonomy(tmp_path):
+def test_showing_the_page_does_not_read_the_taxonomy(tmp_path):
     state = WizardState(workflow="batch", name="demo")
     state.options["nodes"], state.options["names"] = fake_files(tmp_path)
+    (tmp_path / "meta.tsv").write_text(SHEET, encoding="utf-8")
+    state.options["metadata"] = str(tmp_path / "meta.tsv")      # a sample sheet with rows must not trigger it either
     page = FossilPage()
     page.set_state(state)
     assert page._index_state == "waiting"
     page.show()
     settle()
+    assert page.index is None and page._index_state == "waiting"
+    page.hide()
+    settle()
+    assert page.index is None and page._index_state == "waiting"
+    page.close()
+
+
+def test_focusing_the_taxon_box_reads_the_taxonomy(tmp_path):
+    state = WizardState(workflow="batch", name="demo")
+    state.options["nodes"], state.options["names"] = fake_files(tmp_path)
+    page = FossilPage()
+    page.set_state(state)
+    page.show()
+    settle()
+    assert page.index is None
+    page.taxon_edit.setFocus()
+    QApplication.sendEvent(page.taxon_edit, QFocusEvent(QEvent.Type.FocusIn))   # offscreen windows may not be active: send it
+    settle()
     assert page.index is not None and page.index.ready
     page.close()
+
+
+def test_jumping_across_the_fossil_page_never_submits_the_taxonomy_task(tmp_path, monkeypatch):
+    submitted = []
+    from fillet.gui.launch_wizard.workers import TaskRunner
+    real = TaskRunner.submit
+
+    def spy(self, key, fn, done):
+        submitted.append(key)
+        return real(self, key, fn, done)
+
+    monkeypatch.setattr(TaskRunner, "submit", spy)
+    state = WizardState(workflow="batch", name="demo")
+    state.options["nodes"], state.options["names"] = fake_files(tmp_path)
+    (tmp_path / "meta.tsv").write_text(SHEET, encoding="utf-8")
+    state.options["metadata"] = str(tmp_path / "meta.tsv")
+    win = FilletLaunchWizard(state, validate_fn=lambda s, tiers=(), **k: make_report([], tiers))
+    try:
+        win.show()
+        settle()
+        win.jump_to(KEY_TO_ID["samples"])
+        settle()
+        win.jump_to(KEY_TO_ID["plausibility"])
+        settle()
+        win.jump_to(KEY_TO_ID["samples"])
+        win.jump_to(KEY_TO_ID["fossil"])
+        settle()
+        win.jump_to(KEY_TO_ID["plausibility"])
+        settle()
+        assert "taxonomy" not in submitted
+    finally:
+        win.close_forced()
 
 
 def test_task_result_for_a_destroyed_owner_is_dropped():

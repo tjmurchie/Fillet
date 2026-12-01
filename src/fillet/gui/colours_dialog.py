@@ -124,14 +124,15 @@ def _current_defaults() -> Dict[str, str]:
         out = {}
 
     # Tree tier defaults
+    from fillet import tier_symbols as _ts   # defaults = the tier symbol palette (tree fill == symbol)
     _tier_defaults = {
-        "tier_1": "#50b840",
-        "tier_2": "#3498e0",
-        "tier_3": "#c8a010",
-        "tier_4": "#e08028",
-        "tier_5": "#7890a0",
-        "tier_0": "#e03838",
-        "tier_6": "#e03838",
+        "tier_1": _ts.fill_colour(1).lower(),
+        "tier_2": _ts.fill_colour(2).lower(),
+        "tier_3": _ts.fill_colour(3).lower(),
+        "tier_4": _ts.fill_colour(4).lower(),
+        "tier_5": _ts.fill_colour(5).lower(),
+        "tier_0": _ts.FLAG_RED.lower(),
+        "tier_6": _ts.FLAG_RED.lower(),
     }
     out.update(_tier_defaults)
 

@@ -9,11 +9,11 @@ from __future__ import annotations
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from qtpy.QtCore import Qt, Signal
-from qtpy.QtWidgets import QFrame, QLabel, QPushButton, QScrollArea, QVBoxLayout, QWidget
+from qtpy.QtWidgets import QFrame, QLabel, QPushButton, QScrollArea, QSizePolicy, QVBoxLayout, QWidget
 
 from ..style import GLYPH_ERROR, GLYPH_OK, GLYPH_WARNING, SPACE_S, SPACE_XS, set_property
 
-MAX_LIST_HEIGHT = 280
+MIN_LIST_HEIGHT = 120
 
 
 def summary_text(counts: Dict[str, int]) -> str:
@@ -94,8 +94,9 @@ class ValidationBar(QFrame):
         self._scroll.setWidgetResizable(True)
         self._scroll.setFrameShape(QFrame.Shape.NoFrame)
         self._scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self._scroll.setMaximumHeight(MAX_LIST_HEIGHT)
-        self._scroll.setMinimumHeight(150)
+        self._scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self._scroll.setMinimumHeight(MIN_LIST_HEIGHT)      # no maximum: the list takes the free height, then scrolls
+        self._scroll.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         self._scroll.setAccessibleName("Findings")
         self._body = QWidget()
         self._body_layout = QVBoxLayout(self._body)
@@ -103,7 +104,7 @@ class ValidationBar(QFrame):
         self._body_layout.setSpacing(0)
         self._scroll.setWidget(self._body)
         self._scroll.setVisible(False)
-        lay.addWidget(self._scroll)
+        lay.addWidget(self._scroll, 1)
         self.set_pending()
 
     # ------------------------------------------------------------------ states

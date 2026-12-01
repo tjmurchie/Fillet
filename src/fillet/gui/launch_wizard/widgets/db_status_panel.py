@@ -482,6 +482,9 @@ class DbStatusPanel(QGroupBox):
     def showEvent(self, event: Any) -> None:
         """Check when first shown, and again when shown after a minute or more."""
         super().showEvent(event)
+        from .scroll_page import widget_in_transit
+        if widget_in_transit(self):
+            return                                  # a step-list jump only passes this page: check when it is really shown
         if not self._running and (self._checked_at is None or time.monotonic() - self._checked_at > STALE_S):
             self.refresh()
         else:

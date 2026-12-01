@@ -272,6 +272,37 @@ def default_info(rec: Record, default: Optional[Default]) -> DefaultInfo:
     return DefaultInfo("default: %s (%s)" % (body, source), tip, False)
 
 
+def hint_text(rec: Record, default: Optional[Default], changed: bool = False, *, automatic_text: str = "automatic") -> str:
+    """The short hint at the right of a setting row (no source: that is in the ``?`` card and the hint's tooltip).
+
+    ``"default"`` while the value is the default (the editor already shows it), ``"default 50"`` once it was changed,
+    ``"default: automatic"`` when Fillet chooses (*automatic_text* replaces the word for a file Fillet supplies) and
+    ``"default: not set"`` without a default. A long default is cut at :data:`MAX_DEFAULT_CHARS`."""
+    if default is None:
+        return "default: not set"
+    if default.source in ("auto", "runtime"):
+        return "default: %s" % automatic_text
+    if not changed:
+        return "default"
+    body = format_value(rec, default.value)
+    if len(body) > MAX_DEFAULT_CHARS:
+        body = body[:MAX_DEFAULT_CHARS - 3].rstrip() + "..."
+    return "default %s" % body
+
+
+# Catalogue statuses that are worth a mark next to a label ("validated-default" is the silent normal case).
+STATUS_WORDS: Dict[str, str] = {
+    "opt-in": "opt-in", "experimental": "experimental", "provisional": "provisional", "unwired": "not wired",
+    "deprecated": "deprecated",
+}
+
+
+def status_suffix(rec: Record) -> str:
+    """The word that follows a row's label when the option is not a validated default (``""`` for a validated default
+    or an unknown status), for example ``"opt-in"``; the row draws it as "Label  ·  opt-in"."""
+    return STATUS_WORDS.get(getattr(rec, "status", "") or "", "")
+
+
 # ---------------------------------------------------------------------------------------- coercion
 
 def parse_list_text(text: str) -> List[str]:

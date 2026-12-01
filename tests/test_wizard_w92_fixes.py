@@ -63,7 +63,7 @@ def test_ecoregion_licence_text_is_correct():
 
 def test_presetup_text_carries_measured_numbers():
     page = (ROOT / "src" / "fillet" / "data" / "help" / "pages" / "tutorial.md").read_text(encoding="utf-8")
-    assert "Measured on our host (128 cores, 2 TB RAM)" in page
+    assert "Measured on a 128-core, 2 TB RAM Linux server" in page
     assert "740 GB" in page and "40 to 48 hours" in page and "450 to 560 GB" in page
     from fillet.gui.launch_wizard.page_prepare_dbs import STEP_TIMES
     assert "13 hours" in STEP_TIMES["nt"] and "20 hours" in STEP_TIMES["kraken"]

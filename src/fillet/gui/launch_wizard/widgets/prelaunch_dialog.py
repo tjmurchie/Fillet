@@ -11,8 +11,8 @@ from dataclasses import dataclass
 from typing import Any, Optional
 
 from qtpy.QtCore import QSettings, Qt
-from qtpy.QtWidgets import (QApplication, QCheckBox, QDialog, QHBoxLayout, QLabel, QPlainTextEdit, QPushButton, QRadioButton,
-                            QVBoxLayout, QWidget)
+from qtpy.QtWidgets import (QApplication, QCheckBox, QDialog, QFrame, QGridLayout, QHBoxLayout, QLabel, QLineEdit,
+                            QPlainTextEdit, QPushButton, QRadioButton, QScrollArea, QVBoxLayout, QWidget)
 
 from fillet.wizard import prelaunch
 
@@ -39,14 +39,20 @@ class ReminderDialog(QDialog):
         self.reminder = reminder
         self.setWindowTitle(reminder.title)
         self.setModal(True)
-        self.resize(720, 360)
+        self.resize(780, 520)
         lay = QVBoxLayout(self)
+        # The text sits in a scroll area, so a long reminder is scrolled instead of clipped.
         self.text_label = QLabel("\n\n".join(reminder.lines))
         self.text_label.setWordWrap(True)
         self.text_label.setTextFormat(Qt.TextFormat.PlainText)
         self.text_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         self.text_label.setAccessibleName("Reminder")
-        lay.addWidget(self.text_label)
+        self.text_label.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft)
+        self.text_area = QScrollArea()
+        self.text_area.setWidgetResizable(True)
+        self.text_area.setFrameShape(QFrame.Shape.NoFrame)
+        self.text_area.setWidget(self.text_label)
+        lay.addWidget(self.text_area, 1)
         self.command_edit: Optional[QPlainTextEdit] = None
         self.copy_button: Optional[QPushButton] = None
         if reminder.command:
@@ -61,13 +67,30 @@ class ReminderDialog(QDialog):
             self.copy_button.setToolTip("Copy the command line to the clipboard so you can run it in a terminal yourself.")
             self.copy_button.clicked.connect(lambda _c=False: QApplication.clipboard().setText(reminder.command))
             lay.addWidget(self.copy_button, 0, Qt.AlignmentFlag.AlignLeft)
+        self.command_rows = []
+        if reminder.commands:
+            grid = QGridLayout()
+            grid.setColumnStretch(1, 1)
+            for r, (label, command) in enumerate(reminder.commands):
+                name = QLabel(label)
+                edit = QLineEdit(command)
+                edit.setReadOnly(True)
+                edit.setCursorPosition(0)
+                edit.setAccessibleName(label)
+                edit.setToolTip("%s: select the text or press Copy" % label)
+                copy = QPushButton("Copy")
+                copy.setAutoDefault(False)
+                copy.clicked.connect(lambda _c=False, c=command: QApplication.clipboard().setText(c))
+                for c, w in enumerate((name, edit, copy)):
+                    grid.addWidget(w, r, c)
+                self.command_rows.append({"label": name, "edit": edit, "copy": copy, "command": command})
+            lay.addLayout(grid)
         self.warning_label = QLabel("\n".join("Warning: " + w for w in reminder.warnings))
         self.warning_label.setWordWrap(True)
         self.warning_label.setTextFormat(Qt.TextFormat.PlainText)
         self.warning_label.setProperty("role", "warn")
         self.warning_label.setVisible(bool(reminder.warnings))
         lay.addWidget(self.warning_label)
-        lay.addStretch(1)
         self.dont_show = QCheckBox(reminder.checkbox_text)
         self.dont_show.setToolTip("Stop showing this reminder before every %s. You can turn it back on by clearing the "
                                   "setting launchWizard/remind/%s." % (prelaunch.TASK_NAMES[reminder.task], reminder.task))

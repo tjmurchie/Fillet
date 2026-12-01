@@ -341,9 +341,9 @@ TIPS: Dict[str, Entry] = {
     "drafts/keep for later": (
         "Sets the chosen drafts aside. They are not offered at start-up again but stay in the list under Recover a draft.",
         "", "Kept drafts are never pruned.", "When you are not ready to recover a draft but do not want to lose it."),
-    "drafts/discard draft": (
-        "Moves the chosen drafts into a folder named _discarded inside the drafts folder.",
-        "", "Nothing is deleted; a discarded draft can be moved back by hand.", "When you no longer need a draft."),
+    "drafts/delete draft": (
+        "Deletes the chosen drafts and their history for good.",
+        "", "This cannot be undone. A draft that an open window is using is never deleted.", "When you no longer need a draft."),
     "drafts/decide later": (
         "Closes this list without changing any draft. The list is offered again the next time the wizard starts.", "", "", ""),
     "drafts/restore this version": (

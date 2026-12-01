@@ -116,6 +116,9 @@ class PasteResult:
     cells: int = 0
     rows_added: int = 0
     columns_added: int = 0
+    matched: int = 0            # header paste: header columns that matched a sheet column
+    added: int = 0              # header paste: header columns that became new sheet columns
+    by_header: bool = False
 
 
 def _unique_column_name(sheet: Sheet, base: str = "column") -> str:
@@ -161,6 +164,59 @@ def paste_block(sheet: Sheet, grid: Sequence[Sequence[str]], row: int, cols: Seq
             result.rows_added += 1
         for j, value in enumerate(line[:width]):
             if sheetops.set_cell(sheet, r, targets[j], value):
+                result.cells += 1
+    if result.cells or result.rows_added or result.columns_added:
+        sheet.edited = True
+    return result
+
+
+def detect_header(grid: Sequence[Sequence[str]], columns: Sequence[str] = ()) -> bool:
+    """True when the first clipboard row looks like column names (Excel copy with its header row): at least half of its
+    non-empty cells name a Fillet column (or alias) or a column already in the sheet, compared case-insensitively."""
+    if len(grid) < 1 or not grid[0]:
+        return False
+    names = [str(c).strip() for c in grid[0] if str(c).strip()]
+    if not names:
+        return False
+    have = {sheetops.norm_col(c) for c in columns}
+    hits = sum(1 for n in names if sheetops.canonical(n) or sheetops.norm_col(n) in have)
+    return hits * 2 >= len(names) and hits >= 1
+
+
+def paste_by_header(sheet: Sheet, grid: Sequence[Sequence[str]], row: int) -> PasteResult:
+    """Paste *grid* whose first row holds column names: each column goes into the sheet column of the same name (Fillet
+    aliases such as ``age_years_bp`` count), unknown names become new columns, and the header row itself is not pasted.
+    Data rows start at *row* (at 0 when the sheet holds only blank rows). ``result.matched`` and ``result.added`` count
+    the header columns that were found and created."""
+    result = PasteResult(by_header=True)
+    if len(grid) < 1:
+        return result
+    header = [str(c).strip() for c in grid[0]]
+    body = [list(line) for line in grid[1:]]
+    targets: List[int] = []
+    for name in header:
+        if not name:
+            targets.append(-1)
+            continue
+        idx = sheetops.column_index(sheet, name)
+        if idx is None:
+            sheet.columns.append(name)
+            _pad_all(sheet)
+            idx = len(sheet.columns) - 1
+            result.columns_added += 1
+            result.added += 1
+        else:
+            result.matched += 1
+        targets.append(idx)
+    if all(not any(str(v).strip() for v in r) for r in sheet.rows):
+        row = 0
+    for i, line in enumerate(body):
+        r = row + i
+        while r >= len(sheet.rows):
+            sheet.rows.append(sheetops.blank_row(sheet))
+            result.rows_added += 1
+        for j, value in enumerate(line[:len(targets)]):
+            if targets[j] >= 0 and sheetops.set_cell(sheet, r, targets[j], value):
                 result.cells += 1
     if result.cells or result.rows_added or result.columns_added:
         sheet.edited = True

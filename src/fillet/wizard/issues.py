@@ -137,6 +137,8 @@ CODES: Dict[str, Tuple[str, str]] = {
     "DB_DATE_FOLDER_DISAGREES": ("warning", "a database folder name and its manifest give different dates"),
     "DB_DATE_UNKNOWN": ("info", "a database date could not be determined"),
     "DB_NT_INDEX_MISSING": ("info", "no NT accession index was found next to the NT folder"),
+    "LAST_DB_MEMORY": ("info", "the alignment database is larger than the memory available for caching"),
+    "LAST_DB_NETWORK_COLD": ("info", "the alignment database is on a network file system and not in memory"),
     # output, disk, host, tools
     "OUTDIR_IS_FILE": ("error", "the output path is a file"),
     "OUTDIR_PARENT_NOT_WRITABLE": ("error", "the output folder cannot be created or written"),
