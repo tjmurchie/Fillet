@@ -196,8 +196,9 @@ register(Explainer(
         "between two taxa.",
         "- Conflicted reads and Conflicted fraction: see {{#details.conflicted|Conflicted reads}}.",
         "## Which count does the tree use?",
-        "Node size and the Min. support filter use the clade count by default; the Display option Count can switch to direct reads. "
-        "See {{#display.count_norm|Count, norm and scale}} and {{#toolbar.min_support|Min. support}}.",
+        "Node size uses the clade count by default and the Display option Count can switch it to direct reads; the evidence filter's read minimum "
+        "has its own choice of direct or cumulative reads. "
+        "See {{#display.count_norm|Count, norm and scale}} and {{#toolbar.evidence_filter|Evidence filter}}.",
     ),
     limits="Counts depend on the database: a missing species makes its reads fall back to a broader group.",
     related=("details.table", "details.conflicted", "display.count_norm"),
@@ -282,7 +283,7 @@ register(Explainer(
     ),
     limits=("In one benchmark, bacteria in a damaged library sat near 5 to 9 percent mean damage while a divergent modern taxon in "
             "an undamaged library reached about 3 percent. So compare with the library tick on the Damage spoke, not with a fixed cut-off. "
-            "The Min damage filter of the Display panel, and the Well-supported / Damaged only presets, use this mean damage score as a fraction (0.05 is 5 percent)."),
+            "The Min damage filter of the Display panel, and the Damaged only preset, use this mean damage score as a fraction (0.05 is 5 percent)."),
     related=("details.table", "damage.plot", "tier.evidence"),
     source=(f"{_MAIN}:837-857", f"{_MAIN}:1388-1398", f"{_TREE}:136-140", f"{_MAIN}:5318-5327"),
 ))
@@ -349,7 +350,7 @@ register(Explainer(
         "See the key and glyphs on the tree in {{#tier.legend|The tier legend}}.",
     ),
     limits=_tier_limits,
-    related=("tier.legend", "toolbar.min_support", "tree.color_by", "selection.presets"),
+    related=("tier.legend", "toolbar.evidence_filter", "tree.color_by", "selection.presets"),
     glossary=("evidence_tier",),
     source=(f"{_ETIER}:316-361", f"{_ETIER}:80-99", f"{_ETIER}:299-313", f"{_ETIER}:174-183", f"{_ETIER}:186-200",
             f"{_SPOKES}:1804-1844"),
@@ -359,7 +360,7 @@ register(Explainer(
     id="tier.legend", area="tier", level="high",
     title="The tier legend and badges",
     tooltip="Each evidence tier has a badge shape and a colour; the same pair is used on tree nodes, the legend and the tooltips.",
-    short=("Every tier has one badge and one colour. The badge is the first icon of the strip beside a tree node, and in the "
+    short=("Every tier has one badge and one colour. The badge sits on the upper right rim of a tree node, and in the "
            "evidence-tier colour mode the node fill uses the same colour. The same shapes and colours "
            "appear in the legend, the hover text and the Top Taxa T column."),
     learn_more=(
@@ -379,35 +380,37 @@ register(Explainer(
 # ── toolbar ────────────────────────────────────────────────────────────────────────────────────────────────────────
 
 register(Explainer(
-    id="toolbar.min_support", area="toolbar", level="high",
-    title="Min. support filter",
-    tooltip="Hides weakly supported taxa from the tree; the default, Confident, hides some taxa when a file first opens.",
-    short=_support_short,
+    id="toolbar.evidence_filter", area="toolbar", level="high",
+    title="Evidence tier and read filter",
+    tooltip="Hides taxa below a minimum evidence tier (T1 to T6) and/or minimum read count. Default: everything shown.",
+    short=("The tier symbols in the toolbar set a minimum evidence tier: click T3 and taxa of tier 4, 5 and 6 are hidden. "
+           "The Filter button opens a small window where you also set a minimum number of direct reads. By default nothing "
+           "is hidden. It only changes what you see; nothing is reclassified."),
     learn_more=(
-        "## The levels",
-        _support_table,
-        "## How it works",
-        "- The read count here is the clade count (the taxon plus everything below it).",
-        "- Damage OR posterior is enough: a taxon passes the middle levels if its mean damage reaches the damage figure or its mean posterior "
-        "reaches the posterior figure, so a well-supported undamaged taxon is not hidden by the damage rule alone.",
-        "- Damage here is the mean damage score as a fraction (0.05 is 5 percent). See {{#details.damage|Damage rows}}.",
-        "- A flagged taxon (evidence tier 6, or 0 in older files) never passes Moderate, Confident or High.",
-        "- A taxon that fails is pruned. Its ancestors stay as long as any descendant passes, and the Unclassified branch is always shown.",
-        "- The table (list) view applies the same levels to each taxon's own numbers, so tree and table agree. In the list there is no "
-        "ancestor rule: each row passes or fails by itself. "
-        "The Top Taxa tab has no support filter; see {{#toptaxa.table|Top Taxa}}.",
-        "## To see everything",
-        "Choose All. The Presets menu and the Display panel (Min reads, Min damage) combine with this filter; see "
-        "{{#selection.presets|Presets and selection}}.",
+        "## The two settings",
+        "- Minimum evidence tier: T1 is the strongest tier and T6 the weakest (flagged, Blank-associated). Choosing Tn shows T1 to Tn and "
+        "hides the rest; choosing T6 (the default) shows every tier. Files made by older versions call the flagged group tier 0; it is "
+        "treated as T6. A taxon with no tier is never hidden by this rule.",
+        "- Minimum read count: taxa with fewer reads are hidden. The window lets you count DIRECT reads (reads assigned to the taxon "
+        "itself, the default) or CUMULATIVE reads (the taxon plus everything below it). 0 means no limit.",
+        "- A taxon must pass both settings to be shown.",
+        "## What is hidden where",
+        "- Tree: a hidden taxon that still has a shown descendant stays as a connecting ancestor so the tree is not broken; the root and the "
+        "Unclassified branch are never hidden.",
+        "- Table (list) view: each row passes or fails on its own numbers; there is no ancestor rule.",
+        "- Other tabs (Top Taxa, Data, Analyze, Krona) list every taxon; they do not use this filter. While the filter is active, the Top Taxa, "
+        "Data and Analyze views show a 'Filter active' note to say so.",
+        "- The tier used is each taxon's effective tier: a taxon you marked T6 yourself counts as T6 (see {{#tier.user_t6|Mark as T6}}).",
+        "## Quick settings",
+        "The Filter window and the Presets menu share one list of tier presets, named with the tier symbols: T1 only; T1 to T2; T1 to T3; "
+        "T1 to T3 with at least 10 reads; any tier with at least 10 reads; any tier with at least 100 reads. See {{#selection.presets|Presets and selection}}.",
+        "## Saved between sessions",
+        "The settings are remembered with your other display options. Use Show everything in the window to reset them.",
     ),
-    limits=("The levels are conventional cut-offs chosen by hand for typical ancient-DNA data; they have not been calibrated on a "
-            "benchmark. The damage figures were set when the damage score scale was about four times lower (local alignment); under "
-            "whole-read alignment most taxa of a damaged library pass them, so the posterior and read-count rules do most of the work. "
-            "A real, rare taxon with few reads or in an undamaged library may be hidden at Confident; check All before concluding "
-            "something is absent."),
-    related=("tier.evidence", "selection.presets", "toolbar.rank_clade", "details.damage"),
-    source=(f"{_TREE}:547-591", f"{_TREE}:392-396", f"{_MAIN}:7018-7042", f"{_MAIN}:6880-6893", f"{_MAIN}:10082",
-            f"{_MAIN}:550-560"),
+    limits=("The tier is a tally of evidence lines, not a probability (see {{#tier.evidence|Evidence tier}}). A real, rare taxon with few "
+            "reads or in an undamaged library can sit in a weak tier; look at everything before concluding something is absent."),
+    related=("tier.evidence", "tier.legend", "selection.presets", "toolbar.rank_clade", "tree.color_by"),
+    source=(f"{_MAIN}:7289-7310", f"{_TREE}:382-400", "src/fillet/gui/evidence_filter.py:1-60"),
 ))
 
 register(Explainer(
@@ -419,9 +422,9 @@ register(Explainer(
     learn_more=(
         "- Rank: shows nodes at the chosen rank and above; 'all' shows every node, 'family' collapses below family level.",
         "- Clade: focuses on a group (Bacteria, Archaea, Eukaryota, Animals, Plants, Fungi, Viruses). Nodes outside it are collapsed. "
-        "It works together with Rank and with {{#toolbar.min_support|Min. support}}.",
+        "It works together with Rank and with {{#toolbar.evidence_filter|Evidence filter}}.",
     ),
-    related=("toolbar.min_support",),
+    related=("toolbar.evidence_filter",),
     source=(f"{_MAIN}:6840-6876",),
 ))
 
@@ -430,9 +433,9 @@ register(Explainer(
 register(Explainer(
     id="tree.node", area="tree", level="high",
     title="Reading a tree node",
-    tooltip="Size shows reads, colour shows the metric you chose, and a small badge strip beside the node shows extra evidence.",
+    tooltip="Size shows reads, colour shows the metric you chose, and small badges around the node rim show extra evidence.",
     short=("Each node is a taxon. Its size follows the number of reads, its colour shows one metric at a time, and small badges "
-           "beside it show extra evidence or your own marks."),
+           "around its rim show extra evidence or your own marks."),
     learn_more=(
         "## Size and shape",
         "- Size follows the read count, using your choices of {{#display.count_norm|Count, Norm and Node scale}}.",
@@ -441,45 +444,47 @@ register(Explainer(
         "## Colour",
         "Colour shows one metric at a time: see {{#tree.color_by|Colour by}}. Hover a node for its numbers; click it for the details panel.",
         "## Badges and collapse triangle",
-        "A strip of small badges beside the node adds extra evidence or your own marks: see {{#tree.badges|Node badges}}. A triangle with a number "
+        "Small badges around the node rim add extra evidence or your own marks: see {{#tree.badges|Node badges}}. A triangle with a number "
         "on a collapsed node shows how many descendants are hidden.",
         "## What the tree hides",
-        "Some taxa may be hidden by {{#toolbar.min_support|Min. support}} and the Rank and Clade filters.",
+        "Some taxa may be hidden by {{#toolbar.evidence_filter|Evidence filter}} and the Rank and Clade filters.",
     ),
-    related=("tree.badges", "tree.color_by", "display.count_norm", "toolbar.min_support", "details.table"),
+    related=("tree.badges", "tree.color_by", "display.count_norm", "toolbar.evidence_filter", "details.table"),
     source=(f"{_TREE}:1106-1239", f"{_MAIN}:5181-5191", f"{_TREE}:2203"),
 ))
 
 register(Explainer(
     id="tree.badges", area="tree", level="high",
     title="Node badges",
-    tooltip="The small icon strip beside a tree node: evidence tier, your review mark, ecological context and read caveats.",
-    short=("Beside each node sits a short strip of small icons, in four families: the evidence tier, your own review mark, "
-           "ecological context and read caveats. The strip never covers the node, keeps the same size at any zoom, and shows "
-           "regardless of the colour mode."),
+    tooltip="Small icons around a tree node's rim: evidence tier, your review mark, ecological context and read caveats.",
+    short=("Small icons sit around the rim of each node, in four families, clockwise from the upper right: the evidence tier "
+           "(upper right), your own review mark (lower right), ecological context (lower left) and read caveats (upper left). "
+           "Each keeps one fixed pixel size at any zoom or node size, never covers the node centre, and shows "
+           "regardless of the colour mode. On tiny nodes the badges are pushed outward so they still touch the rim, and labels "
+           "and the +N collapsed count step aside so they never sit under a badge."),
     learn_more=(
-        "| Family (strip order) | Icon | Meaning |",
+        "| Family (slot) | Icon | Meaning |",
         "| --- | --- | --- |",
-        "| 1 Evidence tier | hexagon, pentagon, square, diamond, triangle (each with a black outline) or a red X | the {{#tier.legend|evidence tier}} of the taxon; shown on every node with reads |",
-        "| 2 Your review | rounded tag: green check, grey question mark, red cross, or violet open C | your own review mark (reviewed, uncertain, rejected, contaminant); see {{#review.marks|Review marks}} |",
-        "| 3 Ecological context | teal disc with a circle and grid lines | the taxon is on the regional species list (GBIF or your regional table) |",
-        "| 3 Ecological context | teal disc with a bone | a fossil or palaeo record supports the taxon (also drawn when the taxon is on the regional list as well) |",
-        "| 3 Ecological context | hollow orange ring with an exclamation mark | a plausibility check doubted the taxon; see {{#plausibility.audit|Plausibility audit}} |",
-        "| 4 Read caveats | amber disc with a wave | at least half of its direct reads are {{#details.conflicted|conflicted}}: treat as tentative |",
-        "| 4 Read caveats | amber disc, left half filled | the node went through {{#details.deconvolution|deconvolution}} |",
-        "| 4 Read caveats | split disc with a wave | both of the above |",
+        "| 1 Evidence tier (upper right) | hexagon, pentagon, square, diamond, triangle (each with a black outline) or a red X | the {{#tier.legend|evidence tier}} of the taxon; shown on every node with reads |",
+        "| 2 Your review (lower right) | rounded tag: green check, grey question mark, red cross, or violet open C | your own review mark (reviewed, uncertain, rejected, contaminant); see {{#review.marks|Review marks}} |",
+        "| 3 Ecological context (lower left) | teal disc with a circle and grid lines | the taxon is on the regional species list (GBIF or your regional table) |",
+        "| 3 Ecological context (lower left) | teal disc with a bone | a fossil or palaeo record supports the taxon (also drawn when the taxon is on the regional list as well) |",
+        "| 3 Ecological context (lower left) | hollow orange ring with an exclamation mark | a plausibility check doubted the taxon; see {{#plausibility.audit|Plausibility audit}} |",
+        "| 4 Read caveats (upper left) | amber disc with a wave | at least half of its direct reads are {{#details.conflicted|conflicted}}: treat as tentative |",
+        "| 4 Read caveats (upper left) | amber disc, left half filled | the node went through {{#details.deconvolution|deconvolution}} |",
+        "| 4 Read caveats (upper left) | split disc with a wave | both of the above |",
         "The flagged ring points you to the Plausibility Audit tab; it is not a verdict by itself, and it is never shown together with the regional-list icon. "
         "Every icon is drawn from vector shapes (no emoji, no special font), so it looks the same on every computer.",
-        "## Controlling the strip",
+        "## Controlling the badges",
         "In the Display panel (Node badges): tick or untick each family, set the badge size (9 to 20 pixels, default 12), choose the "
         "detail level and the colour intensity. The detail levels are:",
-        "- Auto (the default): only the tier symbol and warnings while the tree is zoomed out; the full strip when you zoom in, hover a node or select it.",
+        "- Auto (the default): only the tier symbol and warnings while the tree is zoomed out; every badge when you zoom in, hover a node or select it.",
         "- Always all: everything at every zoom.",
         "- Warnings only: the tier symbol plus rejected or contaminant marks, flagged context and read caveats.",
-        "- Hidden: no strip at all (a clean figure export).",
+        "- Hidden: no badges at all (a clean figure export).",
         "## In the Legend",
         "The Legend dock paints the very same icons, grouped by family, with the number of nodes in the open file. By default it lists only what "
-        "occurs in the file; tick Show all entries to see the rest. In the tier colour mode the node fill is the same colour as the tier icon.",
+        "occurs in the file; tick Show all entries to see the rest. Every Legend row has a tool-tip, and each section heading has a ? help button. In the tier colour mode the node fill is the same colour as the tier icon.",
     ),
     related=("tree.node", "tier.legend", "review.marks", "plausibility.audit", "details.conflicted"),
     source=(f"{_BADGES}:1-60", f"{_BADGES}:130-215", f"{_TREE}:757-840"),
@@ -490,26 +495,29 @@ register(Explainer(
     title="Colour by",
     tooltip="Chooses the one metric that colours tree nodes; the legend shows exactly what each colour means.",
     short=("Colour shows one metric at a time. Evidence tier is the default. Switch the mode in the Display panel; "
-           "the Legend dock always shows the key for the mode you are in."),
+           "the Legend dock always shows the key for the mode you are in, and its Colour tree by box switches the mode too."),
     learn_more=(
         "## The modes",
         "- Evidence tier: the tier colour of the taxon (see {{#tier.legend|the tier legend}}).",
         "- Support: by read count and flags. Green: 100 reads or more with no conflict flags; gold: 10 to 99 reads; orange: fewer than 10 "
         "reads, or conflicted reads present, or the taxon's family is absent from the sample's dominant groups (incongruent); red: a low-read-support flag. This is the colour mode named Support; it is different from the "
-        "Min. support filter, which hides taxa (see {{#toolbar.min_support|Min. support}}).",
-        "- Damage: by the pooled C to T rate over the first 5 aligned positions. Green at 0.10 or more, gold at 0.05, orange at 0.02, "
-        "red below. Files without that figure fall back to the mean damage score. Absolute rates, calibrated on whole-read alignments; "
-        "the library-relative judgement is the {{@Damage|Damage spoke}}.",
+        "Evidence tier and read filter, which hides taxa (see {{#toolbar.evidence_filter|Evidence filter}}).",
+        "- Damage: the node's {{@Damage|Damage spoke}} itself, with the same number, thresholds and colours as the spider chart. "
+        "The spoke is the lower 95% bound of the terminal C to T and G to A rate, minus the interior background (the excess), mapped to 0 to 1. "
+        "The node takes the spoke's five zone colours. For whole-read alignment: green at an excess of about 5% or more, yellow-green from 3.5%, "
+        "yellow from 2%, orange from 1%, red below 1%. "
+        "Grey means damage cannot be assessed (fewer than 20 terminal observations, or a UDG-treated library). Grey is never drawn as red 'no damage'. "
+        "With local alignment the same zones sit at lower values (green from about 1.5%); the Legend quotes the cut-offs for the open file.",
         "- Blank frac: green with no blank reads; gold for any; orange at 0.1 or more; red at 0.3 or more.",
         "- Posterior: green at 0.90 or more, gold at 0.70, orange at 0.50, red below. These are the same posterior bands as the coverage stripes and the Authentication tab.",
         "- Sample (dominant): the colour of the sample that contributes the most reads.",
-        "- Simulation truth and Simulation truth (flat): only meaningful for a run scored against simulated reads. Green is correct, "
-        "orange and red are false positives; the flat version shows only the dominant outcome. Without simulation data, nodes are grey.",
+        "- Simulation truth (pie per node) and Simulation truth (dominant outcome): only meaningful for a run scored against simulated reads. Green is correct, "
+        "orange and red are false positives; the pie version splits a node into its mixed outcomes, the dominant-outcome version shows one flat colour per node. Without simulation data, nodes are grey. The Legend swatches for these modes are circles, like the tree nodes.",
         "Grey means no reads or no data for that mode.",
     ),
-    limits=("These cut-offs are display choices for quick scanning, chosen by hand; only the Damage mode thresholds were calibrated "
-            "(on whole-read alignments). They are not statistical tests."),
-    related=("tree.node", "tier.legend", "toolbar.min_support", "details.damage"),
+    limits=("These cut-offs are display choices for quick scanning, chosen by hand; the Damage mode uses the Damage spoke's own calibrated "
+            "scale. They are not statistical tests."),
+    related=("tree.node", "tier.legend", "toolbar.evidence_filter", "details.damage"),
     source=(f"{_TREE}:659-724", f"{_MAIN}:3179-3204", f"{_MAIN}:5193-5221", f"{_TREE}:607-617"),
 ))
 

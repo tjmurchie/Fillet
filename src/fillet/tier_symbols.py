@@ -79,6 +79,20 @@ def polygon(tier: int) -> Optional[List[Point]]:
     return list(_POLYS[tier])
 
 
+#: Neutral colour for "no tier assigned" (never a tier colour).
+UNGRADED = "#9aa5b1"
+
+
+def tier_hex_map(include_zero: bool = False, pal: Optional[str] = None) -> Dict[int, str]:
+    """{tier: hex} for T1-T6 (T6 = FLAG_RED; T0 too when ``include_zero``). THE tier colour table for every
+    consumer that needs a plain dict (charts, legends, exports, R templates); hex is lower-case."""
+    out = {t: palette(pal)[t].lower() for t in (1, 2, 3, 4, 5)}
+    out[6] = FLAG_RED.lower()
+    if include_zero:
+        out[0] = FLAG_RED.lower()
+    return out
+
+
 def x_segments() -> List[Tuple[Point, Point]]:
     return list(_X_SEGS)
 

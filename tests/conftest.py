@@ -122,6 +122,24 @@ def _isolate_qt_settings(tmp_path_factory, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _fresh_monitor_cache():
+    """gui/monitors.py caches its monitor list for ~2 s. A test that mocks the detection (``_detect``, ``monitors``) and
+    calls ``monitors()`` leaves the mocked list in that cache, so the next placement test (window guard, splash, log
+    window, manual window) can see someone else's screens (the flaky multi-monitor tests). Empty the cache before and
+    after every test; a no-op when the GUI package was never imported."""
+    def _reset() -> None:
+        mod = sys.modules.get("fillet.gui.monitors")
+        if mod is not None:
+            try:
+                mod.invalidate()
+            except Exception:                                   # noqa: BLE001
+                pass
+    _reset()
+    yield
+    _reset()
+
+
+@pytest.fixture(autouse=True)
 def _no_alignment_blastdb_autodetect(monkeypatch):
     """W61: AlignmentProvider auto-detects the NT BLAST database (settings / env / file / standard location). Tests must
     never reach the real NAS database implicitly; the W61 tests that exercise detection delete this variable."""

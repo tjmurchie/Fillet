@@ -1,7 +1,7 @@
 {
  "meta": {
   "catalogue_version": "1.0",
-  "default_config_sha256": "8c573df441796bad504bf8dff203b27bdadee6d8b60f772d97517d028eb3d027",
+  "default_config_sha256": "2e9521c3b5a1faa6ba3402f24b5c530bced3778837d9e8309467db993d5b75ea",
   "groups": [
    {
     "id": "inputs",
@@ -2390,6 +2390,82 @@
    },
    "help": "",
    "id": "config.authenticity.c6_stack_sev_ses_span",
+   "scope": "run"
+  },
+  {
+   "cli": null,
+   "commands": [
+    "batch",
+    "metagenome",
+    "classify"
+   ],
+   "config": {
+    "comment": "T1 guard (default ON; tier assignment only). A species-level row that would be T1 is capped at T2 (reason recorded as tier_guard_reason and shown as \"capped at T2: ...\") when (a) its ecological-plausibility category is exactly \"genus_only_neutral\" (the regional / fossil table has the genus but no species-level record; never fires when plausibility was not run or no regional table was given), or (b) a same-family sister species/genus of the same sample has >= c6_t1_guard_sister_ratio x its direct reads AND the row's median fragment is >= c6_t1_guard_frag_diff_nt shorter than the sister's (the signature of a rare relative's short, damaged-looking reads substituting for an abundant sister; needs both median fragment lengths recorded). It changes only the tier shown / exported: no read assignment, call, count or any other output. Post hoc and in-sample: the rule and its thresholds were chosen on the simulated benchmark rows (W180 / W210); the benchmark numbers in the paper are reported with it OFF and ON. Set c6_t1_guard = false to switch it off.",
+    "commented_out": false,
+    "key": "c6_t1_guard",
+    "live": true,
+    "section": "authenticity",
+    "toml_default": true
+   },
+   "help": "T1 guard (default ON; tier assignment only). A species-level row that would be T1 is capped at T2 (reason recorded as tier_guard_reason and shown as \"capped at T2: ...\") when (a) its ecological-plausibility category is exactly \"genus_only_neutral\" (the regional / fossil table has the genus but no species-level record; never fires when plausibility was not run or no regional table was given), or (b) a same-family sister species/genus of the same sample has >= c6_t1_guard_sister_ratio x its direct reads AND the row's median fragment is >= c6_t1_guard_frag_diff_nt shorter than the sister's (the signature of a rare relative's short, damaged-looking reads substituting for an abundant sister; needs both median fragment lengths recorded). It changes only the tier shown / exported: no read assignment, call, count or any other output. Post hoc and in-sample: the rule and its thresholds were chosen on the simulated benchmark rows (W180 / W210); the benchmark numbers in the paper are reported with it OFF and ON. Set c6_t1_guard = false to switch it off.",
+   "id": "config.authenticity.c6_t1_guard",
+   "scope": "run"
+  },
+  {
+   "cli": null,
+   "commands": [
+    "batch",
+    "metagenome",
+    "classify"
+   ],
+   "config": {
+    "comment": "",
+    "commented_out": false,
+    "key": "c6_t1_guard_frag_diff_nt",
+    "live": true,
+    "section": "authenticity",
+    "toml_default": 7
+   },
+   "help": "",
+   "id": "config.authenticity.c6_t1_guard_frag_diff_nt",
+   "scope": "run"
+  },
+  {
+   "cli": null,
+   "commands": [
+    "batch",
+    "metagenome",
+    "classify"
+   ],
+   "config": {
+    "comment": "",
+    "commented_out": false,
+    "key": "c6_t1_guard_r02",
+    "live": true,
+    "section": "authenticity",
+    "toml_default": true
+   },
+   "help": "",
+   "id": "config.authenticity.c6_t1_guard_r02",
+   "scope": "run"
+  },
+  {
+   "cli": null,
+   "commands": [
+    "batch",
+    "metagenome",
+    "classify"
+   ],
+   "config": {
+    "comment": "",
+    "commented_out": false,
+    "key": "c6_t1_guard_sister_ratio",
+    "live": true,
+    "section": "authenticity",
+    "toml_default": 20
+   },
+   "help": "",
+   "id": "config.authenticity.c6_t1_guard_sister_ratio",
    "scope": "run"
   },
   {
@@ -5312,6 +5388,43 @@
    "config": null,
    "help": "Start pipeline at STAGE, skipping earlier stages (prerequisite files must exist). classify — re-run RELIC-LCA only; needs --query + existing MAF; fastest option for iterating on LCA parameters. align — re-run LAST alignment + classification; needs --query + existing LAST DB. build-db — re-build LAST DB + align + classify; needs --query + --taxid-file. screen — skip preprocessing only; needs --query.",
    "id": "from-stage",
+   "scope": "run"
+  },
+  {
+   "cli": {
+    "action": "store",
+    "argparse_default": "HUMAN_OBSERVATION,MACHINE_OBSERVATION",
+    "bool_default": null,
+    "choices": null,
+    "dest": "gbif_basis",
+    "differs_between_commands": [],
+    "flags": [
+     "--gbif-basis"
+    ],
+    "group": "Stage 4: Classification",
+    "inverse": null,
+    "nargs": null,
+    "negative_only": false,
+    "per_command": {
+     "batch": {
+      "argparse_default": "HUMAN_OBSERVATION,MACHINE_OBSERVATION",
+      "dest": "gbif_basis",
+      "flags": [
+       "--gbif-basis"
+      ],
+      "group": "Stage 4: Classification"
+     }
+    },
+    "positive_flag": "--gbif-basis",
+    "required": false,
+    "type": ""
+   },
+   "commands": [
+    "batch"
+   ],
+   "config": null,
+   "help": "GBIF basisOfRecord values the plausibility query accepts, comma separated (default HUMAN_OBSERVATION,MACHINE_OBSERVATION: field and camera observations). Other values: OBSERVATION, OCCURRENCE, LIVING_SPECIMEN, PRESERVED_SPECIMEN, FOSSIL_SPECIMEN, MATERIAL_SAMPLE, MATERIAL_CITATION, LITERATURE. Specimen records (museum, herbarium, zoo) often have imprecise places and make a taxon look plausible where it was only collected, so a warning is printed when any is chosen.",
+   "id": "gbif-basis",
    "scope": "run"
   },
   {
@@ -9822,6 +9935,43 @@
     "argparse_default": null,
     "bool_default": null,
     "choices": null,
+    "dest": "plausibility_region",
+    "differs_between_commands": [],
+    "flags": [
+     "--plausibility-region"
+    ],
+    "group": "Stage 4: Classification",
+    "inverse": null,
+    "nargs": null,
+    "negative_only": false,
+    "per_command": {
+     "batch": {
+      "argparse_default": null,
+      "dest": "plausibility_region",
+      "flags": [
+       "--plausibility-region"
+      ],
+      "group": "Stage 4: Classification"
+     }
+    },
+    "positive_flag": "--plausibility-region",
+    "required": false,
+    "type": ""
+   },
+   "commands": [
+    "batch"
+   ],
+   "config": null,
+   "help": "A regions.json written by the launch wizard's Map step. Its (first usable) region REPLACES the per-sample 'point plus radius' search box when the per-sample plausibility tables are built: the native GBIF tier is queried over the region's polygon (cut by the realm mask when the file has one; simplified to GBIF's length limit, with the bounding box used instead if that would lose a sample site) and the wider tiers over its bounding box, for every sample that has coordinates. Without it each sample keeps its own point and radius.",
+   "id": "plausibility-region",
+   "scope": "run"
+  },
+  {
+   "cli": {
+    "action": "store",
+    "argparse_default": null,
+    "bool_default": null,
+    "choices": null,
     "dest": "plausible_taxa_path",
     "differs_between_commands": [],
     "flags": [
@@ -13596,6 +13746,43 @@
   {
    "cli": {
     "action": "store",
+    "argparse_default": "HUMAN_OBSERVATION,MACHINE_OBSERVATION",
+    "bool_default": null,
+    "choices": null,
+    "dest": "gbif_basis",
+    "differs_between_commands": [],
+    "flags": [
+     "--gbif-basis"
+    ],
+    "group": "options",
+    "inverse": null,
+    "nargs": null,
+    "negative_only": false,
+    "per_command": {
+     "plausibility": {
+      "argparse_default": "HUMAN_OBSERVATION,MACHINE_OBSERVATION",
+      "dest": "gbif_basis",
+      "flags": [
+       "--gbif-basis"
+      ],
+      "group": "options"
+     }
+    },
+    "positive_flag": "--gbif-basis",
+    "required": false,
+    "type": ""
+   },
+   "commands": [
+    "plausibility"
+   ],
+   "config": null,
+   "help": "GBIF basisOfRecord values the plausibility query accepts, comma separated (default HUMAN_OBSERVATION,MACHINE_OBSERVATION: field and camera observations). Other values: OBSERVATION, OCCURRENCE, LIVING_SPECIMEN, PRESERVED_SPECIMEN, FOSSIL_SPECIMEN, MATERIAL_SAMPLE, MATERIAL_CITATION, LITERATURE. Specimen records (museum, herbarium, zoo) often have imprecise places and make a taxon look plausible where it was only collected, so a warning is printed when any is chosen.",
+   "id": "site.gbif-basis",
+   "scope": "site"
+  },
+  {
+   "cli": {
+    "action": "store",
     "argparse_default": 3,
     "bool_default": null,
     "choices": null,
@@ -14865,6 +15052,64 @@
    "config": null,
    "help": "Remove NCBI taxonomy bucket nodes from output: 'X (in: Y)', 'uncultured X', 'environmental samples', 'unclassified sequences'. These are never informative target taxa.",
    "id": "suppress-unclassified-nodes",
+   "scope": "run"
+  },
+  {
+   "cli": {
+    "action": "store_true",
+    "argparse_default": false,
+    "bool_default": true,
+    "choices": null,
+    "dest": "t1_guard_off",
+    "differs_between_commands": [],
+    "flags": [
+     "--no-t1-guard"
+    ],
+    "group": "quick RELIC-LCA overrides",
+    "inverse": "--no-t1-guard",
+    "nargs": 0,
+    "negative_only": true,
+    "per_command": {
+     "batch": {
+      "argparse_default": false,
+      "dest": "t1_guard_off",
+      "flags": [
+       "--no-t1-guard"
+      ],
+      "group": "quick RELIC-LCA overrides",
+      "inverse_dest_default": false
+     },
+     "classify": {
+      "argparse_default": false,
+      "dest": "t1_guard_off",
+      "flags": [
+       "--no-t1-guard"
+      ],
+      "group": "quick RELIC-LCA overrides",
+      "inverse_dest_default": false
+     },
+     "metagenome": {
+      "argparse_default": false,
+      "dest": "t1_guard_off",
+      "flags": [
+       "--no-t1-guard"
+      ],
+      "group": "quick RELIC-LCA overrides",
+      "inverse_dest_default": false
+     }
+    },
+    "positive_flag": null,
+    "required": false,
+    "type": ""
+   },
+   "commands": [
+    "batch",
+    "metagenome",
+    "classify"
+   ],
+   "config": null,
+   "help": "Switch off the T1 guard (default on): a species-level row that would be tier 1 is otherwise capped at tier 2 when its only regional support is genus-level or a same-family sister has >= 20x its reads and longer fragments. Changes only the evidence tier shown, never read assignments. Config: [authenticity] c6_t1_guard.",
+   "id": "t1-guard",
    "scope": "run"
   },
   {

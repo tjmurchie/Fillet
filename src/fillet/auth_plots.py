@@ -30,7 +30,9 @@ from .authenticity_spokes import (
 from .posterior_zones import POSTERIOR_BANDS, band_label, posterior_hex
 
 # ── palettes ─────────────────────────────────────────────────────────────────
-TIER_COLORS: Dict[int, str] = {1: "#50b840", 2: "#3498e0", 3: "#c8a010", 4: "#e08028", 5: "#7890a0", 6: "#e03838"}
+from .tier_symbols import tier_hex_map as _tier_hex_map  # noqa: E402
+
+TIER_COLORS: Dict[int, str] = _tier_hex_map()   # the unified T1-T6 symbol palette (tier_symbols.py)
 UNGRADED_COLOR = "#9aa5b1"
 TIER_KEYS: Tuple[int, ...] = (1, 2, 3, 4, 5, 6)
 # Same 5-zone palette as damage_plots.COL_ZONE / the spider chart.

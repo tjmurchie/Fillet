@@ -499,6 +499,20 @@ c6_min_lines_for_t1 = 5         # a T1 needs at least this many assessable lines
 c6_min_robustness = 0.70        # Robustness spoke value (0-1) needed for the robustness line (0.70; was 0.60 in the first version of this scheme)
 c6_min_identity = 0.70          # Identity spoke value (0-1) needed for the identity line (species rank only)
 c6_t2_min_coverage = 0.25       # T2 tolerates ONE unmet line only if it is Coverage with the spoke value still >= this (else T3); 0 = any shortfall
+# T1 guard (default ON; tier assignment only). A species-level row that would be T1 is capped at T2 (reason recorded as
+# tier_guard_reason and shown as "capped at T2: ...") when
+#   (a) its ecological-plausibility category is exactly "genus_only_neutral" (the regional / fossil table has the genus but no
+#       species-level record; never fires when plausibility was not run or no regional table was given), or
+#   (b) a same-family sister species/genus of the same sample has >= c6_t1_guard_sister_ratio x its direct reads AND the row's median
+#       fragment is >= c6_t1_guard_frag_diff_nt shorter than the sister's (the signature of a rare relative's short, damaged-looking
+#       reads substituting for an abundant sister; needs both median fragment lengths recorded).
+# It changes only the tier shown / exported: no read assignment, call, count or any other output. Post hoc and in-sample: the rule and
+# its thresholds were chosen on the simulated benchmark rows (W180 / W210); the benchmark numbers in the paper are reported with it OFF
+# and ON. Set c6_t1_guard = false to switch it off.
+c6_t1_guard = true
+c6_t1_guard_r02 = true          # part (a): cap a T1 species with only genus-level plausibility evidence
+c6_t1_guard_sister_ratio = 20   # part (b): the sister must have at least this many times the row's direct reads (0 = part (b) off)
+c6_t1_guard_frag_diff_nt = 7    # part (b): and a median fragment at least this many nt longer than the row's
 # Coverage display value. The Coverage spoke value shown (and used by the Coverage tier line, the T2 floor and C) is the
 # raw spoke value x a depth-evenness factor (all taxa) x, when a stacking warning fires, a graded stacking penalty.
 # Display and tier only: no read assignment, posterior or call reads these keys. Set a switch to 0 to turn that part off

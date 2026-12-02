@@ -61,15 +61,14 @@ class TestM5MinDamageTooltip:
 
 
 class TestM6NoUnsupportedTuningClaim:
-    @pytest.mark.parametrize("eid", ["toolbar.min_support", "selection.presets", "tree.color_by"])
+    @pytest.mark.parametrize("eid", ["toolbar.evidence_filter", "selection.presets", "tree.color_by"])
     def test_pages_do_not_claim_tuning_on_simulated_libraries(self, eid):
         t = _text(eid)
         assert "tuned on simulated" not in t
         assert "set on simulated and test data" not in t
 
-    def test_min_support_says_hand_chosen(self):
-        assert "chosen by hand" in _text("toolbar.min_support")
-        assert "not been calibrated" in _text("toolbar.min_support")
+    def test_evidence_filter_says_tier_is_a_tally_not_a_probability(self):
+        assert "not a probability" in _text("toolbar.evidence_filter")
 
     def test_tier_threshold_calibration_statement_is_kept(self):
         # the true statement (tier thresholds calibrated on simulated data) stays

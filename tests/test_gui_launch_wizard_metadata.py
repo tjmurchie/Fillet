@@ -60,7 +60,9 @@ def test_page_has_two_tabs_sharing_one_sheet(tmp_path):
     assert page.full_metadata.model().sheet() is page.model().sheet()
     page.column_set.setCurrentText("Essential")
     assert "latitude" not in names(page.model())                     # the library table follows its column set
-    assert names(page.full_metadata.model()) == page.model().sheet().columns   # the full view always has every column
+    full = page.full_metadata.model()                                 # the full view always has every column of the sheet
+    assert names(full)[:len(page.model().sheet().columns)] == page.model().sheet().columns
+    assert set(names(full)[len(page.model().sheet().columns):]) == set(full.ghost_names())   # then the catalogue ghosts
 
 
 def test_edits_in_either_view_show_in_both(tmp_path):
@@ -139,7 +141,9 @@ def test_filter_hide_show_and_plausibility_only(tmp_path):
     fm.show_all_columns()
     assert len(fm.shown_columns()) == total
     fm.plaus_only.setChecked(True)
-    assert set(fm.shown_columns()) == {"library_id", "site_name", "latitude", "longitude", "age_years_bp"}
+    # the sheet's own plausibility columns plus the not-yet-added (ghost) eco_* catalogue columns
+    assert set(fm.shown_columns()) == {"library_id", "site_name", "latitude", "longitude", "age_years_bp",
+                                       "eco_precision", "eco_radius_km", "eco_taxa"}
     fm.show_all_columns()
     assert not fm.plaus_only.isChecked() and len(fm.shown_columns()) == total
     fm._fill_columns_menu()

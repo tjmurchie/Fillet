@@ -15,10 +15,18 @@ from qtpy.QtWidgets import (QCheckBox, QDialog, QFrame, QHBoxLayout, QLabel, QLi
 from fillet.wizard import metahelp
 from fillet.wizard.emit import Sheet
 
-from ..style import GLYPH_OK, GLYPH_WARNING, SPACE_S, SPACE_XS, repolish, style_table
+from ..style import GLYPH_OK, GLYPH_WARNING, SPACE_S, SPACE_XS, auto_fit_columns, repolish, style_table
 from ..workers import TaskRunner
 from .flow_layout import FlowLayout
+from .help_header import CUE_COLOURS, CUE_NAMES
 from .sample_table import LARGE_SHEET_ROWS, SheetDelegate, SheetModel, SheetView
+
+
+def legend_html() -> str:
+    """One line explaining the header colour bands (and the diamond) of the Full metadata table."""
+    chips = " &nbsp; ".join('<span style="color:%s">&#9632;</span> %s' % (CUE_COLOURS[k], CUE_NAMES[k])
+                            for k in ("essential", "feature", "ghost"))
+    return "<b>Header colours:</b> %s &nbsp; (&#9670; = read by the plausibility step; click ? for help)" % chips
 
 SUMMARY_DELAY_MS = 500
 SUMMARY_DELAY_LARGE_MS = 1500
@@ -195,7 +203,7 @@ class FullMetadataView(QWidget):
 
     def __init__(self, main_model: SheetModel, parent: Optional[QWidget] = None, *, popout_button: bool = True) -> None:
         super().__init__(parent)
-        self._model = main_model.make_peer("All", parent=self)
+        self._model = main_model.make_peer("All", parent=self, catalogue=True)   # + ghost columns of the catalogue
         self._model.mark_plausibility = True
         self._hidden: Set[str] = set()
         self._filter = ""
@@ -220,6 +228,14 @@ class FullMetadataView(QWidget):
         self.size_label.setVisible(False)
         lay.addWidget(self.size_label)
 
+        self.legend = QLabel(legend_html())
+        self.legend.setTextFormat(Qt.TextFormat.RichText)
+        self.legend.setWordWrap(True)
+        self.legend.setAccessibleName("Column colour legend")
+        self.legend.setToolTip("Blue band: Essential, the column is needed for the run. Green: filling it enables a feature (hover the header). "
+                               "Grey: not in your sheet yet. Click the ? in a header for details.")
+        lay.addWidget(self.legend)
+
         self._build_toolbar(lay, popout_button)
 
         self.table = FreezableSheetView()
@@ -230,7 +246,7 @@ class FullMetadataView(QWidget):
         self.table.setAlternatingRowColors(True)
         self.table.setWordWrap(False)
         self.table.setTextElideMode(Qt.TextElideMode.ElideMiddle)
-        style_table(self.table, min_section=60)
+        style_table(self.table, min_section=60, help_header=True)
         self.table.horizontalHeader().setStretchLastSection(False)
         self.table.horizontalHeader().setDefaultSectionSize(150)
         self.table.setAccessibleName("Full metadata table")
@@ -460,11 +476,7 @@ class FullMetadataView(QWidget):
 
     def _after_reset(self) -> None:
         self._hidden &= set(self.column_names())
-        if 0 < self._model.rowCount() <= 400:
-            self.table.resizeColumnsToContents()
-        header = self.table.horizontalHeader()
-        for c in range(self._model.columnCount()):
-            header.resizeSection(c, max(80, min(header.sectionSize(c), 320)))
+        auto_fit_columns(self.table, min_width=80)
         self._apply_columns()
         self._update_buttons()
         self._update_size_warning()

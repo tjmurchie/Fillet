@@ -205,12 +205,8 @@ class RunAnalysisDialog(QDialog):
             "Exact-sequence deduplication  (default ON — uncheck only for special cases)"
         )
         self._dedup_check.setChecked(True)
-        self._dedup_check.setToolTip(
-            "Removes PCR/optical duplicates by exact sequence identity before alignment.\n"
-            "Leaving this enabled is strongly recommended — it reduces alignment noise\n"
-            "and prevents inflated read counts from duplicate library molecules.\n"
-            "Pass --no-dedup on the CLI to disable."
-        )
+        from .explainer_widgets import set_short_tip
+        set_short_tip(self._dedup_check, "run_dedup")
         prep_form.addRow("", self._dedup_check)
         io_layout.addWidget(prep_grp)
 
@@ -429,12 +425,7 @@ class RunAnalysisDialog(QDialog):
         self._em_iterations = QSpinBox()
         self._em_iterations.setRange(0, 10)
         self._em_iterations.setValue(1)
-        self._em_iterations.setToolTip(
-            "EM refinement passes. 1 = one pass (default, good for most).\n"
-            "0 = disabled (use for very large files >1 GB to avoid memory issues).\n"
-            "Damage-aware scoring is unaffected either way -- it runs via a bounded\n"
-            "pre-pass antiquity probe independent of this setting.\n"
-        )
+        set_short_tip(self._em_iterations, "run_em")
         lca_form.addRow(explainer_label("EM iterations:", "run.em_iterations"), self._em_iterations)
 
         self._damage_mode = QComboBox()
@@ -444,10 +435,7 @@ class RunAnalysisDialog(QDialog):
         _dm = self._damage_mode.findData(str(_cfg_default("damage", "damage_mode", "auto")))
         if _dm >= 0:
             self._damage_mode.setCurrentIndex(_dm)
-        self._damage_mode.setToolTip(
-            "How damage is treated when scoring. Auto: probe the first reads and apply the ancient-DNA damage "
-            "correction only if the sample looks damaged (default). Ancient: always apply it. Modern: never "
-            "correct for deamination (use for modern DNA or UDG-treated libraries).")
+        set_short_tip(self._damage_mode, "run_damage_mode")
         lca_form.addRow(explainer_label("Damage mode:", "run.damage_mode"), self._damage_mode)
 
         self._min_posterior = QDoubleSpinBox()

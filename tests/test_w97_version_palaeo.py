@@ -19,7 +19,7 @@ def test_version_is_1_1_0_everywhere():
     assert re.search(r'^version = "1\.1\.0"', (ROOT / "pyproject.toml").read_text(), re.M)
     assert re.search(r"^version: 1\.1\.0", (ROOT / "CITATION.cff").read_text(), re.M)
     assert "version-1.1.0-" in (ROOT / "README.md").read_text()
-    assert "## [1.1.0] - unreleased" in (ROOT / "CHANGELOG.md").read_text()
+    assert "## [1.1.0] - 2026-12-01" in (ROOT / "CHANGELOG.md").read_text()
 
 
 def test_package_data_includes_palaeo_db_and_manifest():

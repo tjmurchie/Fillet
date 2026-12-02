@@ -364,7 +364,7 @@ def _lon_center(min_lon: float, max_lon: float) -> float:
 EVIDENCE_SETTING_KEYS = ("gbif_palaeo_conflict", "gbif_support_min_occurrences",
                          "gbif_support_min_occurrences_groups", "pollen_distance_factor",
                          "pollen_max_tier", "plausible_taxa_path", "plausible_taxa_extra",
-                         "captive_prone", "captive_prone_path")
+                         "captive_prone", "captive_prone_path", "gbif_basis_of_record")
 
 
 @dataclass
@@ -560,6 +560,9 @@ class PlausibilityConfig:
     pollen_max_tier: str = "nearby"
     implausible_fossil_weight: float = 0.50
     gbif_basis_of_record: Tuple[str, ...] = GBIF_OBSERVATION_BASIS
+    #: WKT POLYGON/MULTIPOLYGON (a drawn polygon and/or the realm-masked region). When set, the NATIVE tier is queried with
+    #: GBIF's ``geometry`` filter instead of the bounding box; the wider tiers stay bounding boxes.
+    geometry_wkt: Optional[str] = None
     never_implausible: bool = True
     never_implausible_path: Optional[str] = None
     never_implausible_extra: List[str] = field(default_factory=list)
@@ -656,7 +659,9 @@ def plausibility_fingerprint(cfg: PlausibilityConfig) -> Dict[str, Any]:
     parameters and weights, GBIF basis, exemption switch + list content, data-file
     hashes, bundled DB build, and the taxonomy used for name resolution."""
     never_path = cfg.never_implausible_path or palaeo_geo.default_never_implausible_path()
+    geometry = {"geometry": hashlib.sha1(cfg.geometry_wkt.encode("utf-8")).hexdigest()} if cfg.geometry_wkt else {}
     return {
+        **geometry,
         "algorithm": "palaeo_geo/v3",
         "params": json.loads(cfg.geo_params().fingerprint()),
         "gbif_basis": sorted(b.upper() for b in cfg.gbif_basis_of_record),
@@ -914,8 +919,12 @@ def _run_gbif_query(
     cache_dir: Optional[str],
     basis: Sequence[str] = GBIF_OBSERVATION_BASIS,
     env: Optional[Dict[str, str]] = None,
+    geometry: Optional[str] = None,
 ) -> bool:
     """Call gbif_query.py; return True on success.
+
+    *geometry*: a WKT POLYGON/MULTIPOLYGON passed as ``--geometry`` INSTEAD of the bbox (the bbox is then only used for
+    labels). GBIF does the polygon test, so no bbox split at the antimeridian is needed.
 
     *basis* is the list of GBIF basisOfRecord values to request (default: human and
     machine observations only). It is passed as ``--basis human_machine`` when that
@@ -937,8 +946,10 @@ def _run_gbif_query(
     *env*: subprocess environment (e.g. the offline guard's); a child that the guard
     stopped from reaching the network raises :class:`GbifCacheMiss`."""
     gbif_taxon = _GBIF_GROUP_ALIASES.get(taxon.lower(), taxon)
+    if geometry and str(fg_dir) in _NO_GEOMETRY_DIRS:
+        geometry = None
 
-    if bbox[0] > bbox[2]:
+    if bbox[0] > bbox[2] and not geometry:
         # Wraparound: query both halves separately, merge results.
         min_lon, min_lat, max_lon, max_lat = bbox
         half_a = (min_lon, min_lat, 180.0, max_lat)
@@ -955,7 +966,10 @@ def _run_gbif_query(
 
     presets = _gbif_basis_presets(basis, fg_dir)
     if len(presets) == 1:
-        status = _run_gbif_query_once(fg_dir, gbif_taxon, bbox, out_csv, cache_dir, presets[0], env)
+        status = _run_gbif_query_once(fg_dir, gbif_taxon, bbox, out_csv, cache_dir, presets[0], env, geometry)
+        if status == "no_geometry":
+            _note_no_geometry(fg_dir)
+            return _run_gbif_query(fg_dir, taxon, bbox, out_csv, cache_dir, basis, env, None)
         if status != "unknown_basis":
             return status == "ok"
         _UNSUPPORTED_BASIS_PRESETS.add((str(fg_dir), presets[0]))
@@ -970,13 +984,27 @@ def _run_gbif_query(
         any_ok = False
         for preset in presets:
             part = Path(tmpdir) / f"basis_{preset}.csv"
-            if _run_gbif_query_once(fg_dir, gbif_taxon, bbox, part, cache_dir, preset, env) == "ok":
+            status = _run_gbif_query_once(fg_dir, gbif_taxon, bbox, part, cache_dir, preset, env, geometry)
+            if status == "no_geometry":
+                _note_no_geometry(fg_dir)
+                return _run_gbif_query(fg_dir, taxon, bbox, out_csv, cache_dir, basis, env, None)
+            if status == "ok":
                 any_ok = True
                 parts.append(part)
         if not any_ok:
             return False
         _merge_gbif_csvs(parts, out_csv)
         return out_csv.exists()
+
+
+#: FlyGuide folders whose gbif_query.py has no ``--geometry`` (an older version): the bounding box is used for them.
+_NO_GEOMETRY_DIRS: set = set()
+
+
+def _note_no_geometry(fg_dir: Path) -> None:
+    _NO_GEOMETRY_DIRS.add(str(fg_dir))
+    log.warning("gbif_query.py at %s does not accept --geometry (an older FlyGuide): the region's polygon was NOT applied "
+                "to the GBIF query; the bounding box is used instead. Update FlyGuide to apply the shape.", fg_dir)
 
 
 def _run_gbif_query_once(
@@ -987,15 +1015,17 @@ def _run_gbif_query_once(
     cache_dir: Optional[str],
     basis_preset: str,
     env: Optional[Dict[str, str]] = None,
+    geometry: Optional[str] = None,
 ) -> str:
     """One gbif_query.py call: 'ok', 'failed' or 'unknown_basis'; raises
-    :class:`GbifCacheMiss` when the offline guard in *env* stopped a network request."""
+    :class:`GbifCacheMiss` when the offline guard in *env* stopped a network request.
+    A fourth outcome, 'no_geometry', means this gbif_query.py rejected ``--geometry`` (the caller retries with the box)."""
     bbox_str = f"{bbox[0]},{bbox[1]},{bbox[2]},{bbox[3]}"
     cmd = [
         sys.executable,
         str(fg_dir / "gbif_query.py"),
         "--taxon", gbif_taxon,
-        f"--bbox={bbox_str}",  # = form avoids argparse confusion with leading minus
+        (f"--geometry={geometry}" if geometry else f"--bbox={bbox_str}"),  # = form avoids argparse confusion with leading minus
         "--basis", basis_preset,
         "--out", str(out_csv),
     ]
@@ -1024,6 +1054,9 @@ def _run_gbif_query_once(
             raise GbifCacheMiss(f"GBIF response not cached (offline replay): {what}")
         if result.returncode == 2 and "Unknown --basis" in (result.stderr or ""):
             return "unknown_basis"
+        if (geometry and result.returncode == 2 and "unrecognized arguments" in (result.stderr or "")
+                and "--geometry" in (result.stderr or "")):
+            return "no_geometry"
         if offline:
             raise GbifCacheMiss(f"gbif_query.py exited {result.returncode} during an offline replay: "
                                 f"{what}: {(result.stderr or '')[:300]}")
@@ -1252,10 +1285,11 @@ def collect_gbif_layer(
                           total=total_queries)
             started = time.monotonic()
         try:
+            geom = {"geometry": cfg.geometry_wkt} if (cfg.geometry_wkt and tier == 0) else {}
             if env is None:  # the online call keeps its historical signature
-                ok = _run_gbif_query(fg_dir, taxon, bbox_t, out_csv, cache_dir, cfg.gbif_basis_of_record)
+                ok = _run_gbif_query(fg_dir, taxon, bbox_t, out_csv, cache_dir, cfg.gbif_basis_of_record, **geom)
             else:
-                ok = _run_gbif_query(fg_dir, taxon, bbox_t, out_csv, cache_dir, cfg.gbif_basis_of_record, env=env)
+                ok = _run_gbif_query(fg_dir, taxon, bbox_t, out_csv, cache_dir, cfg.gbif_basis_of_record, env=env, **geom)
         except Exception:
             if tracking:
                 emit_progress("query", state="done", source="GBIF", group=taxon, tier=tier, n=counter["n"],
@@ -1593,11 +1627,20 @@ def build_sample_plausibility(
     )
     if gbif_basis_of_record is not None:
         cfg.gbif_basis_of_record = tuple(gbif_basis_of_record)
-    for key, value in (evidence_settings or {}).items():
+    evidence_settings = dict(evidence_settings or {})
+    # A user-drawn region (the wizard's Map step; ``regionmodel.Region.backend_dict()``) REPLACES the point + radius box.
+    region = evidence_settings.pop("region", None)
+    if region:
+        region_box = region.get("bbox")
+        if not region_box or len(region_box) != 4:
+            raise ValueError("the plausibility region has no bounding box")
+        cfg.bbox = tuple(float(v) for v in region_box)
+        cfg.geometry_wkt = region.get("wkt") or None
+    for key, value in evidence_settings.items():
         if key not in EVIDENCE_SETTING_KEYS:
             raise ValueError(f"unknown evidence setting {key!r}; expected one of {EVIDENCE_SETTING_KEYS}")
         if value is not None:
-            setattr(cfg, key, tuple(value) if key == "gbif_support_min_occurrences_groups" else value)
+            setattr(cfg, key, tuple(value) if key in ("gbif_support_min_occurrences_groups", "gbif_basis_of_record") else value)
     if evidence_settings:
         cfg.geo_params()  # validate the settings before any query
 
@@ -1608,9 +1651,10 @@ def build_sample_plausibility(
     fingerprint = hashlib.sha1(
         json.dumps(plausibility_fingerprint(cfg), sort_keys=True).encode("utf-8")
     ).hexdigest()
+    place = ([f"{round(float(lat), 3)}", f"{round(float(lon), 3)}", f"{round(resolved_radius, 1)}"] if not region
+             else ["region", str(region.get("signature") or region.get("bbox"))])
     key = "|".join([
-        f"{round(float(lat), 3)}", f"{round(float(lon), 3)}",
-        f"{round(float(age_years), 1)}", f"{round(resolved_radius, 1)}",
+        place[0], place[1], f"{round(float(age_years), 1)}", *(place[2:] or [""]),
         ",".join(sorted(t.lower() for t in resolved_taxa)),
         "v3", fingerprint,
     ])

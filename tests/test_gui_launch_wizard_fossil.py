@@ -179,11 +179,11 @@ def shot(widget, name):
 
 def test_page_is_registered_between_samples_and_plausibility():
     keys = [s[1] for s in PAGE_SPECS]
-    assert keys.index("samples") + 1 == keys.index("fossil") and keys.index("fossil") + 1 == keys.index("plausibility")
+    assert keys.index("samples") + 1 == keys.index("map") and keys.index("map") + 1 == keys.index("fossil") and keys.index("fossil") + 1 == keys.index("plausibility")
     spec = next(s for s in PAGE_SPECS if s[1] == "fossil")
     assert spec[0] == 13 and spec[5] == ("batch", "metagenome", "classify")
     assert len({s[0] for s in PAGE_SPECS}) == len(PAGE_SPECS)
-    assert PAGE_ORDER.index(KEY_TO_ID["fossil"]) == PAGE_ORDER.index(KEY_TO_ID["samples"]) + 1
+    assert PAGE_ORDER.index(KEY_TO_ID["fossil"]) == PAGE_ORDER.index(KEY_TO_ID["samples"]) + 2         # the Map step sits between them
 
 
 def test_window_shows_the_page_for_run_workflows_only():

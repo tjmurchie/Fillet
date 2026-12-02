@@ -90,7 +90,7 @@ _TIER_PALETTE: Dict[int, QColor] = {
     0: QColor(_ts.FLAG_RED),         # Tier 0 — red (flagged; files made with the c5 / legacy schemes)
     6: QColor(_ts.FLAG_RED),         # Tier 6 — red (flagged; scheme c6)
 }
-_DEFAULT_FILL = QColor("#50b840")
+_DEFAULT_FILL = QColor(_ts.UNGRADED)   # no tier: neutral, never a tier colour
 
 
 
@@ -214,7 +214,8 @@ _FONT_MAX_PT = 10.0          # spoke/value label font grows with the chart up to
 _RING_W = 3.0     # split ring thickness
 _RING_GAP = 7.0   # distance between the wedges and the ring
 _LPAD = 17 + _RING_GAP   # spoke-label offset (clear of the split ring)
-_TIER_HIT_R = 14.0       # radius of the centre tier badge hit zone
+_TIER_CHIP_H = 28.0      # height of the tier chip in the header, upper right (opposite the C/A numbers)
+_TIER_CHIP_PAD = 4.0     # gap between the chip and the widget edge / the header text to its left
 _HOVER_DIM = QColor(19, 26, 40, 120)     # translucent bg over the non-hovered wedges
 _HOVER_OUTLINE = QColor(255, 255, 255, 235)
 _HOVER_GLOW = QColor(255, 255, 255, 70)
@@ -431,10 +432,10 @@ class SpiderGraphWidget(QWidget):
     def _build_tooltips(self, panel: Optional[SpokePanel] = None) -> None:
         # SPOKE_DOCS verbatim (+ this node's numbers and the gate composite when a panel
         # is given) -- the same text the PDF legend page prints. Hovering a spoke / C / A /
-        # the eco badge / the centre T badge shows a short targeted tooltip instead (event()).
+        # the eco badge / the tier chip shows a short targeted tooltip instead (event()).
         base = spoke_tooltip_text(panel)
         if panel is not None or self._values:
-            base += ("\n\nHover a spoke, C, A, the eco badge or the centre T badge for a one-line summary; "
+            base += ("\n\nHover a spoke, C, A, the eco badge or the tier chip (upper right) for a one-line summary; "
                      "click it for what it measures, this taxon's numbers, why the score is what it is and how to read it.")
         self.setToolTip(base)
 
@@ -554,13 +555,15 @@ class SpiderGraphWidget(QWidget):
         fs = QFont("Segoe UI", MIN_PT)
         fsm = QFontMetrics(fs)
         gap = 8
+        chip = self._tier_chip_rect(W)
+        reserve = (chip.width() + _TIER_CHIP_PAD) if chip is not None else 0.0   # header lines 1-2 stay left of the chip
         w_lab = fbm.horizontalAdvance("RELIC")
         c_draw = self._c_text + (" ~" if self._approx else "")
         w_c, w_a = fbm.horizontalAdvance(c_draw), fbm.horizontalAdvance(self._a_text)
         w_b = fsm.horizontalAdvance(self._basis_short) if self._basis_short else 0
         x_c = 4.0 + w_lab + gap
         x_a = x_c + w_c + gap
-        basis_on_1 = bool(self._basis_short) and (4 + w_lab + gap + w_c + gap + w_a + gap + w_b + 4) <= W
+        basis_on_1 = bool(self._basis_short) and (4 + w_lab + gap + w_c + gap + w_a + gap + w_b + 4) <= W - reserve
         Y1 = 12
         out = {"fb": fb, "fs": fs, "fbm": fbm, "fsm": fsm, "Y1": Y1, "x_c": x_c, "x_a": x_a, "w_c": w_c,
                "w_a": w_a, "c_draw": c_draw, "basis_on_1": basis_on_1, "w_b": w_b, "x_basis": x_a + w_a + gap,
@@ -574,13 +577,28 @@ class SpiderGraphWidget(QWidget):
         out["x2"] = x2
         if self._eco_text:
             txt = self._eco_text
-            avail = W - x2 - 10
+            avail = W - reserve - x2 - 10
             while fsm.horizontalAdvance(txt) > avail and len(txt) > 6:
                 txt = txt[:-2].rstrip() + "…"
             tw = fsm.horizontalAdvance(txt)
             if tw <= avail:      # hide rather than draw below the 7 pt floor
                 out["eco"] = (txt, tw, QRectF(x2, out["y2"] - fsm.ascent() - 1, tw + 8, fsm.height() + 1))
         return out
+
+    def _tier_chip_rect(self, W: float) -> Optional[QRectF]:
+        """Upper-right tier chip (symbol + 'T#' on the first header line, 'n/N' on the second): None when no tier is
+        shown (multi-selection / nothing loaded) or the widget is too narrow to hold it beside RELIC C A.
+        Painting and hit-testing both use this rect, so they cannot drift apart."""
+        if self._tier is None or self._multi or self._values is None:
+            return None
+        bfm = QFontMetrics(QFont("Segoe UI", 9, QFont.Bold))
+        sfm = QFontMetrics(QFont("Segoe UI", MIN_PT))
+        row1 = 12.0 + 4.0 + bfm.horizontalAdvance(f"T{self._tier}")
+        st = tier_fraction_text(self._metrics, self._ctx) if self._metrics is not None else ""
+        w = max(row1, float(sfm.horizontalAdvance(st))) + 8.0
+        if W < 150.0 + w:        # below this the chip would collide with the header text
+            return None
+        return QRectF(W - w - _TIER_CHIP_PAD, 3.0, w, _TIER_CHIP_H)
 
     def _relic_rect(self, W: float) -> QRectF:
         """Clickable zone of the word RELIC in the header (W14): exactly the drawn label, at every zoom (the header is
@@ -594,7 +612,7 @@ class SpiderGraphWidget(QWidget):
 
     def hit_test(self, pos) -> Optional[str]:
         """What is under ``pos`` (widget coordinates): "relic" (the word RELIC in the header), a spoke name, "C"/"A"
-        (header numbers or the ring arc over that group), "eco" (the eco badge), "tier" (the centre T badge) or None."""
+        (header numbers or the ring arc over that group), "eco" (the eco badge), "tier" (the tier chip, upper right) or None."""
         px, py = float(pos.x()), float(pos.y())
         W, H = float(self.width()), float(self.height())
         if self._geometry(W, H)[2] >= 16 and self._relic_rect(W).contains(px, py):
@@ -609,13 +627,14 @@ class SpiderGraphWidget(QWidget):
                 return "A"
             if hl["eco"] is not None and hl["eco"][2].contains(px, py) and not self._multi:
                 return "eco"
+        chip = self._tier_chip_rect(W)
+        if chip is not None and chip.contains(px, py):
+            return "tier"
         cx, cy, R = self._geometry(W, H)
         if R < 16:
             return None
         dx, dy = px - cx, py - cy
         dist = math.hypot(dx, dy)
-        if self._tier is not None and not self._multi and dist <= _TIER_HIT_R:
-            return "tier"
         if dist < 2.0 or py < _TITLE_H - 4:
             return None
         if dist > R + _RING_GAP + _RING_W + 34:
@@ -736,6 +755,14 @@ class SpiderGraphWidget(QWidget):
         c = self.popup_content(key)
         if c is not None:
             pu.set_content(c)
+
+    def fillet_tooltip_at(self, pos) -> str:
+        """Tooltip text for the element under ``pos`` (used by the application tooltip manager, which would otherwise show
+        the whole-chart ``toolTip()`` -- every spoke explained at once -- for a single hovered spoke)."""
+        key = self.hit_test(pos)
+        if key is not None:
+            return self.hover_tooltip(key)
+        return "RELIC spider chart: hover a spoke for its value and meaning; click it for details."
 
     def event(self, e) -> bool:
         if e.type() == QEvent.ToolTip:
@@ -1076,30 +1103,10 @@ class SpiderGraphWidget(QWidget):
                 p.setPen(_C_TEXT)
                 p.drawText(QPointF(tx, ty), lbl)
 
-        # ── centre badge (tier) ───────────────────────────────────────────────
-        if self._tier is not None and not self._multi:
-            col = _TIER_PALETTE.get(self._tier, _DEFAULT_FILL)
-            bf  = QFont("Segoe UI", 9, QFont.Bold)
-            p.setFont(bf)
-            p.setPen(col)
-            txt = f"T{self._tier}"
-            bfm = QFontMetrics(bf)
-            bw  = bfm.horizontalAdvance(txt)
-            p.drawText(QPointF(cx - bw / 2, cy + bfm.ascent() / 2 - 2), txt)
-            # the tier symbol (shared tier_symbols painter: MetaMerge shape, black outline + tier fill) above the T number
-            paint_tier_symbol(p, cx, cy - 13.0, 12.0, int(self._tier))
-            # secondary label: evidence lines met (n/7): a support count, not "authenticity"
-            if self._metrics is not None:
-                sf = QFont("Segoe UI", MIN_PT)
-                p.setFont(sf)
-                p.setPen(_C_DIM)
-                sfm = QFontMetrics(sf)
-                st = tier_fraction_text(self._metrics, self._ctx)   # n/N (c5: assessable lines; legacy: n/7)
-                p.drawText(QPointF(cx - sfm.horizontalAdvance(st) / 2, cy + bfm.ascent() / 2 - 2 + sfm.height() - 1), st)
-            if self._hover == "tier":
-                p.setBrush(Qt.NoBrush)
-                p.setPen(QPen(_HOVER_OUTLINE, 1.4))
-                p.drawEllipse(QPointF(cx, cy), _TIER_HIT_R, _TIER_HIT_R)
+        # ── tier chip (upper right, opposite the C/A numbers; never over the spokes) ──
+        chip = self._tier_chip_rect(W)
+        if chip is not None:
+            self._paint_tier_chip(p, chip)
 
         # ── multi-selection label ─────────────────────────────────────────────
         if self._multi and self._label:
@@ -1121,6 +1128,34 @@ class SpiderGraphWidget(QWidget):
             efm = QFontMetrics(ef)
             mw  = efm.horizontalAdvance(msg)
             p.drawText(QPointF(cx - mw / 2, cy + efm.ascent() / 2), msg)
+
+    def _paint_tier_chip(self, p: QPainter, chip: QRectF) -> None:
+        """Evidence-tier chip: the shared tier symbol (black outline + tier fill) beside 'T#', and the lines-met
+        count 'n/N' under it (a support count, not 'authenticity'). Drawn in the header, clear of the spokes."""
+        p.save()
+        p.setClipping(False)
+        bf = QFont("Segoe UI", 9, QFont.Bold)
+        bfm = QFontMetrics(bf)
+        txt = f"T{self._tier}"
+        row1 = 12.0 + 4.0 + bfm.horizontalAdvance(txt)
+        x0 = chip.center().x() - row1 / 2.0
+        yc = chip.top() + 9.0
+        paint_tier_symbol(p, x0 + 6.0, yc, 12.0, int(self._tier))
+        p.setFont(bf)
+        p.setPen(_C_TEXT)
+        p.drawText(QPointF(x0 + 16.0, yc + bfm.ascent() / 2.0 - 1.0), txt)
+        if self._metrics is not None:
+            sf = QFont("Segoe UI", MIN_PT)
+            sfm = QFontMetrics(sf)
+            st = tier_fraction_text(self._metrics, self._ctx)   # n/N (c5/c6: assessable lines; legacy: n/7)
+            p.setFont(sf)
+            p.setPen(_C_DIM)
+            p.drawText(QPointF(chip.center().x() - sfm.horizontalAdvance(st) / 2.0, chip.top() + 24.0), st)
+        if self._hover == "tier":
+            p.setBrush(Qt.NoBrush)
+            p.setPen(QPen(_HOVER_OUTLINE, 1.4))
+            p.drawRoundedRect(chip, 4, 4)
+        p.restore()
 
     def _paint_split_ring(self, p: QPainter, cx: float, cy: float, rr: float, width: float) -> None:
         """A arc over the Damage + Blank ctrl sector, C arc over the rest, 8 degree gaps, grey

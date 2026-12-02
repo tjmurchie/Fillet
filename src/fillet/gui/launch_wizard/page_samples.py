@@ -246,8 +246,27 @@ class SamplesPage(WizardPageBase):
         self.column_set.setToolTip("Essential, Ecology, Controls or every column of the sheet")
         self.column_set.currentTextChanged.connect(self._on_column_set)
         tools.addWidget(self.column_set)
+        self.show_more_button = QPushButton("Show more columns")
+        self.show_more_button.setAutoDefault(False)
+        self.show_more_button.setToolTip("The table starts with the Essential columns only. Click to add the next group (Ecology, "
+                                         "Controls, then every column). The Full metadata tab lists them all with help.")
+        self.show_more_button.clicked.connect(self.show_more_columns)
+        tools.addWidget(self.show_more_button)
+        self.fullscreen_button = QPushButton("Full screen (F11)")
+        self.fullscreen_button.setCheckable(True)
+        self.fullscreen_button.setAutoDefault(False)
+        self.fullscreen_button.setToolTip("Show the wizard full screen to give the table the whole screen. F11 or this button "
+                                          "switches back and the window returns to its size.")
+        self.fullscreen_button.clicked.connect(self.toggle_full_screen)
+        tools.addWidget(self.fullscreen_button)
         tools.addStretch(1)
         box.addLayout(tools)
+        from .widgets.metadata_view import legend_html
+        self.cue_legend = QLabel(legend_html())
+        self.cue_legend.setTextFormat(Qt.TextFormat.RichText)
+        self.cue_legend.setWordWrap(True)
+        self.cue_legend.setAccessibleName("Column colour legend (libraries)")
+        box.addWidget(self.cue_legend)
 
     def _build_sheet_tabs(self, outer: QVBoxLayout) -> None:
         self.full_metadata = FullMetadataView(self._model, parent=self)
@@ -699,11 +718,25 @@ class SamplesPage(WizardPageBase):
             self.emit_changed("sheet")
 
     def _fit_columns(self) -> None:
-        if self._model.rowCount() <= 400:
-            self.table.resizeColumnsToContents()
-            header = self.table.horizontalHeader()
-            for c in range(self._model.columnCount()):
-                header.resizeSection(c, max(70, min(header.sectionSize(c), 320)))
+        """Wide enough for the header (with its help button), the content and the longest dropdown choice."""
+        from .style import auto_fit_columns
+        auto_fit_columns(self.table)
+
+    def toggle_full_screen(self, _checked: bool = False) -> None:
+        wiz = self.wizard()
+        if wiz is not None and hasattr(wiz, "toggle_full_screen"):
+            self.fullscreen_button.setChecked(bool(wiz.toggle_full_screen()))
+
+    def show_more_columns(self) -> None:
+        """Step the column set one group wider (Essential, Ecology, Controls, All)."""
+        sets = list(sheetops.COLUMN_SETS)
+        i = sets.index(self.column_set.currentText()) if self.column_set.currentText() in sets else 0
+        self.column_set.setCurrentText(sets[min(i + 1, len(sets) - 1)])
+
+    def _update_show_more(self) -> None:
+        last = self.column_set.currentText() == sheetops.COLUMN_SETS[-1]
+        self.show_more_button.setEnabled(not last)
+        self.show_more_button.setText("All columns shown" if last else "Show more columns")
 
     def _update_status(self) -> None:
         sheet = self._model.sheet()
@@ -819,6 +852,7 @@ class SamplesPage(WizardPageBase):
     def _on_column_set(self, name: str) -> None:
         self._model.set_column_set(name)
         self._fit_columns()
+        self._update_show_more()
 
     def selected_rows(self) -> List[int]:
         sel = self.table.selectionModel()

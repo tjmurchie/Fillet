@@ -1837,6 +1837,20 @@
    {
     "action": "_StoreAction",
     "choices": null,
+    "default": "'HUMAN_OBSERVATION,MACHINE_OBSERVATION'",
+    "dest": "gbif_basis",
+    "group": "Stage 4: Classification",
+    "help": "GBIF basisOfRecord values the plausibility query accepts, comma separated (default HUMAN_OBSERVATION,MACHINE_OBSERVATION: field and camera observations). Other values: OBSERVATION, OCCURRENCE, LIVING_SPECIMEN, PRESERVED_SPECIMEN, FOSSIL_SPECIMEN, MATERIAL_SAMPLE, MATERIAL_CITATION, LITERATURE. Specimen records (museum, herbarium, zoo) often have imprecise places and make a taxon look plausible where it was only collected, so a warning is printed when any is chosen.",
+    "nargs": null,
+    "option_strings": [
+     "--gbif-basis"
+    ],
+    "required": false,
+    "type": ""
+   },
+   {
+    "action": "_StoreAction",
+    "choices": null,
     "default": "2.5",
     "dest": "pollen_distance_factor",
     "group": "Stage 4: Classification",
@@ -1890,6 +1904,20 @@
     "nargs": null,
     "option_strings": [
      "--plausible-taxon"
+    ],
+    "required": false,
+    "type": ""
+   },
+   {
+    "action": "_StoreAction",
+    "choices": null,
+    "default": "None",
+    "dest": "plausibility_region",
+    "group": "Stage 4: Classification",
+    "help": "A regions.json written by the launch wizard's Map step. Its (first usable) region REPLACES the per-sample 'point plus radius' search box when the per-sample plausibility tables are built: the native GBIF tier is queried over the region's polygon (cut by the realm mask when the file has one; simplified to GBIF's length limit, with the bounding box used instead if that would lose a sample site) and the wider tiers over its bounding box, for every sample that has coordinates. Without it each sample keeps its own point and radius.",
+    "nargs": null,
+    "option_strings": [
+     "--plausibility-region"
     ],
     "required": false,
     "type": ""
@@ -3095,6 +3123,20 @@
     "nargs": 0,
     "option_strings": [
      "--no-cross-clade-graduated"
+    ],
+    "required": false,
+    "type": ""
+   },
+   {
+    "action": "_StoreTrueAction",
+    "choices": null,
+    "default": "False",
+    "dest": "t1_guard_off",
+    "group": "quick RELIC-LCA overrides",
+    "help": "Switch off the T1 guard (default on): a species-level row that would be tier 1 is otherwise capped at tier 2 when its only regional support is genus-level or a same-family sister has >= 20x its reads and longer fragments. Changes only the evidence tier shown, never read assignments. Config: [authenticity] c6_t1_guard.",
+    "nargs": 0,
+    "option_strings": [
+     "--no-t1-guard"
     ],
     "required": false,
     "type": ""
@@ -4828,6 +4870,20 @@
     "nargs": 0,
     "option_strings": [
      "--no-cross-clade-graduated"
+    ],
+    "required": false,
+    "type": ""
+   },
+   {
+    "action": "_StoreTrueAction",
+    "choices": null,
+    "default": "False",
+    "dest": "t1_guard_off",
+    "group": "quick RELIC-LCA overrides",
+    "help": "Switch off the T1 guard (default on): a species-level row that would be tier 1 is otherwise capped at tier 2 when its only regional support is genus-level or a same-family sister has >= 20x its reads and longer fragments. Changes only the evidence tier shown, never read assignments. Config: [authenticity] c6_t1_guard.",
+    "nargs": 0,
+    "option_strings": [
+     "--no-t1-guard"
     ],
     "required": false,
     "type": ""
@@ -7092,6 +7148,20 @@
     "nargs": 0,
     "option_strings": [
      "--no-cross-clade-graduated"
+    ],
+    "required": false,
+    "type": ""
+   },
+   {
+    "action": "_StoreTrueAction",
+    "choices": null,
+    "default": "False",
+    "dest": "t1_guard_off",
+    "group": "quick RELIC-LCA overrides",
+    "help": "Switch off the T1 guard (default on): a species-level row that would be tier 1 is otherwise capped at tier 2 when its only regional support is genus-level or a same-family sister has >= 20x its reads and longer fragments. Changes only the evidence tier shown, never read assignments. Config: [authenticity] c6_t1_guard.",
+    "nargs": 0,
+    "option_strings": [
+     "--no-t1-guard"
     ],
     "required": false,
     "type": ""
@@ -10303,6 +10373,20 @@
     "action": "_StoreTrueAction",
     "choices": null,
     "default": "False",
+    "dest": "t1_guard_off",
+    "group": "quick RELIC-LCA overrides",
+    "help": "Switch off the T1 guard (default on): a species-level row that would be tier 1 is otherwise capped at tier 2 when its only regional support is genus-level or a same-family sister has >= 20x its reads and longer fragments. Changes only the evidence tier shown, never read assignments. Config: [authenticity] c6_t1_guard.",
+    "nargs": 0,
+    "option_strings": [
+     "--no-t1-guard"
+    ],
+    "required": false,
+    "type": ""
+   },
+   {
+    "action": "_StoreTrueAction",
+    "choices": null,
+    "default": "False",
     "dest": "suppress_unclassified_nodes",
     "group": "quick RELIC-LCA overrides",
     "help": "Remove NCBI taxonomy bucket nodes from output: 'X (in: Y)', 'uncultured X', 'environmental samples', 'unclassified sequences'. These are never informative target taxa.",
@@ -10688,6 +10772,20 @@
     "nargs": null,
     "option_strings": [
      "--gbif-min-observations-groups"
+    ],
+    "required": false,
+    "type": ""
+   },
+   {
+    "action": "_StoreAction",
+    "choices": null,
+    "default": "'HUMAN_OBSERVATION,MACHINE_OBSERVATION'",
+    "dest": "gbif_basis",
+    "group": "options",
+    "help": "GBIF basisOfRecord values the plausibility query accepts, comma separated (default HUMAN_OBSERVATION,MACHINE_OBSERVATION: field and camera observations). Other values: OBSERVATION, OCCURRENCE, LIVING_SPECIMEN, PRESERVED_SPECIMEN, FOSSIL_SPECIMEN, MATERIAL_SAMPLE, MATERIAL_CITATION, LITERATURE. Specimen records (museum, herbarium, zoo) often have imprecise places and make a taxon look plausible where it was only collected, so a warning is printed when any is chosen.",
+    "nargs": null,
+    "option_strings": [
+     "--gbif-basis"
     ],
     "required": false,
     "type": ""
@@ -13617,6 +13715,20 @@
     "nargs": 0,
     "option_strings": [
      "--no-cross-clade-graduated"
+    ],
+    "required": false,
+    "type": ""
+   },
+   {
+    "action": "_StoreTrueAction",
+    "choices": null,
+    "default": "False",
+    "dest": "t1_guard_off",
+    "group": "quick RELIC-LCA overrides",
+    "help": "Switch off the T1 guard (default on): a species-level row that would be tier 1 is otherwise capped at tier 2 when its only regional support is genus-level or a same-family sister has >= 20x its reads and longer fragments. Changes only the evidence tier shown, never read assignments. Config: [authenticity] c6_t1_guard.",
+    "nargs": 0,
+    "option_strings": [
+     "--no-t1-guard"
     ],
     "required": false,
     "type": ""

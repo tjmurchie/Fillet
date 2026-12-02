@@ -291,7 +291,7 @@ class TestRelicLabel:
         # the chart itself still resolves at that zoom (centre badge when loaded)
         cx, cy, R = w._geometry(float(w.width()), float(w.height()))
         if loaded:
-            assert w.hit_test(QPointF(cx, cy)) == "tier"
+            assert w.hit_test(w._tier_chip_rect(float(w.width())).center()) == "tier"   # the tier chip sits upper right, not in the centre
 
     def test_label_does_not_overlap_c_and_a_zones(self):
         w = _widget()

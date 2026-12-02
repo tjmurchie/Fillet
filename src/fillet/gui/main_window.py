@@ -147,6 +147,15 @@ C_TREE_BG   = QColor("#0d1220")
 C_TREE_TEXT = QColor("#e6edf3")
 C_TREE_DIM  = QColor("#7890a0")
 
+# Simulation-truth colour modes: self-explanatory labels (internal keys "simulation" / "simulation_flat" and the
+# saved QSettings values are unchanged).
+SIM_LABEL_PIE = "Simulation truth (pie per node)"
+SIM_LABEL_FLAT = "Simulation truth (dominant outcome)"
+SIM_TIP_PIE = ("Grades the simulated reads called at each node against ground truth. A node whose reads have "
+               "mixed outcomes is drawn as a pie of the proportions.")
+SIM_TIP_FLAT = ("Same grading, but every node is ONE flat colour: the outcome of most of its called reads "
+                "(no pies).")
+
 # Sample colours follow the logo's visual circuit: blue → teal → green → orange
 # → gold → red, then lighter muted variants for samples 7-12.
 SAMPLE_PALETTE = [
@@ -303,6 +312,56 @@ RANK_ORDER = [
     "species group", "species subgroup", "species", "subspecies",
     "varietas", "forma", "strain",
 ]
+
+
+def _after(owner, ms: int, fn) -> None:
+    """``QTimer.singleShot`` that cannot outlive *owner*: the one-shot timer is a child of the owner, so it is deleted
+    with it (and stopped by the main window's closeEvent), never calling into a half-destroyed window. A bare
+    ``singleShot(ms, lambda: self....)`` that fires after the window was deleted raises RuntimeError inside a Qt slot,
+    which PyQt5 turns into abort()."""
+    t = QTimer(owner)
+    t.setSingleShot(True)
+    t.timeout.connect(fn)
+    t.timeout.connect(t.deleteLater)
+    t.start(int(ms))
+
+
+def _apply_colour_mode_fallback(owner, combo) -> None:
+    """Never leave the tree on a colour mode with no data in this file.
+
+    If the selected Colour-by entry is disabled (e.g. a saved 'Simulation
+    truth' preference opened on a file without simulation rows, which would
+    paint every node grey), switch to 'tier' and remember the preference in
+    ``owner._color_fallback_from`` so it is neither persisted away nor lost:
+    it is restored when a file that supports it is opened. A manual choice
+    (``_on_color_by_changed`` outside a fallback) clears the memory."""
+    model = combo.model()
+
+    def _enabled(i: int) -> bool:
+        it = model.item(i) if hasattr(model, "item") else None
+        return it.isEnabled() if it is not None else True
+
+    pref = getattr(owner, "_color_fallback_from", None)
+    if pref:
+        pi = combo.findData(pref)
+        if pi >= 0 and _enabled(pi):                     # a file supporting it is open again: restore
+            owner._color_fallback_applying = True
+            try:
+                combo.setCurrentIndex(pi)
+            finally:
+                owner._color_fallback_applying = False
+            owner._color_fallback_from = None
+            return
+    cur = combo.currentIndex()
+    if cur >= 0 and not _enabled(cur):
+        ti = combo.findData("tier")
+        if ti >= 0 and _enabled(ti):
+            owner._color_fallback_from = pref or combo.itemData(cur)
+            owner._color_fallback_applying = True
+            try:
+                combo.setCurrentIndex(ti)               # fires _on_color_by_changed -> tree + legend
+            finally:
+                owner._color_fallback_applying = False
 
 
 def _rank_idx(rank: str) -> int:
@@ -564,6 +623,25 @@ class TopTaxaTable(QTableWidget):
         nm = self._name_filter
         min_r = self._min_reads
         min_d = self._min_damage
+        ev = getattr(self, "_evidence_filter", None)
+
+        def _passes_evidence(n: dict) -> bool:
+            # Toolbar "Min. evidence tier" + minimum reads: each row passes or fails on its own numbers (no ancestor rule).
+            if ev is None:
+                return True
+            from .evidence_filter import node_passes_evidence
+            try:
+                # read the three numbers straight from the metrics (same rule as a tree layout node, without building one per row)
+                m = n.get("metrics") or {}
+                reads = int(m.get("hard_reads") or 0)
+                direct_reads = int(m.get("direct_hard_reads") or 0)
+                tier = m.get("authenticity_tier")
+                if tier is None:
+                    tier = worst_sample_tier_and_badge(m.get("by_sample") or {})[0]
+                direct = direct_reads if (direct_reads or n.get("children")) else reads
+                return node_passes_evidence(int(tier) if tier is not None else None, direct, reads, *ev)
+            except Exception:
+                return True
 
         def _node_damage(n: dict) -> float:
             m = n.get("metrics") or {}
@@ -577,6 +655,7 @@ class TopTaxaTable(QTableWidget):
             and (min_d <= 0 or _node_damage(n) >= min_d)
             and (self._rank_filter == "all" or _rank_idx(n.get("rank") or "") >= min_rank_idx)
             and _passes_support(n)
+            and _passes_evidence(n)
             and (not nm or nm in (n.get("name") or "").lower())
         ]
         norm = getattr(self, "_norm_mode", "reads")
@@ -657,6 +736,13 @@ class TopTaxaTable(QTableWidget):
 
     def set_support_filter(self, support: str) -> None:
         self._support_filter = support
+        self._render()
+
+    def set_evidence_filter(self, max_tier: int = 6, min_reads: int = 0, basis: str = "direct") -> None:
+        """Toolbar evidence-tier / minimum-read display filter (None = show everything)."""
+        from .evidence_filter import clean_basis, clean_max_tier, clean_min_reads, is_active
+        mt, mr, bs = clean_max_tier(max_tier), clean_min_reads(min_reads), clean_basis(basis)
+        self._evidence_filter = (mt, mr, bs) if is_active(mt, mr) else None
         self._render()
 
     def set_name_filter(self, text: str) -> None:
@@ -769,6 +855,15 @@ class _ElidedLabel(QLabel):
         txt = self.fontMetrics().elidedText(self._full, Qt.ElideRight, max(10, self.width() - 2))
         p.drawText(self.rect(), int(Qt.AlignLeft | Qt.AlignTop), txt)
         p.end()
+
+    def fillet_tooltip_text(self) -> str:
+        """Text for the application-wide tooltip popup (gui/tooltip_manager.py): the full text when elided, plus the extra tip."""
+        parts = []
+        if self.fontMetrics().horizontalAdvance(self._full) > max(10, self.width() - 2):
+            parts.append(self._full)
+        if self._extra_tip:
+            parts.append(self._extra_tip)
+        return "\n\n".join(parts)
 
     def event(self, ev) -> bool:
         if ev.type() == QEvent.ToolTip:
@@ -1079,7 +1174,7 @@ class TaxonDetailPanel(QWidget):
         if not getattr(self, "_split_default_done", False):
             self._split_default_done = True
             if not self._settings.value(self.SPLITTER_KEY):
-                QTimer.singleShot(0, self._apply_default_split)
+                _after(self, 0, self._apply_default_split)
 
     def _apply_default_split(self) -> None:
         h = self._detail_splitter.height()
@@ -1776,10 +1871,8 @@ class TaxonDetailPanel(QWidget):
             nd_tier = m.get("authenticity_tier")
             nd_badge = m.get("authenticity_badge") or ""
             tier_str = f"{nd_tier}{_TIER_GLYPHS.get(nd_tier, '') if nd_badge else ''}" if nd_tier is not None else "—"
-            color_hex = {1: "#50b840", 2: "#3498e0", 3: "#c8a010",
-                         4: "#e08028", 5: "#7890a0", 0: "#e03838", 6: "#e03838"}.get(
-                nd_tier if nd_tier is not None else -1, "#e6edf3"
-            )
+            from ..tier_symbols import tier_hex_map as _tier_hex_map   # the unified T1-T6 symbol palette
+            color_hex = _tier_hex_map(include_zero=True).get(nd_tier if nd_tier is not None else -1, "#e6edf3")
             cells = [
                 nd.get("name") or str(nd.get("taxid") or "?"),
                 nd.get("rank") or "no rank",
@@ -3026,6 +3119,7 @@ class MetadataPanel(QWidget):
         lbl = QLabel("Sample Metadata")
         lbl.setStyleSheet("font-weight: bold; font-size: 9pt;")
         hdr.addWidget(lbl)
+        hdr.addWidget(ExplainerButton("samples.sheet_metadata"))
         hdr.addStretch()
         btn_save = QPushButton("Save all")
         btn_save.setFixedHeight(22)
@@ -3034,6 +3128,34 @@ class MetadataPanel(QWidget):
         btn_save.clicked.connect(self._save_all)
         hdr.addWidget(btn_save)
         layout.addLayout(hdr)
+
+        # Wizard sample sheet (read-only): what was entered in the launch wizard for the samples of this file.
+        self._sheet_label = QLabel("")
+        self._sheet_label.setWordWrap(True)
+        self._sheet_label.setStyleSheet("color: #7890a0; font-size: 7pt;")
+        layout.addWidget(self._sheet_label)
+        self._sheet_table = QTableWidget(0, 0)
+        self._sheet_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self._sheet_table.setSelectionMode(QAbstractItemView.SingleSelection)
+        self._sheet_table.setAlternatingRowColors(True)
+        self._sheet_table.verticalHeader().setVisible(False)
+        self._sheet_table.horizontalHeader().setSectionResizeMode(QHeaderView.Interactive)
+        self._sheet_table.horizontalHeader().setStretchLastSection(True)
+        self._sheet_table.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        self._sheet_table.setStyleSheet(
+            "QTableWidget { border: 1px solid #2c3a4a; gridline-color: #2c3a4a; "
+            "alternate-background-color: #182030; font-size: 8pt; }"
+            "QTableWidget::item { padding: 2px 4px; }"
+            "QHeaderView::section { background: #1a2535; color: #90caf9; "
+            "font-size: 8pt; border: 1px solid #2c3a4a; padding: 2px; }"
+        )
+        self._sheet_table.setToolTip("Read-only: the values entered for these samples in the launch wizard's sample sheet.")
+        layout.addWidget(self._sheet_table, 2)
+        self._sheet_info = None
+
+        _mine = QLabel("Your own notes (editable, saved on this computer)")
+        _mine.setStyleSheet("font-weight: bold; font-size: 8pt;")
+        layout.addWidget(_mine)
 
         # Table
         self._table = QTableWidget(0, len(_META_FIELDS) + 1)
@@ -3069,6 +3191,49 @@ class MetadataPanel(QWidget):
         hint.setStyleSheet("color: #7890a0; font-size: 7pt;")
         hint.setWordWrap(True)
         layout.addWidget(hint)
+
+    def set_sheet(self, info) -> None:
+        """Show the wizard sample-sheet values (a ``fillet.sample_sheet.SheetInfo``) in the read-only table above the
+        user's own notes; ``None`` or an info without data hides the table and says why."""
+        self._sheet_info = info
+        t = self._sheet_table
+        t.clear()
+        if info is None or not info.has_data():
+            t.setRowCount(0)
+            t.setColumnCount(0)
+            t.hide()
+            why = (getattr(info, "problem", "") or "No sample sheet was found for this file.") if info is not None else ""
+            self._sheet_label.setText(why + " Your own notes are below." if why else "")
+            return
+        t.show()
+        # Transposed (one row per field, one column per sample): the dock is narrow and a sheet has ~20 fields.
+        samples = [s for s in self._samples if s in info.rows] or list(info.rows)
+        t.setColumnCount(1 + len(samples))
+        t.setHorizontalHeaderLabels(["Field"] + samples)
+        t.setRowCount(len(info.columns))
+        fm = t.horizontalHeader().fontMetrics()
+        for r, (key, heading, tip) in enumerate(info.columns):
+            it0 = self._QTableWidgetItem(heading)
+            it0.setForeground(QColor("#90caf9"))
+            it0.setToolTip(tip)
+            it0.setFlags(it0.flags() & ~Qt.ItemIsEditable)
+            t.setItem(r, 0, it0)
+            for c, sid in enumerate(samples, start=1):
+                val = info.rows.get(sid, {}).get(key, "")
+                it = self._QTableWidgetItem(val)
+                it.setToolTip(f"{heading}: {val}" if val else tip)
+                it.setFlags(it.flags() & ~Qt.ItemIsEditable)
+                t.setItem(r, c, it)
+        t.setColumnWidth(0, 110)
+        for c, sid in enumerate(samples, start=1):
+            widest = max([fm.horizontalAdvance(sid)] + [fm.horizontalAdvance(info.rows.get(sid, {}).get(k, ""))
+                                                       for k, _h, _t in info.columns])
+            t.setColumnWidth(c, min(260, max(90, widest + 24)))
+        t.verticalHeader().setVisible(False)
+        n_missing = len([s for s in self._samples if s not in info.rows])
+        src = "this file's sample table" if info.kind == "table" else f"the launch-wizard sample sheet ({info.source})"
+        self._sheet_label.setText(f"From {src}. Read-only."
+                                  + (f" {n_missing} sample(s) in this file have no row in it." if n_missing else ""))
 
     def populate(self, samples: List[str], db_hash: str) -> None:
         """Repopulate table from sample list and QSettings."""
@@ -3117,12 +3282,17 @@ class MetadataPanel(QWidget):
         self._db_hash = ""
         self._samples = []
         self._table.setRowCount(0)
+        self.set_sheet(None)
 
 
 # ─── Color legend panel ───────────────────────────────────────────────────────
 
 class ColorLegendPanel(QWidget):
-    """Read-only dock showing sample→color mapping and sample-type key."""
+    """Read-only dock showing sample→color mapping, the node-badge / tier / colour-mode key (every entry has a
+    tool-tip; each section heading has its own '?' help button) and the node-size key with its scaling controls."""
+
+    size_scale_changed = Signal(float)      # node-size slider (factor, 1.0 = standard)
+    size_mode_changed = Signal(str)         # node-size scaling mode: linear | sqrt | log
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -3132,14 +3302,6 @@ class ColorLegendPanel(QWidget):
         lbl = QLabel("Legend")
         lbl.setFont(QFont("Segoe UI", 10, QFont.Bold))
         layout.addWidget(lbl)
-        _exp_row = QHBoxLayout()      # W41a: explainer buttons for the colour key, badges and tier legend
-        _exp_row.setContentsMargins(0, 0, 0, 0)
-        _exp_row.setSpacing(4)
-        _exp_row.addWidget(QLabel("Explain:"))
-        for _eid in ("tree.color_by", "tree.badges", "tier.legend"):
-            _exp_row.addWidget(ExplainerButton(_eid))
-        _exp_row.addStretch()
-        layout.addLayout(_exp_row)
         self._show_all_cb = QCheckBox("Show all entries")
         self._show_all_cb.setFont(QFont("Segoe UI", 8))
         self._show_all_cb.setToolTip(
@@ -3147,10 +3309,29 @@ class ColorLegendPanel(QWidget):
             "On: every badge and tier the viewer can draw, the ones not in this file dimmed."
         )
         layout.addWidget(self._show_all_cb)
-        self._text = QTextEdit()
-        self._text.setReadOnly(True)
+        # "Colour tree by": a quick switch for the tree colour mode, kept in sync with the Display dialog's Color by.
+        _cb_row = QHBoxLayout()
+        _cb_row.setSpacing(4)
+        _cb_lbl = QLabel("Colour tree by:")
+        _cb_lbl.setFont(QFont("Segoe UI", 8))
+        _cb_row.addWidget(_cb_lbl)
+        self._colour_by_combo = QComboBox()
+        self._colour_by_combo.setFont(QFont("Segoe UI", 8))
+        self._colour_by_combo.setToolTip(
+            "How the tree nodes are coloured. Same setting as Display, Color by; the key below follows it."
+        )
+        self._colour_by_combo.currentIndexChanged.connect(self._on_colour_combo)
+        _cb_row.addWidget(self._colour_by_combo, 1)
+        _cb_row.addWidget(ExplainerButton("tree.color_by"))
+        layout.addLayout(_cb_row)
+        from .legend_widgets import LegendText, NodeSizeLegend
+        self._text = LegendText()
         self._text.setMinimumWidth(160)
-        layout.addWidget(self._text)
+        layout.addWidget(self._text, 1)
+        self._size_key = NodeSizeLegend()           # node-size key + scale slider + linear/sqrt/log selector
+        self._size_key.scale_changed.connect(self.size_scale_changed)
+        self._size_key.mode_changed.connect(self.size_mode_changed)
+        layout.addWidget(self._size_key)
         self._settings = None                       # QSettings (set_settings); persists legend/showAllEntries
         self._badge_counts: Optional[Dict[tuple, int]] = None   # {(family, state): nodes}; None = no file loaded
         self._show_all_cb.toggled.connect(self._on_show_all_toggled)
@@ -3207,10 +3388,43 @@ class ColorLegendPanel(QWidget):
         self._sample_types = sample_types or {}
         self._render(self._sample_colors, self._sample_types)
 
+    colour_mode_requested = Signal(str)     # the user picked a mode in the Legend's "Colour tree by" selector
+
+    def set_colour_modes(self, items) -> None:
+        """Fill the "Colour tree by" selector from [(label, key, enabled, tooltip)] (the Display dialog's options)."""
+        cb = self._colour_by_combo
+        cb.blockSignals(True)
+        cb.clear()
+        for label, key, enabled, tip in items:
+            cb.addItem(label, key)
+            idx = cb.count() - 1
+            model = cb.model()
+            it = model.item(idx) if hasattr(model, "item") else None
+            if it is not None:
+                it.setEnabled(bool(enabled))
+            if tip:
+                cb.setItemData(idx, tip, Qt.ToolTipRole)
+        cb.blockSignals(False)
+        self._select_colour_combo(self._color_mode)
+
+    def _select_colour_combo(self, mode: str) -> None:
+        cb = self._colour_by_combo
+        idx = cb.findData(mode)
+        if idx >= 0 and idx != cb.currentIndex():
+            cb.blockSignals(True)
+            cb.setCurrentIndex(idx)
+            cb.blockSignals(False)
+
+    def _on_colour_combo(self, _index: int = 0) -> None:
+        key = self._colour_by_combo.currentData()
+        if key:
+            self.colour_mode_requested.emit(str(key))
+
     def set_color_mode(self, mode: str) -> None:
         """Called whenever the tree's "Color:" combo changes so the legend
         always shows what the CURRENT colouring means, instead of always
         showing the authenticity-tier key regardless of the active mode."""
+        self._select_colour_combo(mode)
         if mode == self._color_mode:
             return
         self._color_mode = mode
@@ -3245,13 +3459,25 @@ class ColorLegendPanel(QWidget):
 
     # Threshold-based legends for the remaining "Color:" combo modes -- kept in
     # sync with tree_graphics.py's _metric_color() branch for each mode.
+    @staticmethod
+    def _damage_legend_rows():
+        """[(hex, label)] for the Damage colour mode: built from the Damage spoke's own scale
+        (authenticity_spokes.damage_legend_rows) and the spider's zone colours, for this run's alignment mode."""
+        from ..authenticity_spokes import damage_legend_rows
+        from . import tree_graphics as _tg
+        from .spider_widget import _ZONE_SOLID, _C_NA
+        ctx = _tg._SPOKE_CTX[0]
+        mode_key = getattr(ctx, "mode", None) or "whole_read"
+        rows = []
+        for key, label in damage_legend_rows(mode_key):
+            if key == "basis":
+                continue
+            col = _C_NA if key == "na" else _ZONE_SOLID[key]
+            rows.append((col.name(), label))
+        return rows
+
     _THRESHOLD_LEGENDS = {
-        "damage": [
-            ("#50b840", "Strong aDNA damage signal (pooled C->T 5' >= 10%)"),
-            ("#c8a010", "Moderate damage signal (>= 5%)"),
-            ("#e08028", "Weak damage signal (>= 2%)"),
-            ("#e03838", "Minimal or no damage detected (< 2%; older files: mean damage score 4% / 1.5% / 0.4%)"),
-        ],
+        "damage": [],     # built live from the Damage spoke scale (_damage_legend_rows)
         "posterior": [
             ("#50b840", "Mean posterior ≥ 0.90"),
             ("#c8a010", "Mean posterior ≥ 0.70"),
@@ -3272,46 +3498,41 @@ class ColorLegendPanel(QWidget):
         ],
     }
 
-    @staticmethod
-    def _swatch_td(color: str, size: int = 12) -> str:
-        """A solid-colour legend swatch cell.
-
-        Qt's rich-text HTML subset (used by QTextEdit.setHtml) does not
-        render `background` on a `<span style="display:inline-block;
-        width:...; height:...">` -- confirmed by pixel-sampling a rendered
-        QTextEdit, the span's background colour never appears anywhere in
-        the output, silently leaving every legend swatch blank. A `<td
-        bgcolor="...">` cell IS supported and paints correctly, so every
-        swatch below is built from a table cell, not an inline span.
-        """
-        return f'<td width="{size}" bgcolor="{color}">&nbsp;</td><td width="6"></td>'
-
     def _render(self, sample_colors: Dict[str, QColor],
                 sample_types: Dict[str, str]) -> None:
         from .theme_sync import map_colour   # W33: legend follows the active theme (identity under Dark Navy)
+        from .legend_widgets import with_tip
+        from html import escape as _esc      # threshold labels contain '<' ("Mean posterior < 0.50")
+        from ..badges import tier_tip as _bd_tier_tip
         BG  = map_colour("#131a28")
         DIM = map_colour("#7890a0")
         FG  = map_colour("#e6edf3")
+        sections: List[tuple] = []        # (heading text, explainer id): one '?' help button per section heading
 
+        imgs: Dict[str, object] = {}      # image resources used by this render (name -> QImage)
         sample_rows = []
         for sid, color in sample_colors.items():
             type_key = sample_types.get(sid, "unset")
             badge_html = ""
+            type_note = ""
             if type_key != "unset":
-                for k, badge, bc, *_ in SampleFilterPanel._SAMPLE_TYPES:
+                for k, badge, bc, desc_ in SampleFilterPanel._SAMPLE_TYPES:
                     if k == type_key:
                         badge_html = (
                             f' <span style="background:{bc}; color:#000; '
                             f'border-radius:2px; padding:0 3px; font-size:7pt;">{badge}</span>'
                         )
+                        type_note = f" Sample type: {k.replace('_', ' ')} ({desc_})."
                         break
             sq = color.name()
-            sample_rows.append(
+            sample_rows.append(with_tip(
                 f'<tr>'
-                f'{self._swatch_td(sq)}'
+                f'{self._circle_td(sq, imgs)}'
                 f'<td style="color:{FG}; white-space:nowrap;">{sid}{badge_html}</td>'
-                f'</tr>'
-            )
+                f'</tr>',
+                f"Sample {sid}. This colour marks it on the tree when Colour by is Sample "
+                f"(each sample is a sector of the node pie, and the dominant sample sets a flat node colour).{type_note}"
+            ))
 
         # Only show the types that are actually in use for this dataset
         active_types = set((sample_types or {}).values()) - {"unset"}
@@ -3319,7 +3540,7 @@ class ColorLegendPanel(QWidget):
         for key, badge, bc, desc in SampleFilterPanel._SAMPLE_TYPES:
             if key == "unset" or key not in active_types:
                 continue
-            type_rows.append(
+            type_rows.append(with_tip(
                 f'<tr>'
                 f'<td style="padding-right:6px; vertical-align:top;">'
                 f'<span style="background:{bc}; color:#000; border-radius:2px; '
@@ -3328,8 +3549,10 @@ class ColorLegendPanel(QWidget):
                 f'<td style="color:{FG}; font-size:8pt; font-weight:bold;">'
                 f'{key.replace("_", " ").title()}</td>'
                 f'<td style="color:{DIM}; font-size:7pt; padding-left:6px;">{desc}</td>'
-                f'</tr>'
-            )
+                f'</tr>',
+                f"Sample type: {key.replace('_', ' ')}. {desc} You set it in the Samples tab; it only labels "
+                f"the sample and never changes a classification."
+            ))
 
         # Second section reflects whichever "Color:" mode is currently active,
         # instead of always showing the authenticity-tier key regardless of
@@ -3338,9 +3561,8 @@ class ColorLegendPanel(QWidget):
         # tree's TP/FP/FN colours meant).
         mode = self._color_mode
         show_all = self._show_all_cb.isChecked()
-        imgs: Dict[str, object] = {}      # image resources used by this render (name -> QImage)
         if mode in ("simulation", "simulation_flat"):
-            mode_title = "Simulation truth"
+            mode_title = SIM_LABEL_PIE if mode == "simulation" else SIM_LABEL_FLAT
             if self._sim_legacy_basis:
                 mode_note = (
                     "(legacy truth-based colouring: category of the reads truly from "
@@ -3363,21 +3585,23 @@ class ColorLegendPanel(QWidget):
                     continue  # TN/unclassified reads have no called node
                 color = _SIM_CATEGORY_COLORS.get(cat, "#7890a0")
                 color = color.name() if hasattr(color, "name") else color
-                mode_rows.append(
-                    f'<tr>{self._swatch_td(color)}'
+                mode_rows.append(with_tip(
+                    f'<tr>{self._circle_td(color, imgs)}'
                     f'<td style="color:{FG}; font-size:8pt; white-space:nowrap;">{label}</td>'
-                    f'</tr>'
-                )
+                    f'</tr>',
+                    self._SIM_TIPS.get(cat, "")
+                ))
             # C_BORDER.name(), not a hardcoded hex literal -- _metric_color()'s
             # "simulation" branch paints an un-simulated node with the live
             # C_BORDER singleton, which apply_theme()/the Colours dialog mutate
             # in place for non-default themes/custom borders. A literal here
             # would silently stop matching the tree the moment either changes.
-            mode_rows.append(
-                f'<tr>{self._swatch_td(C_BORDER.name())}'
+            mode_rows.append(with_tip(
+                f'<tr>{self._circle_td(C_BORDER.name(), imgs)}'
                 f'<td style="color:{DIM}; font-size:8pt; white-space:nowrap;">'
-                f'No simulated read called here</td></tr>'
-            )
+                f'No simulated read called here</td></tr>',
+                self._SIM_TIPS["none"]
+            ))
         elif mode == "sample":
             mode_title = None  # the "Samples" section above already covers this mode fully
             mode_note = ""
@@ -3389,18 +3613,29 @@ class ColorLegendPanel(QWidget):
             }.get(mode, mode.title())
             mode_note = ""
             mode_rows = []
-            for color, label in self._THRESHOLD_LEGENDS[mode]:
-                mode_rows.append(
-                    f'<tr>{self._swatch_td(color)}'
-                    f'<td style="color:{FG}; font-size:8pt; white-space:nowrap;">{label}</td>'
-                    f'</tr>'
-                )
+            _mode_tip = (f"Node colour when Colour by is {mode_title}. The cut-offs are display choices for quick "
+                         f"scanning, not statistical tests.")
+            _rows = self._damage_legend_rows() if mode == "damage" else self._THRESHOLD_LEGENDS[mode]
+            if mode == "damage":
+                mode_note = ("(the node's Damage SPOKE value: the same quantity, thresholds and colours as the spider chart's "
+                             "Damage spoke; grey = not assessable)")
+                _mode_tip = ("Node colour when Colour by is Damage: the Damage spoke itself (lower 95% bound of the terminal "
+                             "C->T / G->A excess over the interior background), coloured with the spoke's five zones. "
+                             "The cut-offs are display choices, not statistical tests.")
+            for color, label in _rows:
+                mode_rows.append(with_tip(
+                    f'<tr>{self._circle_td(color, imgs)}'
+                    f'<td style="color:{FG}; font-size:8pt; white-space:nowrap;">{_esc(label, quote=False)}</td>'
+                    f'</tr>',
+                    f"{label}. {_mode_tip}"
+                ))
             # Same live-singleton reasoning as the "simulation" branch above --
             # _metric_color() paints a zero-read node with C_BORDER itself.
-            mode_rows.append(
-                f'<tr>{self._swatch_td(C_BORDER.name())}'
-                f'<td style="color:{DIM}; font-size:8pt; white-space:nowrap;">No reads</td></tr>'
-            )
+            mode_rows.append(with_tip(
+                f'<tr>{self._circle_td(C_BORDER.name(), imgs)}'
+                f'<td style="color:{DIM}; font-size:8pt; white-space:nowrap;">No reads</td></tr>',
+                "A node with no reads at all (a pass-through taxon in the lineage): drawn in the neutral border colour."
+            ))
         else:  # "tier" (default) and any unrecognised mode fall back to the tier key
             mode_title = "Evidence-tier badges"
             mode_note = ("(node colour = the tier symbol's colour; shown on tree nodes; a yes/no tally of the evidence lines assessable for the taxon, one per spoke "
@@ -3414,14 +3649,15 @@ class ColorLegendPanel(QWidget):
                     n_hidden_tiers += 1
                     continue
                 dim = (n == 0)     # only reached in show-all mode
-                mode_rows.append(
+                mode_rows.append(with_tip(
                     f'<tr>'
-                    f'{self._swatch_td(color)}'
+                    f'{self._circle_td(color, imgs)}'
                     f'<td style="padding-right:6px;">{self._badge_img_tag("tier", _tier, imgs)}</td>'
                     f'<td style="color:{DIM if dim else FG}; font-size:8pt;">{label}</td>'
                     f'{self._count_td(n, DIM)}'
-                    f'</tr>'
-                )
+                    f'</tr>',
+                    _bd_tier_tip(_tier)
+                ))
             if n_hidden_tiers:
                 mode_rows.append(self._hidden_note(n_hidden_tiers, DIM))
 
@@ -3430,6 +3666,7 @@ class ColorLegendPanel(QWidget):
             f'font-family:Segoe UI,sans-serif; font-size:9pt; margin:0;">'
         )
         if sample_rows:
+            sections.append(("Samples", "tree.color_by"))
             html += (
                 f'<p style="color:{DIM}; margin:2px 0 4px 0; font-weight:bold;">Samples</p>'
                 f'<table cellpadding="2" cellspacing="0">{"".join(sample_rows)}</table>'
@@ -3461,23 +3698,27 @@ class ColorLegendPanel(QWidget):
                 if n == 0 and not show_all:
                     n_absent_total += 1
                     continue
-                rows.append(
+                rows.append(with_tip(
                     f'<tr><td>{self._badge_img_tag(fam, state, imgs)}</td><td width="6"></td>'
                     f'<td style="color:{DIM if n == 0 else FG}; font-size:8pt;">{label}</td>'
-                    f'{self._count_td(n, DIM)}</tr>'
-                )
+                    f'{self._count_td(n, DIM)}</tr>',
+                    _bd.badge_tip(fam, state)
+                ))
             if not rows:
                 continue
+            if fam == "tier":
+                sections.append((title, "tier.legend"))
             html_badges += (
                 f'<p style="color:{FG}; margin:6px 0 0 0; font-size:8pt; font-weight:bold;">{title}</p>'
                 f'<p style="color:{DIM}; font-size:7pt; margin:0 0 2px 0;">{expl}</p>'
                 f'<table cellpadding="2" cellspacing="0">{"".join(rows)}</table>'
             )
+        sections.append(("Node badges", "tree.badges"))
         html += (
             f'<p style="color:{DIM}; margin:10px 0 4px 0; font-weight:bold;">Node badges</p>'
             f'<p style="color:{DIM}; font-size:7pt; margin:0 0 4px 0;">'
-            f'(small icons in the strip beside each node, regardless of Color-by mode; '
-            f'badges are listed in the order they appear: tier, your review, context, caveats)</p>'
+            f'(small icons around each node\'s rim, regardless of Color-by mode: the tier symbol at the upper right, '
+            f'then your review, context and read caveats clockwise)</p>'
             f'{html_badges}'
         )
         if n_absent_total:
@@ -3486,6 +3727,7 @@ class ColorLegendPanel(QWidget):
                      f'"Show all entries" to list {"it" if n_absent_total == 1 else "them"}.</p>')
 
         if mode_title:
+            sections.append((mode_title, "tier.legend" if mode_title == "Evidence-tier badges" else "tree.color_by"))
             note_html = (
                 f'<p style="color:{DIM}; font-size:7pt; margin:0 0 4px 0;">{mode_note}</p>'
                 if mode_note else ""
@@ -3504,8 +3746,42 @@ class ColorLegendPanel(QWidget):
         for name, img in imgs.items():       # setHtml may drop resources: make sure they are there for layout
             doc.addResource(QTextDocument.ImageResource, QUrl(name), img)
         self._img_names = sorted(imgs)
+        self._text.set_sections(sections)        # one '?' help button next to each section heading
+
+    # --- node-size key (fed by the tree; see MainWindow._refresh_node_size_legend) ---
+    def set_node_size_samples(self, samples, zoom: float) -> None:
+        """[(reads, scene radius)] straight from the tree, drawn at radius * zoom screen pixels."""
+        self._size_key.set_samples(samples, zoom)
+
+    def set_node_size_controls(self, scale: float, mode: str) -> None:
+        """Show the tree's current node-size scale (1.0 = standard) and scaling mode without emitting signals."""
+        self._size_key.set_scale(scale)
+        self._size_key.set_mode(mode)
 
     # --- legend helpers ---
+    # Tool-tips of the simulation-truth rows (the outcome of reads CALLED AT the node, graded against ground truth).
+    _SIM_TIPS = {
+        "TP_exact": "The reads called here came from exactly this species: the best outcome.",
+        "TP_conservative": "Correct but cautious: the call stopped at the parent of the species the reads truly came from.",
+        "pTP": "A correct call at a coarser rank than species: the right lineage, just less specific.",
+        "near_TP": "Right genus but the wrong species: a close miss, often a near relative missing from the database.",
+        "FP_moderate": "A false positive off the true lineage but within the same order or class.",
+        "FP_severe": "A false positive in a different phylum or kingdom: the worst kind of wrong call.",
+        "TN": "A PCR duplicate that was correctly recognised and removed.",
+        "unclassified": "A simulated read that no node called, so it does not colour any node.",
+        "none": "No simulated read was called at this node (a pass-through taxon or a taxon with real reads only).",
+    }
+
+    @staticmethod
+    def _circle_td(color: str, imgs: Dict[str, object], size_px: int = 12) -> str:
+        """A circular legend swatch (the shape of a tree node) as an image cell, plus the spacer cell.
+        Every Legend colour entry in every colour mode uses this (Qt rich text cannot draw round shapes from CSS, so
+        the circle is an image from legend_widgets.circle_swatch_image, with the tree's own outline constants)."""
+        from .legend_widgets import circle_swatch_image
+        name = f"swatch:circle/{color}"
+        imgs[name] = circle_swatch_image(color, size_px, 2.0)
+        return (f'<td><img src="{name}" width="{size_px + 2}" height="{size_px + 2}"></td>'
+                f'<td width="4"></td>')
     def _count_of(self, family: str, state) -> int:
         """Nodes in the loaded file carrying this entry; with no file loaded (counts None) every entry counts as present."""
         if self._badge_counts is None:
@@ -4117,8 +4393,9 @@ class TaxaDataTable(QWidget):
         ("Max Dmg (1 read, noisy)", "max_damage_score",   "float3"),
         ("Peak C>T 5' (0-1)",       "max_terminus_ct_5p", "float3"),
         ("Peak G>A 3' (0-1)",       "max_terminus_ga_3p", "float3"),
-        ("Auth Tier",    "authenticity_tier",         "tier"),
-        ("RPM",          "reads_per_million",         "float2"),
+        ("Evidence tier (effective)", "authenticity_tier",          "tier"),
+        ("Computed tier",            "authenticity_tier_computed",  "tier"),
+        ("RPM",         "reads_per_million",         "float2"),
         ("Rel. Abund.",  "relative_abundance",        "float6"),
         ("Eco",          "eco_support",               "bool"),
         ("Pal",          "pal_support",               "bool"),
@@ -4287,9 +4564,14 @@ class TaxaDataTable(QWidget):
                 # Unlike a plain count, tier 0 ("Rejected") is a real,
                 # meaningful classification (relic_lca.py) -- only genuinely
                 # absent tier data (None) should render blank, not tier 0.
-                raw = m.get(key)
+                from .. import user_tier as _ut
+                _eff, _comp, _usr = _ut.tier_info(m)
+                raw = _comp if key == "authenticity_tier_computed" else _eff
                 v = int(raw) if raw is not None else None
-                rows.append((str(v) if v is not None else "", float(v) if v is not None else 0.0))
+                _txt = str(v) if v is not None else ""
+                if _usr and key == "authenticity_tier":
+                    _txt += " (user-set)"       # the effective tier is the user's T6; the next column keeps the computed one
+                rows.append((_txt, float(v) if v is not None else 0.0))
             elif fmt == "float2":
                 v = float(m.get(key) or 0)
                 rows.append((f"{v:.2f}" if v != 0 else "", v))
@@ -4780,6 +5062,9 @@ class SettingsDialog(QDialog):
         self._settings = settings or QSettings("TackleBox", "Fillet")
         self._build_ui()
         self._load_values()
+        from .path_edit_guard import guard_path_edit      # path lines: no select-all / copy on focus, click, right-click
+        for _le in self.findChildren(QLineEdit):
+            guard_path_edit(_le)
 
     def _build_ui(self) -> None:
         layout = QVBoxLayout(self)
@@ -5067,6 +5352,7 @@ class _TerminalLogWindow(QWidget):
         self.setWindowTitle("Fillet – Activity Log")
         self.setMinimumSize(500, 300)
         self.resize(900, 440)
+        self._placed_once = False
 
         from qtpy.QtWidgets import QTextEdit, QComboBox as _QCB
         layout = QVBoxLayout(self)
@@ -5238,6 +5524,18 @@ class _TerminalLogWindow(QWidget):
         sb = self._text.verticalScrollBar()
         sb.setValue(sb.maximum())
 
+    def showEvent(self, e) -> None:       # noqa: N802
+        """First show: put the log window deliberately in the lower-left corner of the primary monitor (not over the
+        splash / main-window centre).  Later shows keep wherever the user moved it."""
+        if not self._placed_once:
+            self._placed_once = True
+            try:
+                from . import placement as _placement
+                _placement.place_log_window(self)
+            except Exception:       # noqa: BLE001 - placement must never break the window
+                pass
+        super().showEvent(e)
+
     def force_close(self) -> None:
         """Actually destroy the window (called when main window closes)."""
         self._force_closing = True
@@ -5348,23 +5646,25 @@ class _TreeOptionsPanel(QFrame):
         self._color_combo.addItem("Blank frac", "blank")
         self._color_combo.addItem("Posterior", "posterior")
         self._color_combo.addItem("Sample (dominant)", "sample")
-        self._color_combo.addItem("Simulation truth", "simulation")
-        self._color_combo.addItem("Simulation truth (flat)", "simulation_flat")
+        self._color_combo.addItem(SIM_LABEL_PIE, "simulation")
+        self._color_combo.addItem(SIM_LABEL_FLAT, "simulation_flat")
+        for _k, _tip in (("simulation", SIM_TIP_PIE), ("simulation_flat", SIM_TIP_FLAT)):
+            self._color_combo.setItemData(self._color_combo.findData(_k), _tip, Qt.ToolTipRole)
         self._color_combo.setFixedHeight(26)
         self._color_combo.setToolTip(
             "What metric drives node colour:\n"
             "Support: green=high reads, red=few.\n"
-            "Damage: blue→red by mean C→T damage score.\n"
+            "Damage: the Damage spoke itself (95% lower-bound terminal C->T / G->A excess over background), same\n  five zone colours as the spider chart; grey = damage not assessable.\n"
             "Evidence tier: colour by evidence tier 1–6 (1 strongest, 6 flagged; a yes/no tally of evidence lines; not the A score).\n"
             "Blank frac: red when contamination fraction is high.\n"
             "Posterior: confidence of assignment (green=high).\n"
             "Sample (dominant): colour each node by the sample that\n"
             "  contributes the most reads to it.\n"
-            "Simulation truth: --simulation ground-truth grading of the simulated\n"
+            "Simulation truth (pie per node): --simulation ground-truth grading of the simulated\n"
             "  reads CALLED AT each node (green=correct, lime=near-correct,\n"
             "  orange/red=false positive). A node whose called reads have mixed\n"
             "  outcomes is drawn as a pie of the proportions.\n"
-            "Simulation truth (flat): same grading, but always one flat colour\n"
+            "Simulation truth (dominant outcome): same grading, but always one flat colour\n"
             "  (the dominant outcome) -- no pies. Only meaningful for a run scored\n"
             "  with --simulation or 'fillet score-simulation' -- otherwise every\n"
             "  node shows the neutral border colour (no simulation data)."
@@ -5444,7 +5744,7 @@ class _TreeOptionsPanel(QFrame):
 
         outer.addLayout(form)
 
-        # ── Badges (the strip beside each node: tier symbol, your review, ecological context, read caveats) ──────
+        # ── Badges (the badges around each node: tier symbol, your review, ecological context, read caveats) ──────
         from .. import badges as _bd
         bsep = QFrame()
         bsep.setFrameShape(QFrame.HLine)
@@ -6287,6 +6587,15 @@ def _open_file_with_path_bar(parent, title: str, start_dir: str, filter_str: str
     except Exception:
         pass  # degrade silently — dialog still works
 
+    # No select-all / copy on focus, click or right-click in any path line of this dialog (remote-desktop PRIMARY
+    # mirroring made the OLD path replace a freshly copied one); Ctrl+V pastes the CLIPBOARD at the cursor.
+    try:
+        from .path_edit_guard import guard_path_edit
+        for _le in dlg.findChildren(QLineEdit):
+            guard_path_edit(_le)
+    except Exception:
+        pass
+
     if dlg.exec() == QFileDialog.Accepted:
         files = dlg.selectedFiles()
         return files[0] if files else ""
@@ -6834,17 +7143,12 @@ class FilletMainWindow(QMainWindow):
         act_sel_post.triggered.connect(self._sel_by_posterior)
         self._sel_menu.addAction(act_sel_post)
 
-        act_sel_auth = QAction("Select well-suppor&ted (evidence tiers 1–2)", self)
-        act_sel_auth.setToolTip("Select taxa with the strongest evidence-line support (evidence tier 1 or 2: all, or all but "
-                                "one moderate Coverage shortfall, of the assessable lines met). "
-                                "In simulated benchmarks tier 1 held about a third of the taxa (35.3%; 50.5% of direct reads) "
-                                "and tiers 1-2 together 42.4% of them (none reach tier 1 in "
-                                "undamaged or UDG-treated libraries). Tier 1 is strongly supported, not a guarantee: 1 of 361 "
-                                "tier-1 taxa in the twelve simulated libraries was a false positive (a sister-species call). "
-                                "It is a yes/no tally, not an "
-                                "authenticity verdict: check C and A in the spider chart.")
-        act_sel_auth.triggered.connect(self._sel_authentic)
-        self._sel_menu.addAction(act_sel_auth)
+        from .evidence_filter import EVIDENCE_PRESETS as _EP, preset_label as _pl, preset_tooltip as _ptt
+        self._sel_tier_menu = self._sel_menu.addMenu("Select by evidence &tier")
+        self._sel_tier_menu.setToolTipsVisible(True)
+        for _key, _mt, _mr in _EP:         # same six-tier names as the toolbar Presets menu
+            _act = self._sel_tier_menu.addAction(_pl(_key), lambda _c=False, k=_key: self._sel_evidence(k))
+            _act.setToolTip(_ptt(_key, selecting=True))
 
         act_sel_dmg = QAction("Select Da&maged (damage > 0.02)", self)
         act_sel_dmg.setToolTip("Select taxa whose mean per-read damage score (a fraction) is above 0.02. A convenience filter, not a verdict:\n"
@@ -6898,6 +7202,14 @@ class FilletMainWindow(QMainWindow):
         self._sel_menu.addAction(act_sel_panel)
 
         hm = mb.addMenu("&Help")
+        # W191: the Fillet Manual (F1 is handled by an application-level key filter in manual_window.py so that it never
+        # collides with the per-widget F1 explainer shortcuts; the "\t" only prints the key in the menu).
+        act_manual = QAction("Fillet &Manual\tF1", self)
+        act_manual.setToolTip("Open the Fillet Manual: every explainer, the glossary and the visual keys in one window")
+        act_manual.triggered.connect(lambda _c=False: self._show_manual())
+        self._act_manual = act_manual
+        hm.addAction(act_manual)
+        hm.addSeparator()
         act_shortcuts = QAction("&Keyboard shortcuts…", self)
         act_shortcuts.triggered.connect(self._show_shortcuts)
         hm.addAction(act_shortcuts)
@@ -7147,22 +7459,25 @@ class FilletMainWindow(QMainWindow):
         attach_explainer(self._clade_combo, "toolbar.rank_clade", base_tooltip=self._clade_combo.toolTip())   # W41a
 
         # Support filter
-        tb2.addWidget(QLabel(" Min. support: "))
-        self._support_combo = QComboBox()
-        self._support_combo.addItem("All", "all")
-        self._support_combo.addItem("≥3 reads", "minimal")
-        self._support_combo.addItem("≥10 reads", "low")
-        self._support_combo.addItem("Moderate", "moderate")
-        self._support_combo.addItem("Confident", "confident")
-        self._support_combo.addItem("High", "high")
-        self._support_combo.addItem("Flagged", "flagged")
-        self._support_combo.currentIndexChanged.connect(self._on_support_filter)
-        self._support_combo.setFixedHeight(26)
-        self._support_combo.setMinimumWidth(100)
-        self._support_combo.setToolTip(self._support_filter_tooltip())
-        tb2.addWidget(self._support_combo)
-        attach_explainer(self._support_combo, "toolbar.min_support", base_tooltip=self._support_filter_tooltip())   # W41a
-        self._support_explainer_btn = ExplainerButton("toolbar.min_support")
+        # Evidence filter: minimum evidence tier (the six tier symbols) + a settings window with a minimum read count.
+        # Replaces the old "Min. support" levels combo (default Confident, which silently hid taxa on open).
+        # _support_key is what remains of it: only the "Flagged only" preset still uses a support level.
+        self._support_key = "all"
+        from .evidence_filter import EvidenceFilterWindow, EvidenceTierStrip
+        tb2.addWidget(QLabel(" Min. tier: "))
+        self._tier_strip = EvidenceTierStrip(cell=20)
+        self._tier_strip.max_tier_changed.connect(lambda t: self._set_evidence_filter(max_tier=t))
+        tb2.addWidget(self._tier_strip)
+        self._btn_evidence = QPushButton("Filter…")
+        self._btn_evidence.setFixedHeight(26)
+        self._btn_evidence.setToolTip("Set the minimum evidence tier and minimum read count (direct or cumulative) shown.")
+        self._btn_evidence.clicked.connect(self._show_evidence_filter_window)
+        tb2.addWidget(self._btn_evidence)
+        self._evidence_window = EvidenceFilterWindow(self)
+        self._evidence_window.changed.connect(
+            lambda t, r, b: self._set_evidence_filter(max_tier=t, min_reads=r, basis=b))
+        self._evidence_state = (6, 0, "direct")          # (weakest tier shown, minimum reads, "direct" | "cumulative")
+        self._support_explainer_btn = ExplainerButton("toolbar.evidence_filter")
         tb2.addWidget(self._support_explainer_btn)
 
         tb2.addSeparator()
@@ -7291,37 +7606,97 @@ class FilletMainWindow(QMainWindow):
         else:
             self._compare_panel_widget.show_near(self._btn_tree_tools)
 
-    @staticmethod
-    def _support_filter_tooltip() -> str:
-        """Min. support tooltip, built from the live tree thresholds (tree_graphics._SUPPORT_LEVELS)."""
-        from .tree_graphics import _SUPPORT_LEVELS as L
+    # ── Evidence-tier / minimum-read display filter (toolbar) ──────────────────────────────────────────────
+    def _show_evidence_filter_window(self) -> None:
+        win = self._evidence_window
+        win.set_state(*self._evidence_state)
+        win.show_near(self._btn_evidence)
 
-        def _rule(k: str) -> str:
-            v = L[k]
-            tier = "any evidence tier except flagged" if v["tier"] >= 5 else f"evidence tier 1 to {v['tier']}"
-            return (f"at least {v['reads']} reads AND (mean damage ≥ {v['damage']:g} OR mean posterior ≥ {v['posterior']:g}) "
-                    f"AND {tier}")
-        return (
-            "Min. support: HIDES lower-confidence taxa from the tree. The default, Confident, therefore hides some taxa "
-            "when a file first opens; choose All to see everything.\n"
-            "A taxon that fails the level is pruned; its ancestors stay while any descendant passes; the Unclassified "
-            "branch is always shown.\n"
-            f"All: nothing hidden.\n"
-            f"≥3 reads / ≥10 reads: only the number of reads assigned to the taxon.\n"
-            f"Moderate: {_rule('moderate')}.\n"
-            f"Confident (default): {_rule('confident')}.\n"
-            f"High: {_rule('high')}.\n"
-            "Flagged: only taxa carrying a quality flag.\n"
-            "Damage OR posterior is enough; a flagged taxon (evidence tier 6, or 0 in older files) never passes Moderate, Confident or High. "
-            "The table (list) view applies the same levels to each taxon's own numbers (tree and table agree)."
-        )
+    def evidence_filter(self) -> tuple:
+        """(weakest tier shown, minimum reads, "direct" | "cumulative"); (6, 0, ...) shows everything."""
+        return self._evidence_state
+
+    def _set_evidence_filter(self, max_tier=None, min_reads=None, basis=None, persist: bool = True) -> None:
+        """Set the display filter, sync the toolbar strip + window, apply to the tree and list, and remember it."""
+        from .evidence_filter import clean_basis, clean_max_tier, clean_min_reads, is_active, summary_text
+        t0, r0, b0 = self._evidence_state
+        mt = t0 if max_tier is None else clean_max_tier(max_tier)
+        mr = r0 if min_reads is None else clean_min_reads(min_reads)
+        bs = b0 if basis is None else clean_basis(basis)
+        self._evidence_state = (mt, mr, bs)
+        self._tier_strip.set_max_tier(mt)
+        self._evidence_window.set_state(mt, mr, bs)
+        active = is_active(mt, mr)
+        self._btn_evidence.setText("Filter… ●" if active else "Filter…")
+        self._btn_evidence.setToolTip("Showing: " + summary_text(mt, mr, bs) + ". Click to change the minimum tier and read count.")
+        if persist:
+            s = self._settings
+            s.setValue("filter/evidenceMaxTier", mt)
+            s.setValue("filter/minReads", mr)
+            s.setValue("filter/minReadsBasis", bs)
+            s.sync()
+        self._apply_evidence_filter()
+        if persist:
+            self._status_label.setText("Display filter: " + summary_text(mt, mr, bs))
+
+    def _with_filter_note(self, widget):
+        """Wrap a view in a container with a one-line 'Filter active' note above it (hidden while no tier / read filter is
+        set).  Top Taxa, Data and Analyze still list every taxon; only the tree and the Top Taxa list obey the filter."""
+        from qtpy.QtWidgets import QLabel, QVBoxLayout, QWidget
+        box = QWidget()
+        lay = QVBoxLayout(box)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(0)
+        note = QLabel("")
+        note.setWordWrap(True)
+        note.setVisible(False)
+        note.setObjectName("filterActiveNote")
+        note.setStyleSheet("QLabel#filterActiveNote { background: #3a2f12; color: #f2d98a; padding: 3px 8px; font-size: 9pt; }")
+        lay.addWidget(note)
+        lay.addWidget(widget, 1)
+        if not hasattr(self, "_filter_notes"):
+            self._filter_notes = []
+        self._filter_notes.append((widget, note))
+        return box
+
+    def _update_filter_notes(self) -> None:
+        from .evidence_filter import is_active, summary_text
+        mt, mr, bs = self._evidence_state
+        active = is_active(mt, mr)
+        for widget, note in getattr(self, "_filter_notes", []):
+            if widget is self._top_table:
+                text = "Filter active: " + summary_text(mt, mr, bs) + ". Taxa that do not pass are hidden from this list."
+            else:
+                text = ("Filter active: " + summary_text(mt, mr, bs) + ". This view still lists every taxon; "
+                        "the filter applies to the tree and Top Taxa only.")
+            note.setText(text)
+            note.setVisible(active)
+
+    def _apply_evidence_filter(self) -> None:
+        """Push the current filter into the views that list taxa (tree + list view)."""
+        self._update_filter_notes()
+        mt, mr, bs = self._evidence_state
+        self._top_table.set_evidence_filter(mt, mr, bs)
+        if self._tree_data is not None:
+            self._tree_widget.set_evidence_filter(mt, mr, bs)
+            self._update_legend_badge_counts()
+            self._apply_tree_filters()          # the rebuilt scene forgets rank / clade collapse
+
+    def _set_support_key(self, key: str) -> None:
+        """Internal support level (only the Flagged preset uses anything but 'all')."""
+        self._support_key = key
+        self._top_table.set_support_filter(key)
+        self._tree_widget.set_support_filter(key)
 
     def _show_presets_menu(self) -> None:
         from qtpy.QtWidgets import QMenu
         menu = QMenu(self)
-        _a1 = menu.addAction("Well-supported (≥10 reads, damage ≥0.05, Confident)", self._preset_authenticated)
-        _a1.setToolTip("Sets the filters to: at least 10 reads, mean damage at least 0.05 and Min. support = Confident. "
-                       "It filters on those numbers, not on the evidence tier. Not an authenticity verdict.")
+        from .evidence_filter import EVIDENCE_PRESETS, preset_label, preset_tooltip
+        for _key, _mt, _mr in EVIDENCE_PRESETS:          # the six-tier presets (one naming scheme with the Select menu)
+            _a = menu.addAction(preset_label(_key), lambda _c=False, k=_key: self._preset_evidence(k))
+            _a.setToolTip(preset_tooltip(_key))
+        menu.setToolTipsVisible(True)
+        menu.addSeparator()
         menu.addAction("Damaged only (≥0.10)", self._preset_damaged)
         menu.addAction("Flagged only",         self._preset_flagged)
         menu.addSeparator()
@@ -7367,13 +7742,14 @@ class FilletMainWindow(QMainWindow):
         self._top_table.show_in_tree_requested.connect(self._show_taxid_in_tree)
         self._top_table.extract_requested.connect(lambda t: self.extract_reads_for_taxids([t]))
         self._top_table.open_alignment_requested.connect(self.open_large_alignment_window)     # W41a
-        self._stack.addWidget(self._top_table)   # 0
+        self._stack.addWidget(self._with_filter_note(self._top_table))   # 0
 
         self._tree_widget = TaxonGraphicsTree()
         self._tree_widget.node_selected.connect(self._on_node_selected)
         self._tree_widget.selection_cleared.connect(self._on_selection_cleared)
         self._tree_widget.extract_requested.connect(self.extract_reads_for_taxids)
         self._tree_widget.mark_changed.connect(self._on_mark_changed)
+        self._tree_widget.user_tier_requested.connect(self._on_user_tier_requested)
         self._tree_widget.multi_selection_changed.connect(self._on_multi_selection_changed)
         self._tree_widget.subtree_focus_changed.connect(self._on_subtree_focus_changed)
         self._tree_widget.show_in_list_requested.connect(self._show_taxid_in_list)
@@ -7435,7 +7811,7 @@ class FilletMainWindow(QMainWindow):
 
         self._data_table = TaxaDataTable()
         self._data_table.node_selected.connect(self._on_node_selected)
-        self._stack.addWidget(self._data_table)   # 5
+        self._stack.addWidget(self._with_filter_note(self._data_table))   # 5
 
         from .analysis_panel import AnalysisPanel
         self._analysis_panel = AnalysisPanel()
@@ -7445,7 +7821,7 @@ class FilletMainWindow(QMainWindow):
             self._analysis_panel._simulation_panel.explorer_requested.connect(
                 self._open_simulation_explorer
             )
-        self._stack.addWidget(self._analysis_panel)  # 6
+        self._stack.addWidget(self._with_filter_note(self._analysis_panel))  # 6
 
         # Dark Taxa used to be a permanent left-dock tab (front-and-center
         # real estate for a panel Tyler said "isn't that important... doesn't
@@ -7510,7 +7886,7 @@ class FilletMainWindow(QMainWindow):
             "QTabBar::tab:selected { color: #50c86a; }"
         )
         self._detail_tabs.addTab(self._detail_panel, "Details")
-        self._detail_tabs.addTab(self._top_taxa_panel, "Top Taxa")
+        self._detail_tabs.addTab(self._with_filter_note(self._top_taxa_panel), "Top Taxa")
         self._detail_tabs.addTab(self._assembly_panel, "Assembly")
         self._software_panel = SoftwareVersionsPanel()
         self._detail_tabs.addTab(self._software_panel, "Software")
@@ -7603,6 +7979,8 @@ class FilletMainWindow(QMainWindow):
         self._legend_dock.setAllowedAreas(Qt.LeftDockWidgetArea | Qt.RightDockWidgetArea)
         self._legend_panel = ColorLegendPanel()
         self._legend_panel.set_settings(self._settings)     # persists legend/showAllEntries
+        self._init_node_size_legend()                       # node-size key + scale slider + mode selector
+        self._init_legend_colour_by()                       # "Colour tree by" selector, synced with Display, Color by
         self._legend_dock.setWidget(self._legend_panel)
         self.addDockWidget(Qt.LeftDockWidgetArea, self._legend_dock)
         self.tabifyDockWidget(self._sample_dock, self._legend_dock)
@@ -8336,6 +8714,11 @@ class FilletMainWindow(QMainWindow):
         dlg.setAttribute(Qt.WA_DeleteOnClose, True)
         dlg.show()
 
+    def _show_manual(self, target: Optional[str] = None) -> None:
+        """Help > Fillet Manual (F1): the non-modal manual window, optionally at ``target`` (an explainer id / page)."""
+        from .manual_window import open_manual
+        open_manual(target, parent=self)
+
     def _show_explainer_index(self) -> None:
         """Help > Explainer index: every explainer page title in a searchable list; double-click / Enter opens it."""
         from qtpy.QtWidgets import QListWidget, QListWidgetItem
@@ -8497,6 +8880,16 @@ class FilletMainWindow(QMainWindow):
         for n in (10, 20, 50):
             act = menu.addAction(f"Select top {n} by reads")
             act.triggered.connect(lambda _c=False, _n=n: _select_top_n(_n))
+
+        menu.addSeparator()
+
+        from .evidence_filter import EVIDENCE_PRESETS as _EP, preset_label as _pl, preset_tooltip as _ptt
+        _tier_sub = menu.addMenu("Select by evidence tier")
+        _tier_sub.setToolTipsVisible(True)
+        for _key, _mt, _mr in _EP:
+            _ta = _tier_sub.addAction(_pl(_key))
+            _ta.setToolTip(_ptt(_key, selecting=True))
+            _ta.triggered.connect(lambda _c=False, k=_key: self._sel_evidence(k))
 
         menu.addSeparator()
 
@@ -8770,7 +9163,7 @@ class FilletMainWindow(QMainWindow):
             effective = self._sample_filter.get_typed_colors()
             self._sample_colors = effective
             self._detail_panel.set_sample_colors(effective)
-            self._metadata_panel.populate(self._samples, self._db_hash)
+            self._populate_metadata_panel()
             # Populate software panel from meta table (versions_json key)
             try:
                 _meta = self._db.meta()
@@ -8899,7 +9292,7 @@ class FilletMainWindow(QMainWindow):
             self._tree_widget.set_comparison_mode(False)
             self._bottom_bar.reset_for_new_db()
             self._inspect_dock.setVisible(True)
-            QTimer.singleShot(200, lambda: None if self._bottom_bar.is_expanded() else self._on_inspector_collapse())
+            _after(self, 200, lambda: None if self._bottom_bar.is_expanded() else self._on_inspector_collapse())
             # W39: the old "widen the detail dock to 340 px on first load" step is gone (the right dock started
             # too wide); defaults are now applied by apply_default_dock_widths() (see DOCK_LAYOUT_VERSION).
             tax_warn = self._db.taxonomy_age_warning()
@@ -8913,12 +9306,127 @@ class FilletMainWindow(QMainWindow):
             QMessageBox.critical(self, "Error opening database", str(e))
             self._status_label.setText("Error opening database")
 
+    def _populate_metadata_panel(self) -> None:
+        """Fill the Metadata tab: the user's own notes (QSettings) plus the launch-wizard sample-sheet values for the
+        samples of the open file (fillet.sample_sheet: run folder copy of the sheet, else the file's sample_meta table)."""
+        self._metadata_panel.populate(self._samples, self._db_hash)
+        try:
+            from ..sample_sheet import load_for_samples
+            # _db_path is only set later in the open sequence; _merged_sources is set first (several files when merged)
+            sources = list(getattr(self, "_merged_sources", None) or []) or [getattr(self, "_db_path", None)]
+            info = None
+            for src in sources:
+                info = load_for_samples(src, self._samples)
+                if info.has_data():
+                    break
+        except Exception:
+            _gui_log.exception("sample sheet lookup failed")
+            info = None
+        self._metadata_panel.set_sheet(info)
+
+    # ── User-assigned tier T6 (reversible override; see fillet.user_tier) ─────────────────────────────────
+    def _user_tier_hash(self) -> str:
+        """Store key of the open file's user T6 marks: the file's content identity (name + the build's ``created_at`` stamp, else
+        resolved path + size), so a rerun that rewrites the same path starts clean and the same file opened through another
+        mount path keeps its marks. Marks saved under the old path-string key are copied across once."""
+        sources = getattr(self, "_merged_sources", None)
+        if not sources:
+            return ""
+        import os
+        src = sources[0]
+        try:
+            st = os.stat(src)
+            stamp = (src, st.st_mtime_ns, st.st_size)
+        except OSError:
+            return _hash_path(src)                    # unreadable file: the legacy key keeps whatever was saved
+        cache = getattr(self, "_user_tier_key_cache", None)
+        if cache is None:
+            cache = self._user_tier_key_cache = {}
+        if stamp in cache:
+            return cache[stamp]
+        created = ""
+        try:
+            import sqlite3
+            con = sqlite3.connect("file:%s?mode=ro" % src, uri=True)
+            try:
+                row = con.execute("SELECT value FROM meta WHERE key='created_at'").fetchone()
+                created = str(row[0]) if row and row[0] else ""
+            finally:
+                con.close()
+        except Exception:                             # noqa: BLE001 - no stamp: fall back to resolved path + size
+            created = ""
+        from .. import user_tier as _ut
+        key = _ut.content_key(src, created, st.st_size)
+        try:
+            _ut.migrate_legacy(self._settings, key, _hash_path(src))
+        except Exception:                             # noqa: BLE001
+            pass
+        cache[stamp] = key
+        return key
+
+    def _apply_user_tiers(self) -> int:
+        """Make the in-memory tree carry this file's user T6 marks (loaded from the same store as the review marks).
+        The computed tier columns in the .fillet are never touched; metrics keep ``authenticity_tier_computed``."""
+        from .. import user_tier as _ut
+        h = self._user_tier_hash()
+        if getattr(self, "_user_tier_hash_loaded", None) != h:
+            self._user_tiers = _ut.load_overrides(self._settings, h)
+            self._user_tier_hash_loaded = h
+        return _ut.apply_overrides(self._tree_data, getattr(self, "_user_tiers", set()))
+
+    def _current_user_t6(self) -> List[str]:
+        """The open file's user T6 marks (taxids), for exports that re-read the .fillet from disk."""
+        from .. import user_tier as _ut
+        h = self._user_tier_hash()
+        if h and getattr(self, "_user_tier_hash_loaded", None) != h:
+            self._user_tiers = _ut.load_overrides(self._settings, h)
+            self._user_tier_hash_loaded = h
+        return sorted(getattr(self, "_user_tiers", set()) or ()) if h else []
+
+    def _on_user_tier_requested(self, taxid: str, mark: bool, descendants: bool) -> None:
+        """Right-click 'Mark as T6 (user contaminant)' / 'Restore computed tier' (this node, or node + descendants as the
+        tree is now).  Stored with the other user marks; nothing computed is overwritten."""
+        from .. import user_tier as _ut
+        node = self._node_map.get(str(taxid)) if self._node_map else None
+        h = self._user_tier_hash()
+        if node is None or not h:
+            return
+        taxids = _ut.subtree_taxids(node) if descendants else [str(taxid)]
+        if getattr(self, "_user_tier_hash_loaded", None) != h:
+            self._user_tiers = _ut.load_overrides(self._settings, h)
+            self._user_tier_hash_loaded = h
+        _ut.store_overrides(self._settings, h, taxids, mark)
+        self._user_tiers = (set(self._user_tiers) | set(taxids)) if mark else (set(self._user_tiers) - set(taxids))
+        _ut.apply_overrides(self._tree_data, self._user_tiers)
+        self._after_user_tier_change()
+        what = "marked as T6 (user-assigned)" if mark else "restored to the computed tier"
+        self._status_label.setText(f"{len(taxids)} {'taxon' if len(taxids) == 1 else 'taxa'} {what}" + (" (this node and its descendants)" if descendants else ""))
+
+    def _after_user_tier_change(self) -> None:
+        """Refresh every view that shows a tier after the overrides changed (Krona is not touched)."""
+        self._tree_widget.refresh_user_tiers()
+        self._apply_tree_filters()
+        self._top_table._render()
+        self._update_legend_badge_counts()
+        self._dirty_views = set(getattr(self, "_dirty_views", set())) | {"data", "analyze", "dark_taxa"}
+        _idx_to_mode = {5: "data", 6: "analyze", 7: "dark_taxa"}
+        _curr = _idx_to_mode.get(self._stack.currentIndex())
+        if _curr is not None:
+            self._load_view(_curr)
+        sel = getattr(self._tree_widget, "_selected_taxid", None)
+        if sel and sel in self._node_map:
+            try:
+                self._on_node_selected(self._node_map[sel])
+            except Exception:
+                pass
+
     def _refresh_views(self) -> None:
         if self._tree_data is None:
             return
+        self._apply_user_tiers()
         rank = self._rank_combo.currentText()
         selected = self._sample_filter.selected_samples()
-        support = self._support_combo.currentData()
+        support = self._support_key
         effective = self._sample_filter.get_typed_colors()
         self._sample_colors = effective
         self._detail_panel.set_sample_colors(effective)
@@ -8985,7 +9493,7 @@ class FilletMainWindow(QMainWindow):
             return
         rank = self._rank_combo.currentText()
         selected = self._sample_filter.selected_samples()
-        support = self._support_combo.currentData()
+        support = self._support_key
         effective = self._sample_colors
         if mode == "list":
             self._top_table.load(self._tree_data, self._samples,
@@ -9075,13 +9583,6 @@ class FilletMainWindow(QMainWindow):
         _gui_log.info("Clade filter → %s (taxid=%s)", clade_name, clade_taxid)
         self._apply_tree_filters()
 
-    def _on_support_filter(self, _index: int) -> None:
-        support = self._support_combo.currentData()
-        _gui_log.info("Support filter → %s", support)
-        self._top_table.set_support_filter(support)
-        # Multi-metric filter: rebuilds the tree, hiding leaves below the threshold
-        self._tree_widget.set_support_filter(support)
-
     def _on_node_selected(self, node: dict) -> None:
         # Re-entrancy guard: cross-widget sync (e.g. list→tree) can re-emit
         # node_selected; the second call is redundant and causes the "1 behind" glitch.
@@ -9147,7 +9648,7 @@ class FilletMainWindow(QMainWindow):
             if hasattr(self, "_aln_panel"):
                 self._aln_panel.set_taxon_metrics(m)
 
-        QTimer.singleShot(0, _slow_updates)
+        _after(self, 0, _slow_updates)
 
     def _on_selection_cleared(self) -> None:
         """Handle click-on-empty-space deselection from the tree widget."""
@@ -9256,7 +9757,7 @@ class FilletMainWindow(QMainWindow):
             effective = self._sample_filter.get_typed_colors()
             self._sample_colors = effective
             self._detail_panel.set_sample_colors(effective)
-            self._metadata_panel.populate(self._samples, self._db_hash)
+            self._populate_metadata_panel()
             self._top_taxa_panel.load_tree(self._tree_data, self._samples)
             self._top_taxa_panel.set_db_path(self._merged_sources[0])
             self._assembly_needs_load = True    # merged DB — reload assembly on next tab visit
@@ -9350,7 +9851,7 @@ class FilletMainWindow(QMainWindow):
         effective = self._sample_filter.get_typed_colors()
         self._sample_colors = effective
         self._detail_panel.set_sample_colors(effective)
-        self._metadata_panel.populate(self._samples, self._db_hash)
+        self._populate_metadata_panel()
         self._refresh_views()
         if self._stack.currentIndex() == 3:
             self._switch_view("tree")
@@ -9477,6 +9978,7 @@ class FilletMainWindow(QMainWindow):
             bookmarks = json.loads(raw_bk)
         except Exception:
             bookmarks = []
+        from .. import user_tier as _user_tier
         project = {
             "version": 2,
             "sources": self._merged_sources,
@@ -9486,6 +9988,7 @@ class FilletMainWindow(QMainWindow):
             "review_marks": {k: v for k, v in review_marks.items() if v},
             "taxon_notes": {k: v for k, v in notes.items() if v},
             "bookmarks": bookmarks,
+            "user_tier_t6": self._current_user_t6(),
         }
         Path(path).write_text(json.dumps(project, indent=2, ensure_ascii=False), encoding="utf-8")
         self._add_to_recent(path)
@@ -9549,6 +10052,14 @@ class FilletMainWindow(QMainWindow):
                     self._settings.setValue(f"reviewMarks/{db_hash}/{taxid}", mark)
                 self._tree_widget.set_review_marks(saved_marks)
                 self._top_table.set_review_marks(saved_marks)
+            # Restore the user-assigned T6 tiers (applied by _refresh_views below)
+            if "user_tier_t6" in data:                  # the session's set REPLACES the stored one (older sessions lack the key)
+                from .. import user_tier as _ut
+                _saved_t6 = {str(t) for t in (data.get("user_tier_t6") or [])}
+                _h6 = self._user_tier_hash()
+                _ut.store_overrides(self._settings, _h6, _ut.load_overrides(self._settings, _h6) - _saved_t6, False)
+                _ut.store_overrides(self._settings, _h6, _saved_t6, True)
+                self._user_tier_hash_loaded = None      # reload from the store on the next refresh
             # Restore per-taxon notes (v2+)
             for taxid, note in (data.get("taxon_notes") or {}).items():
                 self._settings.setValue(f"taxonNotes/{db_hash}/{taxid}", note)
@@ -9675,7 +10186,7 @@ class FilletMainWindow(QMainWindow):
         self._legend_panel.update_legend(effective, sample_types)
         if self._tree_data is not None:
             selected = self._sample_filter.selected_samples()
-            support = self._support_combo.currentData()
+            support = self._support_key
             self._tree_widget.load_tree(
                 self._tree_data, self._samples,
                 selected_samples=selected,
@@ -9695,6 +10206,75 @@ class FilletMainWindow(QMainWindow):
             lp.set_badge_counts(self._tree_widget.badge_state_counts() if self._tree_data is not None else None)
         except Exception:
             _gui_log.exception("legend badge counts failed")
+        self._refresh_node_size_legend()            # the node-size key follows the loaded file's read counts
+
+    # ── Legend: node-size key + scale slider + scaling mode (settings tree/node_size/scale, tree/node_size/mode) ──
+    def _init_node_size_legend(self) -> None:
+        lp, tw = self._legend_panel, self._tree_widget
+        self._size_legend_timer = QTimer(self)
+        self._size_legend_timer.setSingleShot(True)
+        self._size_legend_timer.setInterval(120)
+        self._size_legend_timer.timeout.connect(self._refresh_node_size_legend)
+        lp.size_scale_changed.connect(self._on_legend_node_scale)
+        lp.size_mode_changed.connect(self._on_legend_node_mode)
+        tw.node_size_changed.connect(self._on_tree_node_size_changed)
+        tw.zoom_changed.connect(self._size_legend_timer.start)
+        tw.node_range_changed.connect(self._size_legend_timer.start)
+
+    def _on_legend_node_scale(self, factor: float) -> None:
+        self._tree_widget.set_node_size_scale(factor)
+
+    def _on_legend_node_mode(self, mode: str) -> None:
+        idx = self._scale_combo.findData(mode)      # the Display panel's "Node scale" combo stays in step
+        if idx >= 0 and idx != self._scale_combo.currentIndex():
+            self._scale_combo.setCurrentIndex(idx)
+        self._tree_widget.set_scale_mode(mode)
+
+    def _on_tree_node_size_changed(self) -> None:
+        tw = self._tree_widget
+        try:
+            self._settings.setValue("tree/node_size/scale", float(tw.node_size_scale()))
+            self._settings.setValue("tree/node_size/mode", str(tw.scale_mode()))
+        except Exception:
+            _gui_log.exception("saving node-size settings failed")
+        idx = self._scale_combo.findData(tw.scale_mode())
+        if idx >= 0 and idx != self._scale_combo.currentIndex():
+            self._scale_combo.blockSignals(True)
+            self._scale_combo.setCurrentIndex(idx)
+            self._scale_combo.blockSignals(False)
+        self._refresh_node_size_legend()
+
+    def _refresh_node_size_legend(self) -> None:
+        lp, tw = getattr(self, "_legend_panel", None), getattr(self, "_tree_widget", None)
+        if lp is None or tw is None:
+            return
+        try:
+            lp.set_node_size_controls(tw.node_size_scale(), tw.scale_mode())
+            lp.set_node_size_samples(tw.node_size_legend_samples() if self._tree_data is not None else [],
+                                     tw.view_zoom())
+        except Exception:
+            _gui_log.exception("node-size legend failed")
+
+    def _load_node_size_settings(self) -> None:
+        """Restore tree/node_size/{scale,mode}; unset or garbled values keep today's sizes (scale 1.0, the Display
+        panel's own Node scale mode, 'sqrt' by default)."""
+        from .tree_graphics import clamp_node_size_scale, clean_node_size_mode, NODE_SIZE_MODES
+        s = self._settings
+        try:
+            scale = clamp_node_size_scale(s.value("tree/node_size/scale", 1.0))
+        except Exception:
+            scale = 1.0
+        raw = str(s.value("tree/node_size/mode", "") or "").strip().lower()
+        mode = raw if raw in dict(NODE_SIZE_MODES) else str(self._scale_combo.currentData() or "sqrt")
+        mode = clean_node_size_mode(mode)
+        idx = self._scale_combo.findData(mode)
+        if idx >= 0:
+            self._scale_combo.blockSignals(True)
+            self._scale_combo.setCurrentIndex(idx)
+            self._scale_combo.blockSignals(False)
+        self._tree_widget.set_scale_mode(mode)
+        self._tree_widget.set_node_size_scale(scale)
+        self._refresh_node_size_legend()
 
     # ── Tree image export ───────────────────────────────────────────────────────
 
@@ -9877,11 +10457,15 @@ class FilletMainWindow(QMainWindow):
                 item.setEnabled(has_sim)
             combo.setItemData(
                 idx,
-                "" if has_sim else
+                (SIM_TIP_PIE if key == "simulation" else SIM_TIP_FLAT) if has_sim else
                 "No simulation ground-truth data in this file — grading requires "
                 "a --simulation run or `fillet score-simulation`.",
                 Qt.ToolTipRole,
             )
+        _apply_colour_mode_fallback(self, combo)
+        if hasattr(getattr(self, "_legend_panel", None), "set_colour_modes") and hasattr(self, "_legend_colour_items"):
+            self._legend_panel.set_colour_modes(self._legend_colour_items())   # keep the Legend selector's enabled state in step
+            self._legend_panel.set_color_mode(combo.currentData())
         # Legacy-basis notice in the legend: simulation data present but no
         # called-here tallies derivable (older file without per-read grading).
         legend = getattr(self, "_legend_panel", None)
@@ -9928,8 +10512,32 @@ class FilletMainWindow(QMainWindow):
         win.raise_()
         win.activateWindow()
 
+    def _legend_colour_items(self) -> list:
+        """[(label, key, enabled, tooltip)] copied from the Display dialog's Color by options (single source of truth)."""
+        combo = self._color_by_combo
+        model = combo.model()
+        out = []
+        for i in range(combo.count()):
+            it = model.item(i) if hasattr(model, "item") else None
+            out.append((combo.itemText(i), combo.itemData(i), it.isEnabled() if it is not None else True,
+                        combo.itemData(i, Qt.ToolTipRole) or ""))
+        return out
+
+    def _init_legend_colour_by(self) -> None:
+        """Wire the Legend's "Colour tree by" selector to the Display dialog's Color by combo (both directions)."""
+        self._legend_panel.set_colour_modes(self._legend_colour_items())
+        self._legend_panel.set_color_mode(self._color_by_combo.currentData())
+        self._legend_panel.colour_mode_requested.connect(self._on_legend_colour_requested)
+
+    def _on_legend_colour_requested(self, key: str) -> None:
+        idx = self._color_by_combo.findData(key)
+        if idx >= 0 and idx != self._color_by_combo.currentIndex():
+            self._color_by_combo.setCurrentIndex(idx)    # fires _on_color_by_changed, which updates tree + legend
+
     def _on_color_by_changed(self, _index: int = 0) -> None:
         mode = self._color_by_combo.currentData()
+        if not getattr(self, "_color_fallback_applying", False):
+            self._color_fallback_from = None     # a manual choice supersedes any remembered preference
         self._tree_widget.set_color_by(mode)
         self._legend_panel.set_color_mode(mode)
 
@@ -10041,54 +10649,52 @@ class FilletMainWindow(QMainWindow):
         self._cmp_a_combo.blockSignals(False)
         self._cmp_b_combo.blockSignals(False)
 
-    # Preset keys: the W3 rename (2026-11-25) calls the first preset "Well-supported (evidence tiers
-    # 1-2)"; the old key "authenticated" (and its old menu text) keeps working through this alias map.
+    # Preset keys.  The tier presets come from evidence_filter.EVIDENCE_PRESETS (t1, t1_t2, t1_t3, t1_t3_reads10, reads10,
+    # reads100); the old "Well-supported" / "authenticated" preset no longer exists.
     _PRESET_KEYS = {
-        "well_supported": "_preset_authenticated",
-        "authenticated": "_preset_authenticated",          # legacy key
-        "authenticated taxa": "_preset_authenticated",     # legacy menu text
-        "well-supported (evidence tiers 1–2)": "_preset_authenticated",   # menu text of 2026-11-25..26
         "damaged": "_preset_damaged",
         "flagged": "_preset_flagged",
         "reset": "_preset_reset",
     }
 
     def apply_preset(self, key: str) -> bool:
-        """Apply a filter preset by key (old and new names accepted); False when the key is unknown."""
-        meth = self._PRESET_KEYS.get(str(key or "").strip().lower().replace("-", "_"))
-        if meth is None:
-            meth = self._PRESET_KEYS.get(str(key or "").strip().lower())
+        """Apply a filter preset by key (tier presets, damaged, flagged, reset); False when the key is unknown."""
+        from .evidence_filter import preset_spec
+        k = str(key or "").strip().lower().replace("-", "_")
+        if preset_spec(k) is not None:
+            self._preset_evidence(k)
+            return True
+        meth = self._PRESET_KEYS.get(k)
         if meth is None:
             return False
         getattr(self, meth)()
         return True
 
-    def _preset_authenticated(self) -> None:
-        """Well-supported preset: reads>=10, damage>=0.05, Min. support = Confident (numbers, not the evidence tier)."""
-        # _support_combo's real item order (see its addItem() calls): 0=All,
-        # 1=minimal (>=3 reads), 2=low (>=10 reads), 3=Moderate, 4=Confident,
-        # 5=High, 6=Flagged -- index 1 is "minimal", the WEAKEST real filter,
-        # not "Confident" as this preset's own comment claimed. A preset
-        # literally named "Authenticated taxa" was removing the authenticity
-        # gate it claims to apply.
-        self._support_combo.setCurrentIndex(4)   # Confident
-        self._min_reads_spin.setValue(10)
-        self._min_damage_spin.setValue(0.05)
-        self._status_label.setText("Preset: Well-supported (reads≥10, damage≥0.05, confident support)")
+    def _preset_evidence(self, key: str) -> None:
+        """Tier preset: minimum evidence tier T<n> (+ optional minimum direct reads) from the six-tier scheme.  Other filters
+        (support level, Min reads, Min damage) are cleared so the preset means exactly what its name says."""
+        from .evidence_filter import preset_label, preset_spec
+        spec = preset_spec(key)
+        if spec is None:
+            return
+        self._set_support_key("all")
+        self._min_reads_spin.setValue(0)
+        self._min_damage_spin.setValue(0.0)
+        self._set_evidence_filter(max_tier=spec[0], min_reads=spec[1], basis="direct")
+        self._status_label.setText("Preset: " + preset_label(key))
 
     def _preset_damaged(self) -> None:
         """Show only taxa with mean damage ≥0.10."""
         self._min_damage_spin.setValue(0.10)
         self._min_reads_spin.setValue(0)
-        self._support_combo.setCurrentIndex(0)   # All
+        self._set_support_key("all")
+        self._set_evidence_filter(max_tier=6, min_reads=0)
         self._status_label.setText("Preset: Damaged (damage≥0.10)")
 
     def _preset_flagged(self) -> None:
         """Show only taxa that have at least one quality flag."""
-        # See _preset_authenticated()'s comment for the real combo order --
-        # index 3 is "Moderate", nearly disjoint from the real "Flagged"
-        # entry at index 6.
-        self._support_combo.setCurrentIndex(6)   # Flagged
+        self._set_evidence_filter(max_tier=6, min_reads=0)
+        self._set_support_key("flagged")
         self._min_reads_spin.setValue(0)
         self._min_damage_spin.setValue(0.0)
         self._status_label.setText("Preset: Flagged taxa only")
@@ -10096,7 +10702,8 @@ class FilletMainWindow(QMainWindow):
     def _preset_reset(self) -> None:
         """Reset all filters to show-all defaults."""
         self._rank_combo.setCurrentText("family")
-        self._support_combo.setCurrentIndex(0)   # All
+        self._set_support_key("all")
+        self._set_evidence_filter(max_tier=6, min_reads=0)
         self._min_reads_spin.setValue(0)
         self._min_damage_spin.setValue(0.0)
         self._search_box.clear()
@@ -10170,7 +10777,7 @@ class FilletMainWindow(QMainWindow):
                 "Evidence heatmap written: " + ", ".join(os.path.basename(p) for p in paths.values()), 8000)
 
         try:
-            self._analysis_panel.export_evidence_heatmap_async(path, done)
+            self._analysis_panel.export_evidence_heatmap_async(path, done, user_t6=self._current_user_t6())
         except Exception as exc:
             done(None, str(exc))
 
@@ -10438,10 +11045,27 @@ class FilletMainWindow(QMainWindow):
                 ids.append(tid)
         self._tree_widget.set_multi_selection(ids)
 
-    def _sel_authentic(self) -> None:
-        ids = [tid for tid, nd in self._node_map.items()
-               if int((nd.get("metrics") or {}).get("authenticity_tier") or 99) <= 2]
+    def _sel_evidence(self, key: str) -> None:
+        """Select taxa that pass a tier preset (effective tier, so your own T6 marks count as T6; direct reads for the
+        read-count part).  A taxon with no tier is not selected by a tier preset."""
+        from .evidence_filter import node_passes_evidence, preset_label, preset_spec
+        spec = preset_spec(key)
+        if spec is None:
+            return
+        ids = []
+        for tid, nd in self._node_map.items():
+            if nd.get("is_virtual_node"):
+                continue
+            m = nd.get("metrics") or {}
+            tier = m.get("authenticity_tier")
+            if spec[0] < 6 and tier is None:
+                continue
+            direct = int(m.get("direct_hard_reads") or 0)
+            cum = int(m.get("hard_reads") or 0)
+            if cum > 0 and node_passes_evidence(tier, direct if (direct or nd.get("children")) else cum, cum, spec[0], spec[1], "direct"):
+                ids.append(tid)
         self._tree_widget.set_multi_selection(ids)
+        self._status_label.setText(f"Selected {len(ids)} taxa: {preset_label(key)}")
 
     def _sel_damaged(self) -> None:
         ids = []
@@ -10576,11 +11200,15 @@ class FilletMainWindow(QMainWindow):
             self._rank_combo.blockSignals(True)
             self._rank_combo.setCurrentText(rank)
             self._rank_combo.blockSignals(False)
-        idx = s.value("toolbar/supportFilter", 4, type=int)  # default: Confident
-        if 0 <= idx < self._support_combo.count():
-            self._support_combo.blockSignals(True)
-            self._support_combo.setCurrentIndex(idx)
-            self._support_combo.blockSignals(False)
+        # Evidence filter (replaces the old Min. support combo; its saved toolbar/supportFilter value is ignored).
+        # Applied to the views later, when a file is loaded (the tree and list read self._evidence_state).
+        from .evidence_filter import clean_basis, clean_max_tier, clean_min_reads
+        self._evidence_state = (clean_max_tier(s.value("filter/evidenceMaxTier", 6)),
+                                clean_min_reads(s.value("filter/minReads", 0)),
+                                clean_basis(s.value("filter/minReadsBasis", "direct")))
+        self._tier_strip.set_max_tier(self._evidence_state[0])
+        self._evidence_window.set_state(*self._evidence_state)
+        self._set_evidence_filter(persist=False)
         # Scale/layout/node/norm/color/label/count: find by data value, fallback to index 0
         for combo, key, default in [
             (self._scale_combo,        "defaults/scaleMode",    "sqrt"),
@@ -10598,6 +11226,8 @@ class FilletMainWindow(QMainWindow):
                 combo.blockSignals(True)
                 combo.setCurrentIndex(idx2)
                 combo.blockSignals(False)
+        if hasattr(self, "_legend_panel"):
+            self._legend_panel.set_color_mode(self._color_by_combo.currentData())   # Legend selector shows the restored mode
         self._min_reads_spin.blockSignals(True)
         self._min_reads_spin.setValue(s.value("defaults/minReads", 0, type=int))
         self._min_reads_spin.blockSignals(False)
@@ -10628,19 +11258,25 @@ class FilletMainWindow(QMainWindow):
                 s.value("tree/label_visibility", "direct_major")
             )
         self._load_badge_settings()
+        self._load_node_size_settings()
+        self._color_fallback_from = None
+        if getattr(self, "_db", None) is not None:
+            # A file is open: re-check the restored mode against its data (grey-tree guard).
+            self._update_simulation_color_mode_gate()
 
     def _save_toolbar_settings(self) -> None:
         """Persist current toolbar state so it survives across sessions."""
         s = self._settings
         s.setValue("toolbar/rankFilter", self._rank_combo.currentText())
-        s.setValue("toolbar/supportFilter", self._support_combo.currentIndex())
         # Also update defaults/* keys so Settings dialog stays in sync
         s.setValue("defaults/rankFilter", self._rank_combo.currentText())
         s.setValue("defaults/scaleMode", self._scale_combo.currentData())
         s.setValue("defaults/layoutMode", self._layout_combo.currentData())
         s.setValue("defaults/nodeDisplay", self._node_display_combo.currentData())
         s.setValue("defaults/normMode", self._norm_combo.currentData())
-        s.setValue("defaults/colorBy", self._color_by_combo.currentData())
+        # While the open file lacks data for the saved mode (temporary tier fallback), keep the saved preference.
+        pref = getattr(self, "_color_fallback_from", None)
+        s.setValue("defaults/colorBy", pref if pref else self._color_by_combo.currentData())
         s.setValue("defaults/labelMode", self._label_mode_combo.currentData())
         s.setValue("tree/count_display", self._count_combo.currentData())
         s.setValue("tree/label_visibility", self._label_filter_combo.currentData())
@@ -10952,7 +11588,8 @@ class FilletMainWindow(QMainWindow):
             w = csv.writer(fh)
             w.writerow(["taxid", "name", "rank", "hard_reads", "weighted_reads",
                          "mean_posterior", "blank_fraction", "mean_damage_score", "flags",
-                         "RELIC C", "RELIC A", "A basis", "RELIC C·A", "Eco context"])
+                         "RELIC C", "RELIC A", "A basis", "RELIC C·A", "Eco context",
+                         "evidence_tier_effective", "evidence_tier_computed", "tier_user_set"])
             from ..authenticity_spokes import spoke_panel as _spoke_panel
             _sctx = getattr(self, "_spoke_ctx", None)
             for n in rows:
@@ -10966,6 +11603,9 @@ class FilletMainWindow(QMainWindow):
                            _pn.eco_text]
                 except Exception:
                     _ca = ["", "", "", "", ""]
+                from .. import user_tier as _ut
+                _eff, _comp, _usr = _ut.tier_info(m)
+                _ca += [("" if _eff is None else _eff), ("" if _comp is None else _comp), "yes" if _usr else ""]
                 w.writerow([
                     n.get("taxid"), n.get("name"), n.get("rank"),
                     int(m.get("hard_reads") or 0),
@@ -11105,7 +11745,9 @@ class FilletMainWindow(QMainWindow):
             # directly so this can't drift out of sync again.
             if tier in _AUTH_TIER_COLORS:
                 from ..tier_symbols import svg_symbol as _tier_svg   # painted symbol (black outline + tier fill)
-                tier_td = f'<td style="color:{_legible(_AUTH_TIER_COLORS[tier].name())};">{_tier_svg(tier, 14)} T{tier}</td>'
+                from .. import user_tier as _ut
+                _utxt = f" ({_ut.user_tier_text(m)})" if _ut.is_user_set(m) else ""
+                tier_td = f'<td style="color:{_legible(_AUTH_TIER_COLORS[tier].name())};">{_tier_svg(tier, 14)} T{tier}{_utxt}</td>'
             else:
                 tier_td = "<td></td>"
             flag_td = f'<td style="color:{_legible("#e08028")};">{flags}</td>' if flags else "<td></td>"
@@ -11359,13 +12001,22 @@ tr:hover{{background:{_css['panel']}}}
     def reset_dock_layout(self) -> None:
         """View > Reset side-dock widths: re-apply the compact defaults now."""
         self.apply_default_dock_widths()
-        QTimer.singleShot(0, self.apply_default_dock_widths)
+        _after(self, 0, self.apply_default_dock_widths)
 
     def _restore_geometry(self) -> None:
         geom = self._settings.value("mainWindow/geometry")
         state = self._settings.value("mainWindow/state")
+        self._geometry_restored = False
         if geom:
-            self.restoreGeometry(geom)
+            try:
+                self._geometry_restored = bool(self.restoreGeometry(geom))
+            except Exception:
+                self._geometry_restored = False
+        try:        # centre on the screen being loaded onto; a restored window moves only when entirely off every screen
+            from .placement import place_on_first_show
+            place_on_first_show(self, self._geometry_restored)
+        except Exception:
+            pass
         if state:
             # version=3 matches two-toolbar no-break layout; older states are ignored
             self.restoreState(state, 3)
@@ -11376,7 +12027,7 @@ tr:hover{{background:{_css['panel']}}}
         if _lv != self.DOCK_LAYOUT_VERSION or not state:
             self._settings.setValue(self.DOCK_LAYOUT_KEY, self.DOCK_LAYOUT_VERSION)
             self.apply_default_dock_widths()
-            QTimer.singleShot(0, self.apply_default_dock_widths)
+            _after(self, 0, self.apply_default_dock_widths)
         # Taxon Details always starts open regardless of how the last session left
         # it — restoreState can silently hide it, and it's important enough that
         # a stale "closed" preference shouldn't persist across launches.
@@ -11412,6 +12063,13 @@ tr:hover{{background:{_css['panel']}}}
         self._settings.setValue("mainWindow/state", self.saveState(3))
         self._save_toolbar_settings()
         self.log_window.force_close()
+        # No timer may fire (and queue work for a half-destroyed window) between here and the end-of-session teardown
+        # (teardown.shutdown_gui, called by app.main() once the event loop returns).
+        try:
+            for _t in self.findChildren(QTimer):
+                _t.stop()
+        except RuntimeError:
+            pass
         # ViewerDB.close() removes its zip-extracted temp file (see its own
         # docstring); ViewerDB.__del__ falls back to the same close(), but a
         # QMainWindow holding a ViewerDB via Qt-parented signal connections is

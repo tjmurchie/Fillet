@@ -379,6 +379,192 @@ def evaluate_c6(m: Mapping[str, Any], ctx: "S.SpokeContext", st: Mapping[str, fl
             "lines": dict(zip(C6_LINE_NAMES, states)), "damage_state": d_state, "cap_applied": bool(cap_note)}
 
 
+# --------------------------------------------------------------------------------------------------------------------
+# T1 guard (W210, 2026-12-01): a tier-assignment-only cap. A species-rank row that would be T1 is capped at T2 when
+#   R02  its ecological-plausibility category is exactly "genus_only_neutral" (the regional / fossil table holds the
+#        genus but no species-level record), or
+#   R06b a same-family sister row of the SAME sample has >= c6_t1_guard_sister_ratio x the row's direct reads AND the
+#        row's median fragment is >= c6_t1_guard_frag_diff_nt shorter than that sister's (the nearest-relative
+#        substitution / damage-mimicry signature: the reads of a rare relative are short, those of the abundant sister
+#        are not).
+# Offline rule U7 of the W180 FP R&D (variants/W180_FP_RND/scripts/s03_counterfactuals.py); thresholds were chosen on the
+# same benchmark rows (in-sample). It NEVER changes read assignments or any classification output: only
+# authenticity_tier / badge / pch and the recorded reason (TaxonSummary.tier_guard_reason). Default ON, switch off with
+# [authenticity] c6_t1_guard = false.
+# --------------------------------------------------------------------------------------------------------------------
+T1_GUARD_DEFAULTS: Dict[str, Any] = {
+    "c6_t1_guard": True,
+    "c6_t1_guard_r02": True,
+    "c6_t1_guard_sister_ratio": 20.0,
+    "c6_t1_guard_frag_diff_nt": 7.0,
+}
+#: [authenticity] keys of the guard that are pipeline_params-recorded
+T1_GUARD_KEYS: Tuple[str, ...] = tuple(T1_GUARD_DEFAULTS)
+#: ranks a sister row may have (as in the W180 analysis: the "low ranks")
+_GUARD_SISTER_RANKS = frozenset({"species", "genus", "subspecies", "strain", "subgenus", "species group"})
+#: ranks the guard applies to (a species-level call and below)
+_GUARD_ROW_RANKS = frozenset({"species", "subspecies", "strain"})
+
+
+def _as_bool(v: Any, default: bool) -> bool:
+    if isinstance(v, bool):
+        return v
+    if v is None:
+        return default
+    if isinstance(v, (int, float)):
+        return bool(v)
+    s = str(v).strip().lower()
+    if s in ("1", "true", "yes", "on"):
+        return True
+    if s in ("0", "false", "no", "off", ""):
+        return False
+    return default
+
+
+def t1_guard_settings(config: Optional[Mapping[str, Any]]) -> Dict[str, Any]:
+    """Effective T1-guard settings ([authenticity] over the code defaults; default ON)."""
+    a = (config or {}).get("authenticity") or {}
+    out: Dict[str, Any] = {}
+    for k, d in T1_GUARD_DEFAULTS.items():
+        v = a.get(k, d)
+        if isinstance(d, bool):
+            out[k] = _as_bool(v, d)
+        else:
+            try:
+                out[k] = float(v)
+            except (TypeError, ValueError):
+                out[k] = d
+    return out
+
+
+def _pos_num(v: Any) -> Optional[float]:
+    """A strictly positive finite number, else None (0.0 is the dataclass default = 'not recorded')."""
+    try:
+        x = float(v)
+    except (TypeError, ValueError):
+        return None
+    return x if (math.isfinite(x) and x > 0) else None
+
+
+def _row_get(r: Any, key: str, default: Any = None) -> Any:
+    return r.get(key, default) if isinstance(r, Mapping) else getattr(r, key, default)
+
+
+def t1_guard_reason(m: Mapping[str, Any], sister: Optional[Tuple[float, str, Optional[float]]],
+                    settings: Mapping[str, Any]) -> str:
+    """Pure function. The T1-guard reason ('' = the guard does not fire) for one taxon-summary mapping that is at tier 1.
+    ``sister`` = (sister direct reads / this row's direct reads, sister name, sister median fragment length) for the
+    most abundant non-nested same-family low-rank sister of the same sample, or None when there is none (or no taxonomy).
+    Only a species-level row (species, subspecies, strain) is ever capped. Missing data never fires the guard: R02 needs the
+    category to be exactly 'genus_only_neutral' (so a run without plausibility, '' / not checked, is never capped) and R06b
+    needs both median fragment lengths recorded (> 0) and a sister."""
+    if not settings.get("c6_t1_guard", True):
+        return ""
+    rank = str(m.get("unranked_effective_rank") or m.get("rank") or "").strip().lower()
+    if rank not in _GUARD_ROW_RANKS:
+        return ""
+    name = str(m.get("name") or "this taxon")
+    if settings.get("c6_t1_guard_r02", True) and str(m.get("plausibility_category") or "").strip().lower() == "genus_only_neutral":
+        return (f"no species-level regional or fossil record for {name} (only genus-level evidence), "
+                "so a nearest-relative substitution cannot be ruled out")
+    if sister is not None and float(settings.get("c6_t1_guard_sister_ratio", 20.0)) > 0:
+        ratio, sname, smfl = sister
+        mfl = _pos_num(m.get("median_frag_len"))
+        smfl = _pos_num(smfl)
+        if (mfl is not None and smfl is not None and ratio >= float(settings.get("c6_t1_guard_sister_ratio", 20.0))
+                and (smfl - mfl) >= float(settings.get("c6_t1_guard_frag_diff_nt", 7.0))):
+            return (f"the same-family sister {sname} has {ratio:.0f}x the reads and longer fragments (median {smfl:.0f} vs "
+                    f"{mfl:.0f} nt): possible nearest-relative substitution")
+    return ""
+
+
+def t1_guard_sisters(rows: List[Any], taxonomy: Any, candidates: Optional[set] = None) -> Dict[Tuple[str, str], Tuple[float, str, Optional[float]]]:
+    """For each (sample_id, taxid) in ``candidates`` (default: every low-rank row with direct reads) find the most abundant
+    non-nested same-family sister among the SAME sample's low-rank rows (any tier): {(sample, taxid): (ratio, name, median
+    fragment)}. ``ratio`` = sister direct reads / the row's direct reads; the family is the taxonomy ancestor of rank 'family'
+    exactly. Rows without a family, without direct reads, or when ``taxonomy`` is None produce no entry."""
+    out: Dict[Tuple[str, str], Tuple[float, str, Optional[float]]] = {}
+    if taxonomy is None:
+        return out
+    by_fam: Dict[Tuple[str, str], List[Tuple[Any, str, float, set]]] = {}
+    fam_cache: Dict[str, str] = {}
+    lin_cache: Dict[str, set] = {}
+
+    def lineage_set(tid: str) -> set:
+        if tid not in lin_cache:
+            try:
+                lin_cache[tid] = set(taxonomy.lineage(tid))
+            except Exception:
+                lin_cache[tid] = set()
+        return lin_cache[tid]
+
+    def family_of(tid: str) -> str:
+        if tid not in fam_cache:
+            try:
+                fam_cache[tid] = str(taxonomy.ranked_ancestor(tid, ("family",)) or "")
+            except Exception:
+                fam_cache[tid] = ""
+        return fam_cache[tid]
+
+    for r in rows:
+        if _row_get(r, "is_negative_control", False) in (True, "True", "true", 1):
+            continue
+        if str(_row_get(r, "rank", "")).strip().lower() not in _GUARD_SISTER_RANKS:
+            continue
+        direct = _pos_num(_row_get(r, "direct_hard_reads"))
+        if direct is None:
+            continue
+        tid = str(_row_get(r, "taxid"))
+        fam = family_of(tid)
+        if not fam:
+            continue
+        by_fam.setdefault((str(_row_get(r, "sample_id")), fam), []).append((r, tid, direct, lineage_set(tid)))
+    for (sid, _fam), members in by_fam.items():
+        for r, tid, direct, lin in members:
+            if candidates is not None and (sid, tid) not in candidates:
+                continue
+            best = None
+            for o, otid, odirect, olin in members:
+                if otid == tid or otid in lin or tid in olin:
+                    continue  # itself or nested
+                if best is None or odirect > best[2]:
+                    best = (o, otid, odirect)
+            if best is not None:
+                mfl = _row_get(best[0], "median_frag_len")
+                out[(sid, tid)] = (best[2] / direct, str(_row_get(best[0], "name", best[1])), _pos_num(mfl))
+    return out
+
+
+def apply_t1_guard(rows: List[Any], config: Optional[Mapping[str, Any]], taxonomy: Any = None,
+                   skip_samples: Optional[set] = None) -> int:
+    """Cap guarded T1 species rows at T2 in place (authenticity_tier / badge / pch) and record the reason in
+    ``tier_guard_reason`` (every row gets the field; '' when the guard did not fire). Idempotent given freshly computed tiers.
+    Returns the number of rows capped. c6 scheme only (the caller checks)."""
+    st = t1_guard_settings(config)
+    for r in rows:
+        r.tier_guard_reason = ""
+    if not st["c6_t1_guard"]:
+        return 0
+    skip = skip_samples or set()
+    t1 = [r for r in rows if str(r.sample_id) not in skip and not getattr(r, "is_negative_control", False)
+          and int(getattr(r, "authenticity_tier", 0) or 0) == 1
+          and str(getattr(r, "rank", "")).strip().lower() in _GUARD_ROW_RANKS]
+    if not t1:
+        return 0
+    cands = {(str(r.sample_id), str(r.taxid)) for r in t1}
+    sisters = t1_guard_sisters(rows, taxonomy, cands) if st["c6_t1_guard_sister_ratio"] > 0 else {}
+    n = 0
+    for r in t1:
+        why = t1_guard_reason(r.__dict__, sisters.get((str(r.sample_id), str(r.taxid))), st)
+        if why:
+            r.authenticity_tier = 2
+            r.authenticity_badge = BADGES[2]
+            r.authenticity_tier_pch = PCH[2]
+            r.tier_guard_reason = why
+            n += 1
+    return n
+
+
 def apply_config_to_contexts(ctx_by_sample: Mapping[str, "S.SpokeContext"], config: Optional[Mapping[str, Any]]) -> None:
     """Record the run's Coverage-adjustment settings ([authenticity] keys, W91) on each SpokeContext so the displayed Coverage
     value (and so C) uses exactly the settings the tier used. In place; a ``None`` config leaves the contexts unchanged."""
@@ -413,10 +599,12 @@ def annotate_evidence_tiers(
     regional_provided: Any = None,
     alignment_mode: Any = None,
     ctx_by_sample: Optional[Mapping[str, "S.SpokeContext"]] = None,
+    taxonomy: Any = None,
 ) -> str:
     """Set authenticity_tier / badge / pch / n_support_lines and the tier_* fields of TaxonSummary
     rows in place for the configured scheme; return the scheme. Idempotent. The legacy tier is
-    left untouched (and stays in authenticity_tier_legacy). Display only."""
+    left untouched (and stays in authenticity_tier_legacy). Display only. ``taxonomy`` (optional) lets the c6 T1 guard find
+    same-family sisters (its R06b part); without it only the plausibility part (R02) can fire."""
     scheme = tier_scheme_from_config(config)
     rows = list(rows)
     if scheme == "legacy":
@@ -442,6 +630,10 @@ def annotate_evidence_tiers(
         r.tier_lines_met = res["met"]
         r.tier_lines_assessable = res["assessable"]
         r.tier_lines_detail = res["detail"]
+        r.tier_guard_reason = ""
+    if scheme == "c6":
+        # T1 guard (default on; tier assignment only): the taxonomy is needed only for its sister (R06b) part
+        apply_t1_guard([r for r in rows if str(r.sample_id) not in neg], config, taxonomy, skip_samples=neg)
     return scheme
 
 
@@ -458,6 +650,8 @@ def tier_params_for_record(config: Optional[Mapping[str, Any]]) -> Dict[str, str
         out[f"summary_{k}"] = str(v)
     s = (config or {}).get("summary") or {}
     out["summary_eco_support_min_tier"] = str(s.get("eco_support_min_tier", "") or "")
+    for k, v in t1_guard_settings(config).items():
+        out[f"authenticity_{k}"] = ("1" if v else "0") if isinstance(v, bool) else str(v)
     return out
 
 
@@ -476,6 +670,16 @@ def thresholds_from_params(params: Optional[Mapping[str, Any]]) -> Dict[str, Any
             out[k] = type(d)(float(p.get(f"authenticity_{k}", d)))
         except (TypeError, ValueError):
             out[k] = d
+    # W210: the T1 guard settings the run used; a file that recorded other settings but not the guard keys predates it: OFF
+    for k, d in T1_GUARD_DEFAULTS.items():
+        raw = p.get(f"authenticity_{k}")
+        if isinstance(d, bool):
+            out[k] = _as_bool(raw, False if (p and raw is None) else d)
+        else:
+            try:
+                out[k] = float(raw) if raw is not None else d
+            except (TypeError, ValueError):
+                out[k] = d
     # W41b (B6): the T0/T6 flag-rule numbers the run really used, so the flagged wording is not hard-coded
     for k, d in T0_SUMMARY_DEFAULTS.items():
         try:

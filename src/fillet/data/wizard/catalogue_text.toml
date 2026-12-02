@@ -1832,6 +1832,19 @@ status_note = "Do not use in production. Turning graduated suppression off remov
 risk = "Turning it off drops nearly all suppression below kingdom level and returns to a single flat penalty; on simulated data this raised false positives a lot."
 when_to_change = "Do not turn it off for analyses; it is kept only for comparison runs."
 
+[option."t1-guard"]
+level = "advanced"
+group = "authenticity"
+page = "advanced"
+stage = 5
+status = "provisional"
+label = "Tier 1 guard (command-line switch)"
+status_note = "Chosen after the fact on the simulated benchmark libraries (in-sample) and provisional until validated on further data."
+summary = "Switches the tier 1 guard off for one run; the same setting as the Tier 1 guard option on this page."
+why_default = "The guard is on by default; this flag only turns it off."
+risk = "Changes only the tier shown and exported (a tier 1 row stays tier 1 instead of being capped at tier 2). No read assignment, call or count changes."
+when_to_change = "Use it to reproduce unguarded tier numbers, for example the benchmark tables reported without the guard."
+
 [option."em-coherence-max-lca-level"]
 level = "advanced"
 group = "assignment-em"
@@ -2396,6 +2409,58 @@ summary = "Chooses how the evidence tier (the 1 to 6 badge on each taxon) is com
 why_default = "c6 numbers the tiers 1 (strongest) to 5 with 6 meaning flagged, mirrors the spoke values and makes tier 1 much stricter. c5 is the earlier 0 to 5 scheme."
 risk = "The tier is a display and output-selection number only: nothing in classification or gating reads it, so changing the scheme never changes which reads or taxa are called. Older files keep the scheme recorded in them."
 when_to_change = "Keep c6 unless you need to reproduce a c5 table."
+
+[option."config.authenticity.c6_t1_guard"]
+level = "common"
+group = "authenticity"
+page = "advanced"
+stage = 5
+status = "provisional"
+label = "Tier 1 guard"
+status_note = "Chosen after the fact on the simulated benchmark libraries (in-sample) and provisional until validated on further data."
+summary = "Caps a tier 1 species at tier 2 when its only regional evidence is genus-level, or a same-family sister has 20 times its reads and longer fragments."
+why_default = "On. In the simulated benchmark it capped all three tier 1 false positives and one true tier 1 taxon. It never fires without plausibility or fragment lengths."
+risk = "Changes only the tier shown, with the reason recorded ('capped at T2'). No read assignment or count changes."
+when_to_change = "Turn it off to reproduce unguarded tier numbers."
+
+[option."config.authenticity.c6_t1_guard_r02"]
+level = "expert"
+group = "authenticity"
+page = "advanced"
+stage = 5
+status = "provisional"
+label = "Tier 1 guard: genus-only regional record"
+status_note = "Chosen after the fact on the simulated benchmark libraries (in-sample) and provisional until validated on further data."
+summary = "Part of the tier 1 guard: caps a tier 1 species whose regional or fossil record exists only at genus level (plausibility category genus_only_neutral)."
+why_default = "true. It needs an actual genus_only_neutral category, so it cannot fire when plausibility was not run."
+risk = "Off removes this part of the guard only. Display and tier only."
+when_to_change = "Leave it unchanged unless you are testing the guard."
+
+[option."config.authenticity.c6_t1_guard_sister_ratio"]
+level = "expert"
+group = "authenticity"
+page = "advanced"
+stage = 5
+status = "provisional"
+label = "Tier 1 guard: sister read ratio"
+status_note = "Chosen after the fact on the simulated benchmark libraries (in-sample) and provisional until validated on further data."
+summary = "Part of the tier 1 guard: how many times more direct reads a same-family sister must have before the shorter-fragment test applies; 0 turns this part off."
+why_default = "20. Ratios of 10 and 50 were tried offline; see the validation notes."
+risk = "A lower value caps more tier 1 taxa. Display and tier only."
+when_to_change = "Leave it unchanged unless you are testing the guard."
+
+[option."config.authenticity.c6_t1_guard_frag_diff_nt"]
+level = "expert"
+group = "authenticity"
+page = "advanced"
+stage = 5
+status = "provisional"
+label = "Tier 1 guard: fragment length difference"
+status_note = "Chosen after the fact on the simulated benchmark libraries (in-sample) and provisional until validated on further data."
+summary = "Part of the tier 1 guard: how many nucleotides shorter the taxon's median fragment must be than the abundant sister's."
+why_default = "7 nt. Differences of 5 and 10 nt were tried offline; see the validation notes."
+risk = "A lower value caps more tier 1 taxa. Display and tier only."
+when_to_change = "Leave it unchanged unless you are testing the guard."
 
 [option."config.summary.composite_high_rank_min_lca_above_fraction"]
 level = "expert"
@@ -5163,4 +5228,39 @@ summary = "off, on or auto: whether to read the alignment (LAST) database into t
 why_default = "off. Pre-loading is only useful when the database sits on network storage and is not yet in memory."
 when_to_change = "Set it to auto on a shared server whose databases are on network storage."
 risk = "The extra reading uses bandwidth and memory while it runs. No result changes. The --prewarm-last-db flag overrides this key."
+
+[option."gbif-basis"]
+level = "advanced"
+group = "plausibility"
+page = "plausibility"
+stage = 5
+status = "validated-default"
+label = "GBIF record types"
+summary = "Which kinds of GBIF record count as evidence that a taxon lives near the site."
+why_default = "Human and machine observations (field sightings and camera or sound records) have the most reliable places and dates."
+risk = "Specimen records (museum, herbarium, zoo) often have imprecise or wrong places and old dates; they make a taxon look plausible where it was only ever collected, and they switch off the observation-only override of a palaeo verdict."
+when_to_change = "Only when your region has too few observations to be useful and you accept the extra noise from specimens."
+
+[option."site.gbif-basis"]
+level = "advanced"
+group = "site"
+page = "site"
+status = "validated-default"
+label = "GBIF record types"
+summary = "Which kinds of GBIF record count as evidence that a taxon lives near the site."
+why_default = "Human and machine observations (field sightings and camera or sound records) have the most reliable places and dates."
+risk = "Specimen records (museum, herbarium, zoo) often have imprecise or wrong places and old dates; they make a taxon look plausible where it was only ever collected."
+when_to_change = "Only when the region has too few observations and you accept the extra noise from specimens."
+
+[option."plausibility-region"]
+level = "advanced"
+group = "plausibility"
+page = "plausibility"
+stage = 5
+status = "validated-default"
+label = "Plausibility region file"
+summary = "A regions.json drawn on the wizard's Map step; its region replaces each sample's point plus radius as the GBIF search area."
+why_default = "No file: each sample is searched around its own coordinates."
+risk = "Every sample with coordinates then shares one search area, so a region much larger than the sites dilutes local evidence and a region that misses a site gives it no support."
+when_to_change = "Use it when the samples come from one area and you want to set that area yourself."
 

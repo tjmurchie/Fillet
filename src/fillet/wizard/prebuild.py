@@ -16,13 +16,18 @@ from typing import Any, Dict, List, Optional, Sequence
 JOBS_VERSION = 1
 
 
-def write_jobs(path: str, jobs: Sequence[Any]) -> str:
-    """Write *jobs* (``plausmodel.PrefetchJob`` items) as a JSON file the runner reads. Returns *path*."""
+def jobs_text(jobs: Sequence[Any]) -> str:
+    """The JSON text of *jobs* (``plausmodel.PrefetchJob`` items) that the runner reads."""
     data = {"version": JOBS_VERSION,
             "jobs": [{"label": j.label, "lat": j.lat, "lon": j.lon, "kwargs": j.kwargs} for j in jobs]}
+    return json.dumps(data, indent=1, default=str, sort_keys=True) + "\n"
+
+
+def write_jobs(path: str, jobs: Sequence[Any]) -> str:
+    """Write *jobs* (``plausmodel.PrefetchJob`` items) as a JSON file the runner reads. Returns *path*."""
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
     with open(path, "w", encoding="utf-8") as fh:
-        json.dump(data, fh, indent=1, default=str)
+        fh.write(jobs_text(jobs))
     return path
 
 
@@ -30,7 +35,19 @@ def runner_argv(jobs_path: str, python: Optional[str] = None) -> List[str]:
     return [python or sys.executable, "-m", "fillet.wizard.prebuild", jobs_path]
 
 
+_PLAIN = False          # --plain: readable lines for a launch script's log instead of progress events
+
+
 def _line(event: str, **fields: Any) -> None:
+    if _PLAIN:
+        if event == "sample":
+            text = "[plausibility pre-step] site %s of %s: %s%s" % (
+                fields.get("k"), fields.get("total"), fields.get("label"),
+                "" if fields.get("state") == "start" else " -> %s" % ("FAILED: %s" % fields.get("error") if fields.get("state") == "failed" else "ready"))
+            if fields.get("state") != "start":
+                sys.stderr.write(text + "\n")
+                sys.stderr.flush()
+        return
     from fillet.plausibility import PROGRESS_PREFIX
     payload: Dict[str, Any] = {"event": event, **fields}
     sys.stderr.write(PROGRESS_PREFIX + json.dumps(payload, default=str, sort_keys=True) + "\n")
@@ -38,14 +55,17 @@ def _line(event: str, **fields: Any) -> None:
 
 
 def main(argv: Optional[Sequence[str]] = None, builder: Any = None) -> int:
+    global _PLAIN
     args = list(sys.argv[1:] if argv is None else argv)
+    _PLAIN = "--plain" in args
+    args = [a for a in args if a != "--plain"]
     if len(args) != 1:
-        sys.stderr.write("usage: python -m fillet.wizard.prebuild jobs.json\n")
+        sys.stderr.write("usage: python -m fillet.wizard.prebuild [--plain] jobs.json\n")
         return 2
     with open(args[0], encoding="utf-8") as fh:
         jobs = json.load(fh).get("jobs", [])
     previous = os.environ.get("FILLET_PROGRESS_EVENTS")
-    os.environ["FILLET_PROGRESS_EVENTS"] = "1"
+    os.environ["FILLET_PROGRESS_EVENTS"] = "0" if _PLAIN else "1"
     try:
         return _run_jobs(jobs, builder)
     finally:                                              # an in-process call must not leave progress output on

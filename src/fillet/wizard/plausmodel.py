@@ -347,8 +347,14 @@ def evidence_settings(state: WizardState) -> Dict[str, Any]:
         plausible_taxon=list(opt("plausible-taxon", []) or []),
         captive_prone=not bool(opt("no-captive-prone", False)),
         captive_prone_path=_path_or_none(opt("captive-prone")),
+        gbif_basis=opt("gbif-basis", "HUMAN_OBSERVATION,MACHINE_OBSERVATION"),
     )
-    return cli._evidence_settings_from_args(args)
+    settings = cli._evidence_settings_from_args(args)
+    from . import mapmodel
+    region = mapmodel.region_in_use(state)                 # a region drawn on the Map step replaces point + radius
+    if region is not None:
+        settings["region"] = region.backend_dict()
+    return settings
 
 
 def prefetch_kwargs(site: Any, state: WizardState, *, cache_dir: Optional[str] = None) -> Dict[str, Any]:

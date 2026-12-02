@@ -527,12 +527,8 @@ class AlignmentViewerPanel(QWidget):
         self._aln_view.setFont(QFont("Consolas", 9))
         self._aln_view.setStyleSheet("background: #0d1117; color: #e6edf3;")
         self._aln_view.setPlaceholderText("Select a read to view its alignment.")
-        self._aln_view.setToolTip(
-            "LAST alignment detail for the selected read.\n"
-            "Each block shows: read sequence (top), reference sequence (bottom), "
-            "match line (middle), score, E-value, identity, and alignment length.\n"
-            "Multiple blocks = multiple alignment hits to different references."
-        )
+        from .explainer_widgets import set_short_tip
+        set_short_tip(self._aln_view, "aln_view")
         splitter.addWidget(self._aln_view)
 
         # (W56: the bottom "Fragment length" block -- histogram, min-length slider, cutoff-survival -- was

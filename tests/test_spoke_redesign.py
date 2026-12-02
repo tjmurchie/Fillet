@@ -857,9 +857,11 @@ class TestWedgeLengthEncodesValue:
         # W11 (2026-11-26): the evidence-tier fields and the W12 assembly-coverage fields are
         # appended after the display_* block (still additive, at the END); everything earlier
         # keeps its position, so the original assertions are shifted by those 8 trailing fields.
-        assert names[-8:] == ["tier_scheme", "tier_lines_met", "tier_lines_assessable", "tier_lines_detail",
-                              "authenticity_tier_legacy", "coarse_cov_ge1", "coarse_cov_ge3", "coarse_ref_len"]
-        names = names[:-8]
+        # W210 appends tier_guard_reason after them (T1 guard, display only): 9 trailing fields.
+        assert names[-9:] == ["tier_scheme", "tier_lines_met", "tier_lines_assessable", "tier_lines_detail",
+                              "authenticity_tier_legacy", "coarse_cov_ge1", "coarse_cov_ge3", "coarse_ref_len",
+                              "tier_guard_reason"]
+        names = names[:-9]
         assert names[-17:-7] == ["coarse_terms_available", "coarse_breadth_200", "coarse_expected_200",
                                  "coarse_max_gap_200", "coarse_n_reads", "terminus_ct_n", "terminus_ga_n",
                                  "interior_ct_rate", "interior_ga_rate", "mean_aligned_len"]
@@ -896,7 +898,7 @@ _ADDED = {"terminus_ct_n", "terminus_ga_n", "interior_ct_rate", "interior_ga_rat
           "display_relic_A_damage_state", "display_relic_CA", "display_eco_context",
           # W11: evidence-tier scheme fields and W12 assembly-coverage fields (additive, display only)
           "tier_scheme", "tier_lines_met", "tier_lines_assessable", "tier_lines_detail",
-          "authenticity_tier_legacy", "coarse_cov_ge1", "coarse_cov_ge3", "coarse_ref_len"}
+          "authenticity_tier_legacy", "coarse_cov_ge1", "coarse_cov_ge3", "coarse_ref_len", "tier_guard_reason"}
 # tier-scheme display fields that legitimately differ between the legacy and the c5 scheme
 _TIER_DISPLAY = {"authenticity_tier", "authenticity_badge", "authenticity_tier_pch", "n_support_lines"}
 
@@ -1018,7 +1020,7 @@ class TestGateInvariance:
                  "eco_checked", "display_relic_C", "display_relic_A", "display_relic_A_basis",
                  "display_relic_A_damage_state", "display_relic_CA", "display_eco_context",
                  "tier_scheme", "tier_lines_met", "tier_lines_assessable", "tier_lines_detail",
-                 "authenticity_tier_legacy", "coarse_cov_ge1", "coarse_cov_ge3", "coarse_ref_len"}
+                 "authenticity_tier_legacy", "coarse_cov_ge1", "coarse_cov_ge3", "coarse_ref_len", "tier_guard_reason"}
         old_fields ={f.name for f in dataclasses.fields(old.TaxonSummary)}
         new_fields = {f.name for f in dataclasses.fields(new.TaxonSummary)}
         assert new_fields - old_fields == added

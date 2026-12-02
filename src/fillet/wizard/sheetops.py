@@ -38,8 +38,10 @@ SAMPLE_TYPES = ("sample", "bone", "coprolite", "dental_calculus", "peat", "perma
                 "extraction_blank", "field_blank", "library_blank", "positive_ctrl")
 
 COLUMN_SETS = ("Essential", "Ecology", "Controls", "All")
+#: kept in step with ``columninfo.ESSENTIAL_COLUMNS`` (a test checks it). ``material_type`` was dropped from it: no
+#: analysis reads it, it only groups samples in the community panel.
 _ESSENTIAL = ("include", "library_id", "sample_id", "platform", "sequencing_type", "r1_path", "r2_path", "bam_path",
-              "udg_treatment", "sample_type", "is_control", "control_type", "material_type")
+              "udg_treatment", "sample_type", "is_control", "control_type")
 _ECOLOGY = ("library_id", "age_BP", "age_uncertainty", "latitude", "longitude", "country", "region", "site_name",
             "context", "eco_precision", "eco_radius_km", "eco_taxa")
 _CONTROLS = ("library_id", "is_control", "control_type", "sample_type", "batch_id", "merged_sample", "group", "notes")

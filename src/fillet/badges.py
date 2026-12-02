@@ -1,6 +1,6 @@
 """Node badges: ONE place that defines which badges a taxon carries, what they look like and how they are worded.
 
-Four badge FAMILIES (strip order = priority, left to right):
+Four badge FAMILIES (slot order = priority):
 
     tier     Evidence tier symbol (hexagon ... X), drawn by ``tier_symbols`` (always present on nodes with reads)
     review   YOUR review mark (right-click mark): rounded tag with a white vector mark
@@ -129,6 +129,55 @@ LEGEND: Dict[str, Tuple[str, str, List[Tuple[object, str]]]] = {
                 ("both", "Conflicted and deconvolved")]),
 }
 
+#: One- to three-sentence explanation of every non-tier badge entry, for the Legend tool-tips (wording follows the
+#: ``tree.badges`` explainer). The tier entries are explained from ``authenticity_spokes.TIER_SHORT`` (see ``tier_tip``).
+TIPS: Dict[Tuple[str, object], str] = {
+    ("review", "reviewed"): "Your own mark: you accepted this taxon. Set with a right-click on a node and stored "
+                            "in this file only; it never changes the classification.",
+    ("review", "uncertain"): "Your own mark: you want to look at this taxon again. Set with a right-click on a "
+                             "node; it never changes the classification.",
+    ("review", "rejected"): "Your own mark: you rejected this taxon as not real. It stays visible as a warning "
+                            "and never changes the classification.",
+    ("review", "contaminant"): "Your own mark: you judged this taxon to be contamination. It stays visible as a "
+                               "warning and never changes the classification.",
+    ("context", "regional"): "The taxon is on the regional species list for the site (GBIF or your regional "
+                             "table). It is one line of supporting context, to read alongside the other evidence.",
+    ("context", "fossil"): "A fossil or palaeo occurrence record supports the taxon here. Also drawn when the "
+                           "taxon is on the regional list as well.",
+    ("context", "flagged"): "A plausibility check doubted this taxon: ecologically implausible here, or an "
+                            "organelle gap. It points you to the Plausibility Audit and is not a verdict.",
+    ("caveat", "conflicted"): "At least half of this node's direct reads are conflicted: they match another "
+                              "clade about as well. Treat the call as tentative.",
+    ("caveat", "deconvolved"): "The node went through deconvolution, which separates reads from several "
+                               "sources into components.",
+    ("caveat", "both"): "Both caveats: at least half of the direct reads are conflicted and the node was "
+                        "deconvolved.",
+}
+
+#: Tool-tips of the four family headings in the Legend.
+FAMILY_TIPS: Dict[str, str] = {
+    "tier": "The evidence tier: a yes/no tally of the evidence lines the taxon meets. Not a probability.",
+    "review": "Marks you set yourself with a right-click. Stored per file.",
+    "context": "Where the taxon is known from: the regional species list, fossil records, or a plausibility doubt.",
+    "caveat": "Assignment quirks worth a look before trusting the call.",
+}
+
+
+def tier_tip(tier: int) -> str:
+    """Legend tool-tip of one evidence tier (wording from ``authenticity_spokes.TIER_SHORT``)."""
+    from . import authenticity_spokes as S
+    short = S.TIER_SHORT.get(int(tier), "")
+    return (f"Tier {tier}: {short}. The tier is a yes/no tally of evidence lines, not a probability "
+            f"or a verdict.") if short else ""
+
+
+def badge_tip(family: str, state) -> str:
+    """The Legend tool-tip of one badge entry ('' for an unknown entry)."""
+    if family == "tier":
+        return tier_tip(int(state))
+    return TIPS.get((family, state), "")
+
+
 #: States that need attention (kept visible in overview / "Warnings only").
 _ATTENTION = {("review", "rejected"), ("review", "contaminant"), ("context", "flagged"),
               ("caveat", "conflicted"), ("caveat", "deconvolved"), ("caveat", "both")}
@@ -148,6 +197,7 @@ class Badge:
     state: object            # tier int, or the state string of the family
     attention: bool = False  # shown in overview / "Warnings only"
     detail: str = ""         # one line for the hover card
+    user_set: bool = False   # tier badge only: the tier is your own T6 mark, not the computed one
 
     @property
     def key(self) -> Tuple[str, object]:
@@ -175,7 +225,12 @@ def node_badges(node, review_mark: str = "") -> List[Badge]:
         t = int(tier)
         t = 6 if t == 0 else t            # legacy 0 = flagged: same glyph and wording as tier 6
         if t in STATES["tier"]:
-            out.append(Badge("tier", t, attention=False, detail=state_label("tier", t)))
+            usr = bool(_g(node, "user_tier_set", False))
+            det = state_label("tier", t)
+            if usr:
+                comp = _g(node, "computed_tier", None)
+                det += f" - set by you (computed {'T' + str(int(comp)) if comp is not None else 'no tier'})"
+            out.append(Badge("tier", t, attention=usr, detail=det, user_set=usr))
     if review_mark in STATES["review"]:
         out.append(Badge("review", review_mark, attention=review_mark in ("rejected", "contaminant"),
                          detail=state_label("review", review_mark)))
@@ -245,6 +300,56 @@ def strip_width(n: int, size: float) -> float:
     return 0.0 if n <= 0 else n * size + (n - 1) * SLOT_GAP
 
 
+# ------------------------------------------------------------------------------------------------------ rim geometry
+#: Fixed angular slot of each family on the node rim, in degrees on the SCREEN (0 = east, positive = clockwise, y down).
+#: Clockwise in family order: tier upper right, review lower right, ecological context lower left, read caveats upper
+#: left. The four diagonals keep clear of the four label positions (above / below / right / left of the node).
+SLOT_ANGLES: Dict[str, float] = {"tier": -45.0, "review": 45.0, "context": 135.0, "caveat": 225.0}
+#: The tier symbol is painted 15% larger than the other badges (optical compensation, see ``paint_badge``).
+TIER_SCALE = 1.15
+#: A badge centre is never closer to the node centre than ``size/2 + MIN_CLEAR * r`` (tiny nodes: pushed outward).
+MIN_CLEAR = 0.5
+
+
+def badge_extent(family: str, size: float) -> float:
+    """Half the drawn width of a badge (px)."""
+    return size * (TIER_SCALE if family == "tier" else 1.0) / 2.0
+
+
+def rim_distance(r_px: float, size: float, n: int = 1) -> float:
+    """Distance (px) of the badge centres from the node centre. On the rim for a big node; for a tiny node the badges
+    are moved radially outward until they still touch the rim but never cover the node centre, and (when several are
+    shown) until neighbouring slots do not overlap."""
+    r = max(0.0, float(r_px))
+    d = max(r, size * TIER_SCALE / 2.0 + MIN_CLEAR * r)
+    if n >= 2:
+        d = max(d, (size * TIER_SCALE + SLOT_GAP) / math.sqrt(2.0))   # diagonal neighbours are 90 degrees apart
+    return d
+
+
+def rim_layout(families: Sequence[str], r_px: float, size: float, n: Optional[int] = None) -> List[Tuple[str, float, float]]:
+    """(family, cx, cy) for each family, in px relative to the node centre (y down). ``n`` = how many badges the node
+    carries in total (default ``len(families)``); it fixes the radial distance so positions do not jump when the set
+    of SHOWN badges changes (hover, zoom level of detail)."""
+    n = len(families) if n is None else n
+    d = rim_distance(r_px, size, n)
+    out = []
+    for fam in families:
+        a = math.radians(SLOT_ANGLES[fam])
+        out.append((fam, d * math.cos(a), d * math.sin(a)))
+    return out
+
+
+def rim_rects(families: Sequence[str], r_px: float, size: float, n: Optional[int] = None,
+              pad: float = 0.0) -> List[Tuple[str, float, float, float, float]]:
+    """(family, left, top, right, bottom) bounding box of each badge, px relative to the node centre."""
+    out = []
+    for fam, cx, cy in rim_layout(families, r_px, size, n):
+        h = badge_extent(fam, size) + pad
+        out.append((fam, cx - h, cy - h, cx + h, cy + h))
+    return out
+
+
 # ------------------------------------------------------------------------------------------------------ Qt painter
 def _pen(c, w):
     from qtpy.QtCore import Qt
@@ -255,8 +360,9 @@ def _pen(c, w):
     return p
 
 
-def paint_badge(p, family: str, state, cx: float, cy: float, size: float) -> None:
-    """Draw one badge centred at (cx, cy); ``size`` is the full width in device pixels."""
+def paint_badge(p, family: str, state, cx: float, cy: float, size: float, user_set: bool = False) -> None:
+    """Draw one badge centred at (cx, cy); ``size`` is the full width in device pixels.  ``user_set`` (tier badges only)
+    adds a small purple dot at the lower right: the tier is your own T6 mark, not the computed one."""
     from qtpy.QtCore import QPointF, QRectF, Qt
     from qtpy.QtGui import QBrush, QColor, QPainter, QPainterPath
 
@@ -268,6 +374,11 @@ def paint_badge(p, family: str, state, cx: float, cy: float, size: float) -> Non
     if family == "tier":
         # optical size compensation: inscribed polygons read ~15% smaller than the filled circle/tag badges
         tier_symbols.paint_tier_symbol(p, cx, cy, size * 1.15, int(state))
+        if user_set:
+            dr = max(1.8, size * 0.2)
+            p.setPen(_pen(WHITE, max(1.0, size / 14.0)))
+            p.setBrush(QBrush(QColor(REVIEW_COLORS["contaminant"])))
+            p.drawEllipse(QPointF(cx + r * 0.78, cy + r * 0.78), dr, dr)
     elif family == "review":
         col = QColor(REVIEW_COLORS[state])
         rect = QRectF(cx - r, cy - r, size, size)
@@ -381,7 +492,7 @@ def paint_strip(p, badges: Sequence[Badge], x: float, cy: float, size: float, ga
     """Draw a horizontal strip starting at x (left edge), vertically centred on cy. Returns the strip width."""
     cur = x
     for b in badges:
-        paint_badge(p, b.family, b.state, cur + size / 2.0, cy, size)
+        paint_badge(p, b.family, b.state, cur + size / 2.0, cy, size, user_set=b.user_set)
         cur += size + gap
     return max(0.0, cur - x - gap)
 

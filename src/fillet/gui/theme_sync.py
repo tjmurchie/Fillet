@@ -231,10 +231,20 @@ def refresh_explainers(widgets=None) -> int:
     if mod is None:
         return 0                       # never used in this process: nothing on screen to refresh
     n = 0
+    mw = sys.modules.get("fillet.gui.manual_window")        # W191: the Fillet Manual window follows the palette
+    if mw is not None and getattr(mw, "_WINDOW", None) is not None:
+        try:
+            mw._WINDOW.refresh_theme()
+            n += 1
+        except RuntimeError:
+            pass
     hub = mod.ExplainerHub._instance
     if hub is not None and hub._popup is not None:
-        hub._popup.refresh_theme()
-        n += 1
+        try:
+            hub._popup.refresh_theme()
+            n += 1
+        except RuntimeError:           # stale popup whose C++ object died with an earlier QApplication: forget it
+            hub._popup = None
     if widgets is None:
         from qtpy.QtWidgets import QApplication
         app = QApplication.instance()
@@ -291,6 +301,16 @@ def install_style_sync(app=None):
     from qtpy.QtCore import QObject, QEvent
     from qtpy.QtWidgets import QApplication, QWidget
     app = app or QApplication.instance()
+    if app is not None:
+        try:        # W191: application-wide tooltip popup + on-screen guard for dialog windows (both idempotent)
+            from .tooltip_manager import install_tooltip_manager
+            from .placement import install_window_guard
+            install_tooltip_manager(app)
+            install_window_guard(app)
+            from .manual_window import install_manual_hotkey
+            install_manual_hotkey(app)
+        except Exception:
+            pass
     if app is None or _FILTER is not None:
         return _FILTER
 

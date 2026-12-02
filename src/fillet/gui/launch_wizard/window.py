@@ -64,6 +64,7 @@ PAGE_SPECS = (
     (4, "databases", "Databases", "Choose the three databases Fillet uses: NCBI nt, NCBI taxonomy and the KrakenUniq screening database.",
      1, RUN_WORKFLOWS),
     (3, "samples", "Samples", "Tell Fillet which libraries to analyse and load their sample metadata.", 0, RUN_WORKFLOWS),
+    (14, "map", "Map", "Place the samples on a map and set the area the plausibility check covers.", 5, ("batch",)),
     (13, "fossil", "Fossil", "Optional: list the organisms you already know were at the site from the excavation.", 5, RUN_WORKFLOWS),
     (7, "plausibility", "Plausibility", "Weights taxa by how plausible they are for each site and age. On by default; nothing to build unless you "
      "want an offline regional table.", 5, RUN_WORKFLOWS),
@@ -90,6 +91,7 @@ SHORTCUTS_MARKDOWN = """## Keyboard shortcuts
 | Ctrl+K | Search every setting by name, flag or description |
 | Ctrl+F | Filter the settings on the Advanced page |
 | F1 | Help for the focused setting |
+| F11 | Full screen on / off (the window comes back as it was) |
 | Esc | Close a pop-up |
 
 Enter inside a text box never moves to the next step.
@@ -104,6 +106,7 @@ def _default_page(key: str, title: str, subtitle: str, stage: Any, workflows: An
         "welcome": (".page_welcome", "WelcomePage"),
         "mode": (".page_mode", "ModePage"),
         "samples": (".page_samples", "SamplesPage"),
+        "map": (".page_map", "MapPage"),
         "fossil": (".page_fossil", "FossilPage"),
         "databases": (".page_databases", "DatabasesPage"),
         "prepare_dbs": (".page_prepare_dbs", "PrepareDbsPage"),
@@ -730,6 +733,7 @@ class FilletLaunchWizard(DraftMixin, QWizard):
         menu.addAction(style.escape_amp("Manual overview"), lambda: self.show_help_topic("overview"))
         menu.addAction(style.escape_amp("Glossary"), lambda: self.show_help_topic("glossary"))
         menu.addAction(style.escape_amp("Keyboard shortcuts"), self.show_shortcuts)
+        menu.addAction(style.escape_amp("Full screen (F11)"), self.toggle_full_screen)
         menu.addSeparator()
         menu.addAction(style.escape_amp("Copy diagnostics"), self.copy_diagnostics)
         menu.addAction(style.escape_amp("Open log folder"), self.open_log_folder)
@@ -768,6 +772,23 @@ class FilletLaunchWizard(DraftMixin, QWizard):
         add("F1", self.show_help_for_focus)
         add("Ctrl+F", self.focus_page_filter)
         add("Ctrl+K", self.focus_search)
+        add("F11", self.toggle_full_screen)
+
+    # ------------------------------------------------------------------ full screen
+
+    _normal_geometry: Any = None
+
+    def toggle_full_screen(self) -> bool:
+        """F11 / the Full screen buttons: switch the wizard between full screen and its normal window, restoring the
+        window geometry it had. Returns True when the window is full screen afterwards."""
+        if self.isFullScreen():
+            self.showNormal()
+            if self._normal_geometry is not None:
+                self.restoreGeometry(self._normal_geometry)
+        else:
+            self._normal_geometry = self.saveGeometry()
+            self.showFullScreen()
+        return self.isFullScreen()
 
     # ------------------------------------------------------------------ settings search
 
@@ -1101,10 +1122,16 @@ class FilletLaunchWizard(DraftMixin, QWizard):
             w, h = min(w, max(avail[0], MIN_SIZE[0])), min(h, max(avail[1], MIN_SIZE[1]))
         if (w, h) != (self.width(), self.height()):
             self.resize(w, h)
+        try:        # centre on the screen being loaded onto; a restored window moves only when entirely off every screen
+            from fillet.gui.placement import place_on_first_show
+            place_on_first_show(self, data is not None)
+        except Exception:       # noqa: BLE001 - placement never stops the wizard
+            pass
 
     def _available_size(self) -> Optional[Tuple[int, int]]:
         try:
-            screen = self.screen() if hasattr(self, "screen") else None
+            from fillet.gui.placement import target_screen
+            screen = target_screen()
             if screen is None:
                 from qtpy.QtWidgets import QApplication
                 screen = QApplication.primaryScreen()

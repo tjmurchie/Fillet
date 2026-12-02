@@ -39,6 +39,7 @@ different project's taxonomy may not even exist in the currently-open tree).
 """
 from __future__ import annotations
 
+import json
 import os
 from typing import Dict, List, Optional
 
@@ -53,6 +54,7 @@ from .main_window import (
     _SIM_CATEGORY_COLORS, SIM_FP_MODERATE_SPECIES, SIM_FP_MODERATE_ANCESTRAL,
     SIM_FP_SEVERE_SPECIES, SIM_FP_SEVERE_ANCESTRAL,
 )
+from .explainer_widgets import ExplainerButton
 from .simulation_panel import SimulationBreakdownPanel, aggregate_simulation_summary
 from ..simulation import _NEAR_TP_RANKS, _MODERATE_RANKS
 
@@ -155,6 +157,37 @@ def _cat_color(cat: str) -> str:
     return c.name() if c is not None else "#7890a0"
 
 
+def _with_help(label: QLabel, explainer_id: str) -> QWidget:
+    """A section heading with its '?' button (opens the Fillet Manual page ``explainer_id``) on the right."""
+    host = QWidget()
+    lay = QHBoxLayout(host)
+    lay.setContentsMargins(0, 0, 0, 0)
+    lay.setSpacing(4)
+    lay.addWidget(label)
+    lay.addStretch(1)
+    lay.addWidget(ExplainerButton(explainer_id))
+    return host
+
+
+def _worst_evidence_tier(db, taxid: str) -> Optional[int]:
+    """Weakest evidence tier (T1 strongest, T6 flagged; tier 0 of older files counts as 6) of a taxon over its samples."""
+    try:
+        rows = db.con.execute("SELECT metrics_json FROM summary WHERE taxid=?", (taxid,)).fetchall()
+    except Exception:
+        return None
+    worst: Optional[int] = None
+    for r in rows:
+        try:
+            t = json.loads(r["metrics_json"]).get("authenticity_tier")
+        except Exception:
+            continue
+        if t is None:
+            continue
+        t = 6 if int(t) == 0 else int(t)
+        worst = t if worst is None else max(worst, t)
+    return worst
+
+
 def _find_classifier_tas_summary(db_path: str) -> Optional[str]:
     """Best-effort discovery of a classifier_tas_summary.csv next to the
     loaded .fillet file, for the optional cross-method overlay on the
@@ -204,7 +237,7 @@ class ScorecardPanel(QWidget):
         self._summary_lbl = QLabel("")
         self._summary_lbl.setStyleSheet("color: palette(window-text); font-size: 9pt; padding: 4px;")
         self._summary_lbl.setWordWrap(True)
-        outer.addWidget(self._summary_lbl)
+        outer.addWidget(_with_help(self._summary_lbl, "sim.scorecard"))
 
         self._placeholder = QLabel(
             "No simulation data in this run.\nUse --simulation or fillet score-simulation."
@@ -248,7 +281,7 @@ class ScorecardPanel(QWidget):
             box_lay.setSpacing(2)
             lbl = QLabel(title)
             lbl.setStyleSheet("color: #90caf9; font-size: 8pt; font-weight: bold;")
-            box_lay.addWidget(lbl)
+            box_lay.addWidget(_with_help(lbl, "sim.scorecard"))
             fig = Figure(figsize=(5, 3.4), facecolor="#0d1220")
             canvas = FigureCanvas(fig)
             canvas.setMinimumSize(380, 280)
@@ -522,7 +555,7 @@ class FPExplorerPanel(QWidget):
         top_lay.setContentsMargins(0, 0, 0, 0)
         top_lbl = QLabel("FP magnets — called taxa that absorbed false-positive reads")
         top_lbl.setStyleSheet("color: #90caf9; font-size: 8pt; font-weight: bold;")
-        top_lay.addWidget(top_lbl)
+        top_lay.addWidget(_with_help(top_lbl, "sim.fp_magnets"))
         self._magnets_table = QTableWidget()
         self._magnets_cols = [
             ("Called taxon", "FP calls this taxon absorbed -- click a row to see its confusion "
@@ -565,7 +598,7 @@ class FPExplorerPanel(QWidget):
         mid_left_lay.setContentsMargins(0, 0, 0, 0)
         self._chart_lbl = QLabel("Confusion breakdown — select a magnet above")
         self._chart_lbl.setStyleSheet("color: #90caf9; font-size: 8pt; font-weight: bold;")
-        mid_left_lay.addWidget(self._chart_lbl)
+        mid_left_lay.addWidget(_with_help(self._chart_lbl, "sim.fp_confusion"))
         from matplotlib.figure import Figure
         from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg as FigureCanvas
         self._confusion_fig = Figure(figsize=(6, 2.6), facecolor="#0d1220")
@@ -584,7 +617,7 @@ class FPExplorerPanel(QWidget):
         mid_right_lay.setContentsMargins(0, 0, 0, 0)
         self._compare_lbl = QLabel("Origin vs Called — select a magnet above")
         self._compare_lbl.setStyleSheet("color: #90caf9; font-size: 8pt; font-weight: bold;")
-        mid_right_lay.addWidget(self._compare_lbl)
+        mid_right_lay.addWidget(_with_help(self._compare_lbl, "sim.fp_origin_called"))
         self._compare_table = QTableWidget()
         self._compare_table.setColumnCount(3)
         self._compare_table.setHorizontalHeaderLabels(["Metric", "Origin (true)", "Called (FP)"])
@@ -613,6 +646,7 @@ class FPExplorerPanel(QWidget):
         self._reads_lbl = QLabel("Reads")
         self._reads_lbl.setStyleSheet("color: #90caf9; font-size: 8pt; font-weight: bold;")
         read_hdr.addWidget(self._reads_lbl)
+        read_hdr.addWidget(ExplainerButton("sim.fp_reads"))
         read_hdr.addStretch()
         self._prev_btn = QPushButton("◀ Prev")
         self._prev_btn.setFixedHeight(20)
@@ -674,7 +708,10 @@ class FPExplorerPanel(QWidget):
             "border: none; padding: 2px 0;"
         )
         self._align_header_btn.toggled.connect(self._on_align_header_toggled)
-        bottom_lay.addWidget(self._align_header_btn)
+        _ah = QHBoxLayout()
+        _ah.addWidget(self._align_header_btn, 1)
+        _ah.addWidget(ExplainerButton("alignment.window"))
+        bottom_lay.addLayout(_ah)
 
         from .alignment_panel import AlignmentViewerPanel
         self._align_panel = AlignmentViewerPanel()
@@ -885,6 +922,21 @@ class FPExplorerPanel(QWidget):
             item_called.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
             self._compare_table.setItem(row, 2, item_called)
 
+        # Evidence tier (the same symbols as the tree badges): weakest tier over the taxon's samples.
+        from .. import tier_symbols as _ts
+        row = len(_ORIGIN_VS_CALLED_FIELDS)
+        self._compare_table.setRowCount(row + 1)
+        _lbl = QTableWidgetItem("Evidence tier (T1 strongest, T6 flagged)")
+        _lbl.setToolTip("Weakest evidence tier over the taxon's samples; a tally of evidence lines, not an authenticity verdict.")
+        self._compare_table.setItem(row, 0, _lbl)
+        for col, tx in ((1, origin_taxid), (2, self._selected_called_taxid)):
+            t = _worst_evidence_tier(self._db, str(tx))
+            it = QTableWidgetItem(f"T{t}" if t is not None else "—")
+            it.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+            if t is not None and (t in (1, 2, 3, 4, 5, 6)):
+                it.setIcon(_ts.tier_icon(t, 14))
+            self._compare_table.setItem(row, col, it)
+
     # ── Read-level drill-down ────────────────────────────────────────────────
 
     def _load_read_page(self) -> None:
@@ -1003,9 +1055,10 @@ class SeverityBreakdownPanel(QWidget):
     taxonomic distance of the error -- genus-level, family/order/class,
     phylum+ (severe), or no shared rank at all -- using the SAME rank
     buckets simulation.py's categorize_call() checks, via
-    ViewerDB.lca_rank_between(). A tier here means exactly what it means in
-    the per-read category, just aggregated across every FP-contributing
-    true→called pair in this run.
+    ViewerDB.lca_rank_between(). A severity band here means exactly what it
+    means in the per-read category, just aggregated across every
+    FP-contributing true→called pair in this run. (Called "band", not "tier":
+    tier is reserved for the evidence tiers T1 to T6 drawn on the tree.)
     """
 
     pair_selected = Signal(str, str)  # (true_taxid, called_taxid)
@@ -1051,13 +1104,14 @@ class SeverityBreakdownPanel(QWidget):
         table_host = QWidget()
         table_lay = QVBoxLayout(table_host)
         table_lay.setContentsMargins(0, 0, 0, 0)
-        table_lbl = QLabel("Top true→called pairs per tier")
+        table_lbl = QLabel("Top true→called pairs per severity band")
         table_lbl.setStyleSheet("color: #90caf9; font-size: 8pt; font-weight: bold;")
-        table_lay.addWidget(table_lbl)
+        table_lay.addWidget(_with_help(table_lbl, "sim.severity"))
         self._pairs_table = QTableWidget()
         self._pairs_table.setColumnCount(4)
-        self._pairs_table.setHorizontalHeaderLabels(["Tier", "True (origin)", "Called (FP)", "Reads"])
+        self._pairs_table.setHorizontalHeaderLabels(["Severity band", "True (origin)", "Called (FP)", "Reads"])
         self._pairs_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Interactive)
+        self._pairs_table.setColumnWidth(0, 130)
         self._pairs_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
         self._pairs_table.horizontalHeader().setSectionResizeMode(2, QHeaderView.Stretch)
         self._pairs_table.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeToContents)
@@ -1197,6 +1251,7 @@ class CrossScenarioPanel(QWidget):
         hdr_lbl = QLabel("Cross-scenario comparison — add other .fillet files to compare accuracy")
         hdr_lbl.setStyleSheet("color: #90caf9; font-size: 8pt; font-weight: bold;")
         hdr.addWidget(hdr_lbl)
+        hdr.addWidget(ExplainerButton("sim.cross_scenario"))
         hdr.addStretch()
         self._add_btn = QPushButton("Add .fillet file…")
         self._add_btn.clicked.connect(self._on_add_clicked)
@@ -1341,6 +1396,7 @@ class SimulationExplorerWindow(QWidget):
         layout.setContentsMargins(4, 4, 4, 4)
 
         self._tabs = QTabWidget()
+        self._tabs.setCornerWidget(ExplainerButton("sim.explorer"), Qt.TopRightCorner)
         layout.addWidget(self._tabs)
 
         self._scorecard = ScorecardPanel()

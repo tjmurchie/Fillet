@@ -27,6 +27,7 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 from . import tier_symbols
+from .user_tier import USER_TIER
 
 # ------------------------------------------------------------------------------------------------ constants
 DEFAULT_TOP_N = 30
@@ -162,7 +163,9 @@ def collect_inputs(paths: Sequence[str]) -> List[str]:
 class TaxonCell:
     direct: int = 0
     cum: int = 0
-    tier: Optional[int] = None
+    tier: Optional[int] = None            # the effective tier (the user's T6 mark when there is one)
+    computed: Optional[int] = None        # the tier stored in the file; differs from ``tier`` only for a user-set taxon
+    user_set: bool = False
 
 
 @dataclass
@@ -242,10 +245,14 @@ class Table:
 
 
 # ------------------------------------------------------------------------------------------------ reading .fillet files
-def load_file(path: str, taxonomy: Taxonomy) -> List[Column]:
-    """Columns (one per sample) of one ``.fillet`` file; merges the file's taxa into ``taxonomy``."""
+def load_file(path: str, taxonomy: Taxonomy, user_t6: Optional[Iterable[Any]] = None) -> List[Column]:
+    """Columns (one per sample) of one ``.fillet`` file; merges the file's taxa into ``taxonomy``.
+
+    ``user_t6``: taxids the user marked T6 in the browser (see :mod:`fillet.user_tier`); their cells take the effective
+    tier 6, exactly as on screen, and keep the stored tier in ``TaxonCell.computed``."""
     from .viewer_sqlite import ViewerDB
 
+    marked = {str(t) for t in (user_t6 or ())}
     db = ViewerDB(path)
     try:
         meta = db.meta()
@@ -280,8 +287,10 @@ def load_file(path: str, taxonomy: Taxonomy) -> List[Column]:
             col = by_sample.get(sid)
             if col is None:
                 col = by_sample[sid] = Column(label=sid, source=path, sample_id=sid)
+            stored = _norm_tier(m.get("authenticity_tier"))
+            user = str(tid) in marked
             col.cells[tid] = TaxonCell(int(m.get("direct_hard_reads") or 0), int(m.get("hard_reads") or 0),
-                                       _norm_tier(m.get("authenticity_tier")))
+                                       USER_TIER if user else stored, stored, user)
             if m.get("is_negative_control"):
                 col.is_control = True
         # exact counts from the read table (assigned reads only), grouped in SQL so a large file stays cheap
@@ -306,12 +315,14 @@ def load_file(path: str, taxonomy: Taxonomy) -> List[Column]:
         db.close()
 
 
-def load_columns(paths: Sequence[str], samples: Optional[Sequence[str]] = None) -> Tuple[List[Column], Taxonomy]:
-    """All columns of all files (labels made unique), optionally restricted/ordered by ``samples`` (labels or ids)."""
+def load_columns(paths: Sequence[str], samples: Optional[Sequence[str]] = None,
+                 user_t6: Optional[Iterable[Any]] = None) -> Tuple[List[Column], Taxonomy]:
+    """All columns of all files (labels made unique), optionally restricted/ordered by ``samples`` (labels or ids).
+    ``user_t6``: the user's T6 marks (taxids) applied to every file read (see :func:`load_file`)."""
     taxonomy = Taxonomy()
     cols: List[Column] = []
     for p in collect_inputs(paths):
-        cols.extend(load_file(p, taxonomy))
+        cols.extend(load_file(p, taxonomy, user_t6))
     ids = [c.sample_id for c in cols]
     for c in cols:                                   # same sample id in several files: prefix the file name
         if ids.count(c.sample_id) > 1:
@@ -400,7 +411,7 @@ def build_table(columns: List[Column], taxonomy: Taxonomy, *, top_n: int = DEFAU
             r.direct[c.label] = cell.direct if cell else 0
             r.cum[c.label] = cell.cum if cell else 0
             st = cell.tier if cell else None
-            r.stored_tiers[c.label] = st
+            r.stored_tiers[c.label] = (cell.computed if cell is not None else None)
             shown = st if (cell is not None and (cell.direct > 0 or cell.cum > 0)
                            and (tierset is None or st in tierset)) else None
             r.tiers[c.label] = shown
@@ -646,8 +657,12 @@ def make_evidence_heatmap(inputs: Sequence[str], out_prefix: str, *, top_n: int 
                           rank: Optional[str] = None, min_reads: int = 1, tiers: Any = None, metric: str = "direct",
                           taxa: Optional[Sequence[str]] = None, samples: Optional[Sequence[str]] = None,
                           title: str = "", width: Optional[float] = None, height: Optional[float] = None,
-                          dpi: int = 300, formats: Sequence[str] = OUTPUT_FORMATS) -> Dict[str, str]:
+                          dpi: int = 300, formats: Sequence[str] = OUTPUT_FORMATS,
+                          user_t6: Optional[Iterable[Any]] = None) -> Dict[str, str]:
     """Read ``inputs`` (.fillet files or folders), build the table and write PDF + SVG + PNG + TSV.
+
+    ``user_t6``: taxids the user marked T6 in the browser; they are drawn (and filtered) as T6 like on screen, and the TSV
+    ``tier_stored`` column keeps the tier computed in the file. Without it the tiers are the computed ones.
 
     ``out_prefix`` may carry a known extension (.pdf/.svg/.png/.tsv); it is removed. Returns {format: path}.
     Raises ValueError with a plain message when nothing can be drawn."""
@@ -655,7 +670,7 @@ def make_evidence_heatmap(inputs: Sequence[str], out_prefix: str, *, top_n: int 
     if ext.lower().lstrip(".") in OUTPUT_FORMATS:
         out_prefix = base
     tierset = tiers if (tiers is None or isinstance(tiers, frozenset)) else parse_tier_filter(tiers)
-    cols, tax = load_columns(inputs, samples)
+    cols, tax = load_columns(inputs, samples, user_t6)
     table = build_table(cols, tax, top_n=top_n, rank=rank, min_reads=min_reads, tiers=tierset, metric=metric, taxa=taxa)
     if not any(r.kind == "taxon" for r in table.rows):
         raise ValueError("no taxa pass the filters (rank=%s, min reads=%d, tiers=%s)"

@@ -293,7 +293,7 @@ run_pipeline() {
   SIGNAL_RC=0
   trap 'on_signal 130' INT
   trap 'on_signal 143' TERM
-@CMD_ARRAY@
+@PRESTEP@@CMD_ARRAY@
   "${CMD[@]}" 2>&1 | tee -i -a "${CONSOLE_LOG}"
   local rc=${PIPESTATUS[0]}
   if [ "${SIGNAL_RC}" -ne 0 ]; then
@@ -325,9 +325,24 @@ def build_launch_script(state: WizardState, inv: Invocation, profile_path: Optio
         DEFAULT_MODE=default_mode, THREAD_PERCENT=percent_line, RESOLVE=resolve,
         ENV_EXPORTS=_env_lines(inv.env), THREADS_CALL=threads_call,
         CMD_ARRAY=_array_lines("CMD", "PYTHON", inv.argv[:len(emit.FILLET_MODULE_ARGS) + 1], inv.groups),
+        PRESTEP=_prestep_lines(inv),
         COMMON=_fill(_COMMON_FUNCTIONS, SCRIPT_NAME=script_name, DEFAULT_MODE=default_mode, SESSION_PLAIN=session),
     )
     return _header("Launch script", state, inv, profile_path) + "\n" + body
+
+
+def _prestep_lines(inv: Invocation) -> str:
+    """The optional plausibility pre-step: build the region's tables first so a GBIF problem shows up before the long run.
+    It never stops the run (the run builds any missing table itself); untick it on the Map step to leave it out."""
+    if not inv.prestep_path:
+        return ""
+    return (
+        "  # Optional pre-step (Map step): build the plausibility table(s) for the region first. A failure here does not\n"
+        "  # stop the run; the run builds any missing table itself.\n"
+        '  echo "[Fillet] Pre-step: building the plausibility table(s) for the region" | tee -i -a "${CONSOLE_LOG}"\n'
+        '  "${PYTHON}" -m fillet.wizard.prebuild --plain %s 2>&1 | tee -i -a "${CONSOLE_LOG}" || true\n'
+        "  # A stop signal during the pre-step stops the whole run (on_signal has already recorded the exit code).\n"
+        '  if [ "${SIGNAL_RC}" -ne 0 ]; then exit "${SIGNAL_RC}"; fi\n' % _q(inv.prestep_path))
 
 
 # ------------------------------------------------------------------------------ prepare script
@@ -903,6 +918,10 @@ def render_artifacts(
         out[os.path.basename(inv.config_path)] = inv.config_toml
     if inv.sheet_path and inv.sheet_tsv is not None:
         out[os.path.basename(inv.sheet_path)] = inv.sheet_tsv
+    if inv.region_path and inv.region_json is not None:
+        out[os.path.basename(inv.region_path)] = inv.region_json
+    if inv.prestep_path and inv.prestep_json is not None:
+        out[os.path.basename(inv.prestep_path)] = inv.prestep_json
     if st.workflow in PREPARE_WORKFLOWS:
         out[prepare_script_name(st.workflow, name)] = build_prepare_script(st, inv, profile_path)
     else:
@@ -1051,6 +1070,12 @@ def write_artifacts(
     if inv.sheet_path and inv.sheet_tsv is not None:
         _write_text(Path(inv.sheet_path), inv.sheet_tsv)
         written.append(Path(inv.sheet_path))
+    if inv.region_path and inv.region_json is not None:
+        _write_text(Path(inv.region_path), inv.region_json)
+        written.append(Path(inv.region_path))
+    if inv.prestep_path and inv.prestep_json is not None:
+        _write_text(Path(inv.prestep_path), inv.prestep_json)
+        written.append(Path(inv.prestep_path))
     if state.workflow in PREPARE_WORKFLOWS:
         script_path = Path(folder) / prepare_script_name(state.workflow, name)
         script_text = build_prepare_script(state, inv, profile_path)

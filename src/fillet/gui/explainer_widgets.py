@@ -424,21 +424,9 @@ class ExplainerPopup(QDialog):
         self.show()
         self.raise_()
         self.activateWindow()
-        if widget is None:
-            return
-        try:
-            scr = widget.screen().availableGeometry()
-        except Exception:
-            return
-        tl = widget.mapToGlobal(widget.rect().topLeft())
-        w, h = self.width(), min(self.height(), max(POPUP_MIN_HEIGHT, scr.height() - 60))
-        x = tl.x() - w - 8
-        if x < scr.left():
-            x = tl.x() + widget.width() + 8
-        x = max(scr.left(), min(x, scr.right() - w))
-        y = max(scr.top(), min(tl.y(), scr.bottom() - h))
-        self.resize(w, h)
-        self.move(int(x), int(y))
+        from . import placement
+        # W191: beside the main window when it fits entirely, else centred over it; always fully on the visible screen
+        placement.place_help_window(self, ref=widget.window() if widget is not None else None)
 
     def keyPressEvent(self, e) -> None:
         if e.key() == Qt.Key_Escape:
@@ -474,6 +462,11 @@ class ExplainerHub(QObject):
 
     @classmethod
     def instance(cls) -> "ExplainerHub":
+        if cls._instance is not None:
+            try:
+                cls._instance.objectName()
+            except RuntimeError:          # its C++ object died with an earlier QApplication (tests): start afresh
+                cls._instance = None
         if cls._instance is None:
             cls._instance = cls()
         return cls._instance
@@ -482,27 +475,66 @@ class ExplainerHub(QObject):
     def reset_instance(cls) -> None:
         """Drop the default hub (tests; or when the main window is destroyed)."""
         if cls._instance is not None and cls._instance._popup is not None:
-            cls._instance._popup.close()
-            cls._instance._popup.deleteLater()
+            try:
+                cls._instance._popup.close()
+                cls._instance._popup.deleteLater()
+            except RuntimeError:      # already deleted with an earlier QApplication
+                pass
+        try:
+            from .manual_window import reset_manual_window
+            reset_manual_window()
+        except Exception:     # pragma: no cover
+            pass
         cls._instance = None
 
     def popup(self, parent: Optional[QWidget] = None) -> ExplainerPopup:
+        """The small explainer popup. Kept as the graceful fallback when the manual window cannot be opened."""
+        if self._popup is not None:
+            try:
+                self._popup.objectName()
+            except RuntimeError:      # C++ object died with an earlier QApplication: start afresh
+                self._popup = None
         if self._popup is None:
             self._popup = ExplainerPopup(parent)
             self._popup.spokeRequested.connect(self.spokeRequested)
         return self._popup
 
-    def show(self, explainer_id: str, near: Optional[QWidget] = None) -> ExplainerPopup:
+    def manual(self, parent: Optional[QWidget] = None):
+        """The one Fillet Manual window (created on first use)."""
+        from .manual_window import manual_window
+        return manual_window(parent)
+
+    def show(self, explainer_id: str, near: Optional[QWidget] = None):
+        """Open the Fillet Manual at the page of ``explainer_id`` (W191). Falls back to the small popup if the manual
+        cannot be shown. Returns the window that was opened."""
+        try:
+            from .. import manual as _man
+            from .manual_window import open_manual
+            if _man.resolve(explainer_id) is not None:
+                return open_manual(explainer_id, near=near)
+        except Exception:     # pragma: no cover - help must never break the program
+            pass
+        return self.show_popup(explainer_id, near=near)
+
+    def show_popup(self, explainer_id: str, near: Optional[QWidget] = None) -> ExplainerPopup:
         pop = self.popup(near.window() if near is not None else None)
         pop.show_explainer(explainer_id)
         pop.show_near(near)
         return pop
 
     def open_link(self, href: str, near: Optional[QWidget] = None) -> None:
-        """``expl:ID`` opens the explainer; ``gloss:ID`` opens the glossary entry; ``spoke:KEY`` forwards to the owner."""
+        """``expl:ID`` opens the explainer page; ``gloss:ID`` opens the glossary entry; ``spoke:KEY`` forwards to the owner."""
         if href.startswith("expl:"):
             self.show(href[5:], near=near)
         elif href.startswith("gloss:"):
+            try:
+                from .. import manual as _man
+                from .manual_window import open_manual
+                if _man.resolve(href) is not None:
+                    open_manual(href, near=near)
+                    return
+            except Exception:     # pragma: no cover
+                pass
             pop = self.popup(near.window() if near is not None else None)
             pop.open_glossary(href[6:])
         elif href.startswith("spoke:"):
@@ -512,6 +544,18 @@ class ExplainerHub(QObject):
 
 
 # ── attach to an existing widget (no visible button) ────────────────────────────────────────────────────────────────
+
+def set_short_tip(widget: QWidget, key: str, hub: Optional[ExplainerHub] = None) -> QShortcut:
+    """Give ``widget`` the SHORT hover text of ``fillet.tip_details`` entry ``key`` (plus an F1 hint). The long text lives in
+    the Fillet Manual page "Controls in detail": F1 on the widget (or anywhere inside it) opens it at the right entry."""
+    from .. import tip_details as _td
+    widget.setToolTip(append_more_hint(_td.short(key), "Press F1 for details"))
+    widget.setProperty("manual_target", _td.anchor(key))
+    sc = QShortcut(QKeySequence(Qt.Key_F1), widget)
+    sc.setContext(Qt.WidgetShortcut)
+    sc.activated.connect(lambda: (hub or ExplainerHub.instance()).show(_td.anchor(key), near=widget))
+    return sc
+
 
 def attach_explainer(widget: QWidget, explainer_id: str, hub: Optional[ExplainerHub] = None,
                      base_tooltip: Optional[str] = None) -> QShortcut:

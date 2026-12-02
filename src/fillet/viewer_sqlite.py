@@ -916,6 +916,8 @@ def write_viewer_sqlite(
             "tier_lines_assessable": int(getattr(s, "tier_lines_assessable", -1)),
             "tier_lines_detail": str(getattr(s, "tier_lines_detail", "") or ""),
             "authenticity_tier_legacy": int(getattr(s, "authenticity_tier_legacy", -1)),
+            # W210: the T1-guard reason ('' when the guard did not fire); legacy files lack the key
+            "tier_guard_reason": str(getattr(s, "tier_guard_reason", "") or ""),
         }
         cur.execute(
             "INSERT OR REPLACE INTO summary(taxid,sample_id,metrics_json,flags) VALUES(?,?,?,?)",
@@ -2353,6 +2355,7 @@ class ViewerDB:
                     m["tier_scheme"] = str(_scheme)
                     m["tier_lines_detail"] = metrics.get("tier_lines_detail") or ""
                     m["authenticity_tier_legacy"] = int(metrics.get("authenticity_tier_legacy", -1))
+                    m["tier_guard_reason"] = str(metrics.get("tier_guard_reason") or "")
                     m["tier_sample_id"] = str(sid)
             # Soft-call LCA annotation (top_child_name/top_child_fraction): a linked
             # pair like authenticity_tier/badge above -- take whichever SAMPLE shows

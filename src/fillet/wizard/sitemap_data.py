@@ -207,23 +207,30 @@ LAYER_COUNTRIES = "countries"
 LAYER_ECOREGIONS = "ecoregions"
 LAYER_ELEVATION = "elevation"
 LAYER_PLACES = "places"
+LAYER_STATES = "states"
+LAYER_ROADS = "roads"
 
 # (key, checkbox label, tooltip, on by default)
 LAYER_INFO: Tuple[Tuple[str, str, str, bool], ...] = (
-    (LAYER_LAND, "Land", "Land outlines and coastlines. Source: Natural Earth 1:110m (public domain).", True),
+    (LAYER_LAND, "Land", "Land outlines and coastlines; finer outlines load as you zoom in. Source: Natural Earth (public domain).", True),
     (LAYER_COUNTRIES, "Political boundaries",
-     "Country borders; hover to see the country name. Source: Natural Earth 1:110m (public domain). "
-     "Borders are shown as drawn by that dataset and are for orientation only.", True),
+     "Country borders; hover for the name. Finer borders load as you zoom in. Natural Earth (public domain), "
+     "orientation only.", True),
+    (LAYER_STATES, "States and provinces",
+     "First-level borders (states, provinces). Needs the finer online data (Layers > fetch setting); empty offline "
+     "unless the data are cached. Natural Earth (public domain).", False),
     (LAYER_ECOREGIONS, "Ecoregions",
-     "Terrestrial ecoregions, coloured by biome; hover to see the ecoregion name. The bundled data cover land "
-     "north of about 30 degrees N (plus Antarctic ice); ecoregions further south are not drawn. "
-     "Source: RESOLVE Ecoregions 2017, Dinerstein et al. 2017 (CC BY 4.0), after WWF / Olson et al. 2001.", False),
+     "Terrestrial ecoregions by biome; hover for the name. Bundled data cover land north of about 30 degrees N plus Antarctic "
+     "ice. RESOLVE Ecoregions 2017 (CC BY 4.0), after WWF.", False),
     (LAYER_ELEVATION, "Elevation and bathymetry",
-     "Shaded relief with a hypsometric tint: land by height above sea level, ocean by depth. 0.25 degree grid "
-     "(about 28 km), for context only. Source: NOAA ETOPO1 (public domain).", False),
-    (LAYER_PLACES, "Capitals and major cities",
-     "National capitals and about 150 major cities. Labels appear as you zoom in. Positions are approximate "
-     "(about 0.1 degree).", False),
+     "Shaded relief: land by height, ocean by depth. Bundled 0.25 degree grid (about 28 km); finer tiles load as you "
+     "zoom in when online. ETOPO1 (public domain); tiles: AWS Terrain Tiles.", False),
+    (LAYER_ROADS, "Major roads",
+     "Major and secondary highways from Natural Earth (public domain). Shown only when zoomed in, and only with the "
+     "finer online data (or once cached).", False),
+    (LAYER_PLACES, "Capitals and cities",
+     "Capitals and major cities; more and more labels appear as you zoom in. Bundled list of about 150 places, more "
+     "from Natural Earth when online. Positions approximate.", False),
 )
 LAYER_KEYS: Tuple[str, ...] = tuple(i[0] for i in LAYER_INFO)
 
@@ -306,7 +313,7 @@ def _load_regions(path: str, name_key: str) -> Tuple[Region, ...]:
             props = feature.get("properties") or {}
             polys = _polygons_from_geometry(feature.get("geometry") or {})
             if polys:
-                out.append(Region(str(props.get(name_key, "")), props, polys))
+                out.append(Region(str(props.get(name_key) or props.get("NAME") or ""), props, polys))
         return tuple(out)
     except (OSError, ValueError, KeyError, TypeError, IndexError):
         return ()
@@ -350,8 +357,9 @@ class Place:
 
 
 # Least view scale (pixels per degree) at which a place of each tier gets a dot and a label.
-PLACE_DOT_SCALE = {1: 1.0, 2: 3.0, 3: 8.0}
-PLACE_LABEL_SCALE = {1: 2.5, 2: 6.0, 3: 14.0}
+# Tiers 1-3 are the bundled list; 4-6 are Natural Earth populated places from the optional detail pack (see maplod).
+PLACE_DOT_SCALE = {1: 1.0, 2: 3.0, 3: 8.0, 4: 14.0, 5: 26.0, 6: 44.0}
+PLACE_LABEL_SCALE = {1: 2.5, 2: 6.0, 3: 14.0, 4: 22.0, 5: 40.0, 6: 70.0}
 
 
 def load_places(path: Optional[Path] = None) -> List[Place]:

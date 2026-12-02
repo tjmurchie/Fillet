@@ -66,9 +66,9 @@ def _walk(win):
 # ------------------------------------------------------------------------------------------ page order
 
 def test_page_ids_cover_every_design_page():
-    assert list(ID) == ["tutorial", "welcome", "mode", "prepare_dbs", "site", "databases", "samples", "fossil", "plausibility",
+    assert list(ID) == ["tutorial", "welcome", "mode", "prepare_dbs", "site", "databases", "samples", "map", "fossil", "plausibility",
                         "key-decisions", "advanced", "compute", "review", "launch"]
-    assert sorted(PAGE_ORDER) == list(range(14))
+    assert sorted(PAGE_ORDER) == list(range(15))
     assert ID["tutorial"] == 0 and ID["welcome"] == 1
 
 
@@ -83,7 +83,7 @@ def test_run_steps_are_databases_then_samples_then_plausibility():
 
 
 @pytest.mark.parametrize("workflow,expected", [
-    ("batch", ["tutorial", "welcome", "mode", "databases", "samples", "fossil", "plausibility", "key-decisions", "advanced",
+    ("batch", ["tutorial", "welcome", "mode", "databases", "samples", "map", "fossil", "plausibility", "key-decisions", "advanced",
                "compute", "review", "launch"]),
     ("metagenome", ["tutorial", "welcome", "mode", "databases", "samples", "fossil", "plausibility", "key-decisions", "advanced",
                     "compute", "review", "launch"]),
@@ -297,8 +297,9 @@ def test_keyboard_shortcuts_are_registered_and_navigate(make_window):
     assert win.currentId() == ID["welcome"]
     assert win.jump_to_step_number(4) is True and win.currentId() == ID["databases"]
     assert win.jump_to_step_number(5) is True and win.currentId() == ID["samples"]
-    assert win.jump_to_step_number(6) is True and win.currentId() == ID["fossil"]
-    assert win.jump_to_step_number(7) is True and win.currentId() == ID["plausibility"]
+    assert win.jump_to_step_number(6) is True and win.currentId() == ID["map"]
+    assert win.jump_to_step_number(7) is True and win.currentId() == ID["fossil"]
+    assert win.jump_to_step_number(8) is True and win.currentId() == ID["plausibility"]
     assert win.jump_to_step_number(99) is False
 
 
@@ -719,7 +720,7 @@ def test_help_menu_entries_and_f1_and_diagnostics(make_window):
     win = make_window()
     win.restart()
     labels = [a.text() for a in win._help_menu.actions() if a.text()]
-    assert labels == ["Manual overview", "Glossary", "Keyboard shortcuts", "Copy diagnostics", "Open log folder"]
+    assert labels == ["Manual overview", "Glossary", "Keyboard shortcuts", "Full screen (F11)", "Copy diagnostics", "Open log folder"]
     win.show_shortcuts()
     assert "Ctrl+PgDown" in win.current_page().help_panel.plain_text()
     win.show_help_for_focus()

@@ -1186,14 +1186,8 @@ class DamagePanel(QWidget):
         hdr = QHBoxLayout()
         self._title_label = QLabel("Damage pattern")
         self._title_label.setStyleSheet(f"color: {C_DIM.name()}; font-style: italic;")
-        self._title_label.setToolTip(
-            "Ancient DNA damage pattern panel.\n"
-            "Left plot: C→T substitution rate at each read position from the 5' end.\n"
-            "Center plot: G→A substitution rate from the 3' end.\n"
-            "Right plot: Fragment Length Distribution (FLD) — bar chart of read lengths.\n"
-            "Elevated rates at the termini (positions 1-5) indicate genuine aDNA deamination.\n"
-            "Lines represent individual samples; shaded area = filled ribbon below line."
-        )
+        from .explainer_widgets import set_short_tip
+        set_short_tip(self._title_label, "damage_panel")
         hdr.addWidget(self._title_label)
         hdr.addWidget(ExplainerButton("damage.plot"))      # W41a
         hdr.addStretch()
@@ -1211,13 +1205,7 @@ class DamagePanel(QWidget):
         self._btn_load_all = QPushButton("Load entire node")
         self._btn_load_all.setFixedHeight(22)
         self._btn_load_all.setEnabled(False)
-        self._btn_load_all.setToolTip(
-            "Reload the damage plot using ALL reads of the selected node (descendants included).\n"
-            "Default quick-load uses ≤400 reads — sufficient for most display purposes.\n"
-            "Use this before exporting for publication.\n"
-            "WARNING: may take several minutes on NFS-mounted databases; nodes over 20,000 reads ask first and at "
-            "most 200,000 reads are used."
-        )
+        set_short_tip(self._btn_load_all, "damage_load_all")
         self._btn_load_all.clicked.connect(self._reload_full)
         hdr.addWidget(self._btn_load_all)
 
@@ -1639,10 +1627,9 @@ class DamagePanel(QWidget):
         if from_cache:
             self._reads_label.setText(f"all {total:,} reads (precomputed)")
             self._reads_label.setStyleSheet(f"color: {C_DIM.name()}; font-size: 8pt;")
-            self._reads_label.setToolTip(
-                "Computed from ALL reads of this node (descendants included): the per-taxon damage counts were "
-                "precomputed when the file was written (or by 'fillet add-gui-cache') and are summed here.\n"
-                "'Recompute from reads' re-derives the same numbers live from the stored alignments.")
+            from .. import tip_details as _td
+            self._reads_label.setToolTip(_td.short("damage_all_reads_note") + " Press F1 for details.")
+            self._reads_label.setProperty("manual_target", _td.anchor("damage_all_reads_note"))
             self._btn_load_all.setEnabled(self._last_db_path is not None)
             self._btn_load_all.setText("Recompute from reads")
         elif is_full:

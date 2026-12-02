@@ -14,6 +14,8 @@ import types
 
 import pytest
 
+import sqlite3  # noqa: F401  (load before PyMuPDF: fitz pulls in a libstdc++ that breaks a later sqlite3 import)
+
 os.environ.setdefault("MPLBACKEND", "Agg")
 fitz = pytest.importorskip("fitz")  # PyMuPDF (pypdf is not required)
 np = pytest.importorskip("numpy")

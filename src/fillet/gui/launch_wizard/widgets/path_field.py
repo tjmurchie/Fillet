@@ -47,6 +47,8 @@ class _DropLineEdit(QLineEdit):
     def __init__(self, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
         self.setAcceptDrops(True)
+        from ...path_edit_guard import guard_path_edit   # no select-all / copy on focus, click, right-click; Ctrl+V = clipboard
+        guard_path_edit(self)
 
     def dragEnterEvent(self, event: Any) -> None:  # noqa: N802
         if local_paths(event.mimeData()):

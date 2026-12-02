@@ -9,7 +9,7 @@ from fillet.wizard import sitemap_data as md
 def test_layer_defaults_and_info():
     d = md.default_layers()
     assert set(d) == set(md.LAYER_KEYS)
-    assert d == {"land": True, "countries": True, "ecoregions": False, "elevation": False, "places": False}
+    assert d == {"land": True, "countries": True, "states": False, "ecoregions": False, "elevation": False, "roads": False, "places": False}
     for key, label, tip, _on in md.LAYER_INFO:
         assert label and len(tip) > 20
 

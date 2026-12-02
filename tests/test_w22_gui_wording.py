@@ -245,29 +245,32 @@ class TestRunDialogSettings:
 # ── B0: Min. support, selection, presets ────────────────────────────────────────────────────────────────────────
 
 class TestMinSupportWording:
-    def test_tooltip_says_default_hides_and_lists_levels(self, _qapp):
-        from fillet.gui.main_window import FilletMainWindow
-        from fillet.gui.tree_graphics import _SUPPORT_LEVELS
-        tip = FilletMainWindow._support_filter_tooltip()
-        assert "HIDES" in tip and "Confident (default)" in tip and "choose All" in tip
-        for lvl in ("moderate", "confident", "high"):
-            v = _SUPPORT_LEVELS[lvl]
-            assert f"at least {v['reads']} reads" in tip and f"{v['damage']:g}" in tip and f"{v['posterior']:g}" in tip
-        assert "evidence tier 6" in tip.lower() or "flagged" in tip.lower()   # W24: flagged is tier 6 (0 in older files)
-
-    def test_selection_menu_is_honest_and_old_preset_keys_work(self, _qapp):
+    def test_toolbar_has_evidence_filter_not_the_old_min_support_combo(self, _qapp):
         from fillet.gui.main_window import FilletMainWindow
         win = FilletMainWindow()
         try:
-            act = [a for a in win._sel_menu.actions() if "well-suppor" in a.text()][0]
-            tip = act.toolTip()
-            assert "about a third of the taxa (35.3%; 50.5% of direct reads)" in tip and "45%" not in tip and "not an authenticity verdict" in tip   # W74: 12-library FINAL gated share
-            assert "1 of 361" in tip and "not a guarantee" in tip
-            for key in ("authenticated", "well_supported", "Authenticated taxa", "well-supported",
-                        "Well-supported (evidence tiers 1–2)"):
-                win._support_combo.setCurrentIndex(0)
+            assert not hasattr(win, "_support_combo")
+            assert win._tier_strip.max_tier() == 6 and win._btn_evidence.text().startswith("Filter")
+            tip = win._btn_evidence.toolTip()
+            assert "minimum tier" in tip.lower() and len(tip) < 200
+        finally:
+            win.close()
+            win.deleteLater()
+
+    def test_selection_menu_uses_the_six_tier_scheme(self, _qapp):
+        from fillet.gui.main_window import FilletMainWindow
+        win = FilletMainWindow()
+        try:
+            assert not [a for a in win._sel_menu.actions() if "well-suppor" in a.text().lower()]
+            sub = win._sel_tier_menu
+            texts = [a.text() for a in sub.actions()]
+            assert any("T1 only" in t for t in texts) and any("T1 to" in t and "T3" in t for t in texts), texts
+            for a in sub.actions():
+                assert 0 < len(a.toolTip()) <= 200 and "verdict" not in a.text().lower()
+            for key in ("t1", "t1_t2", "t1_t3"):
+                win._set_evidence_filter(max_tier=6, min_reads=0)
                 assert win.apply_preset(key), key
-                assert win._support_combo.currentData() == "confident", key
+            assert win.evidence_filter()[0] == 3
         finally:
             win.close()
             win.deleteLater()

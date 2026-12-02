@@ -19,6 +19,7 @@ from fillet.wizard import emit
 from fillet.wizard import metasites
 from fillet.wizard import plauscheck
 from fillet.wizard import plausmodel as pm
+from fillet.wizard import regionmodel as rm
 from fillet.wizard import sheetfacts
 from fillet.wizard import templates as tpl
 from fillet.wizard.issues import Issue
@@ -214,6 +215,13 @@ class PlausibilityPage(RowPageBase):
         self.register_field(pm.PER_SAMPLE_ID, self.radio_per)
         lay.addWidget(self.mode_block)
 
+        # ---- GBIF record types (--gbif-basis)
+        from .widgets.gbif_basis import GbifBasisBox
+        self.basis_box = GbifBasisBox()
+        self.basis_box.changed.connect(self._on_basis)
+        lay.addWidget(self.basis_box)
+        self.register_field("gbif-basis", self.basis_box)
+
         # ---- inputs block
         self.inputs_block = QGroupBox("Your own lists and tables (optional)")
         self.inputs_layout = QVBoxLayout(self.inputs_block)
@@ -367,7 +375,8 @@ class PlausibilityPage(RowPageBase):
         box = warning_box(PER_SAMPLE_BANNER)
         self.use_regional_button = QPushButton(USE_REGIONAL_TEXT)
         self.use_regional_button.setAutoDefault(False)
-        self.use_regional_button.setToolTip(USE_REGIONAL_TIP)
+        from ..explainer_widgets import set_short_tip
+        set_short_tip(self.use_regional_button, "plaus_table_mode")
         self.use_regional_button.clicked.connect(lambda _checked=False: self.use_regional_mode())
         box.layout().addWidget(self.use_regional_button, 0, Qt.AlignmentFlag.AlignLeft)
         box.setVisible(False)
@@ -1270,12 +1279,34 @@ class PlausibilityPage(RowPageBase):
         self.banner.setText(text or "")
         self.banner.setVisible(bool(text))
 
+    def _on_basis(self, value: str) -> None:
+        """The GBIF record-type boxes changed: store ``--gbif-basis`` (nothing ticked goes back to the default)."""
+        if self._state is None or self._loading:
+            return
+        if not value:
+            self.basis_box.set_value(",".join(rm.GBIF_DEFAULT_BASIS))
+            return
+        try:
+            self._state.set_option("gbif-basis", value)
+        except KeyError:
+            return
+        self.emit_changed("plausibility")
+
+    def _load_basis(self, state: Any) -> None:
+        try:
+            value = state.get_option("gbif-basis")
+        except KeyError:
+            value = None
+        self.basis_box.set_value(str(value or ",".join(rm.GBIF_DEFAULT_BASIS)))
+        self.basis_box.setVisible(state.workflow == "batch")
+
     def set_state(self, state: Any) -> None:
         self._state = state
         if self._built_for != state.workflow:
             self._build_rows(state)
         else:
             self.refresh_rows()
+        self._load_basis(state)
         self._restore_site_settings()
         pm.apply_new_run_default(state)                    # no-op unless plausmodel.NEW_RUN_DEFAULT_MODE is changed
         self._load_mode()

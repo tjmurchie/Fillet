@@ -7,12 +7,12 @@ Every `?` button and "Learn more" link in the Fillet GUI opens one of the pages 
 ## Contents
 
 - **Tree view**: [Node badges](#explainer-tree-badges), [Colour by](#explainer-tree-color-by), [Reading a tree node](#explainer-tree-node)
-- **Toolbar and filters**: [Min. support filter](#explainer-toolbar-min-support), [Rank and Clade filters](#explainer-toolbar-rank-clade)
+- **Toolbar and filters**: [Evidence tier and read filter](#explainer-toolbar-evidence-filter), [Rank and Clade filters](#explainer-toolbar-rank-clade)
 - **Taxon details panel**: [Coverage and pile-up rows](#explainer-details-coverage), [Damage rows](#explainer-details-damage), [Direct, clade and weighted reads](#explainer-details-reads), [Reading the Taxon details table](#explainer-details-table), [Conflicted reads (amber wave badge)](#explainer-details-conflicted), [Abundance and support rows](#explainer-details-support), [Deconvolution and child distribution rows](#explainer-details-deconvolution)
 - **Evidence tier**: [Evidence tier](#explainer-tier-evidence), [The tier legend and badges](#explainer-tier-legend), [Evidence heatmap](#explainer-tier-heatmap), [Tier symbols on the charts](#explainer-tier-overlay)
 - **Display options**: [Count, Norm and Node scale](#explainer-display-count-norm), [Labels and the label filter](#explainer-display-labels), [Layout and node shape](#explainer-display-layout-shape)
-- **Selection, presets and review marks**: [Review marks](#explainer-review-marks), [Presets and selection shortcuts](#explainer-selection-presets)
-- **Samples**: [Sample types and metadata](#explainer-samples-types)
+- **Selection, presets and review marks**: [Review marks](#explainer-review-marks), [Presets and selection shortcuts](#explainer-selection-presets), [Mark a taxon as T6 (user contaminant)](#explainer-tier-user-t6)
+- **Samples**: [Metadata tab and the sample sheet](#explainer-samples-sheet-metadata), [Sample types and metadata](#explainer-samples-types)
 - **Top Taxa**: [Top Taxa tab](#explainer-toptaxa-table)
 - **Damage plot and fragment length**: [Fragment length](#explainer-damage-fragment-length), [Reading the damage plot](#explainer-damage-plot)
 - **Coverage plot**: [Reading the coverage plot](#explainer-coverage-plot)
@@ -23,6 +23,7 @@ Every `?` button and "Learn more" link in the Fillet GUI opens one of the pages 
 - **Plausibility audit**: [Plausibility audit](#explainer-plausibility-audit)
 - **Run dialog**: [Classification settings (RELIC-LCA)](#explainer-run-relic-lca), [Aligner and screening settings](#explainer-run-aligner-screening), [Damage mode](#explainer-run-damage-mode), [EM iterations](#explainer-run-em-iterations), [Min alignment length](#explainer-run-min-aln-len), [Min bitscore](#explainer-run-min-bitscore), [Min node posterior](#explainer-run-min-node-posterior), [Min % identity](#explainer-run-min-pident), [Top bitscore fraction](#explainer-run-top-bitscore-fraction)
 - **Export**: [The authenticity overview PDF](#explainer-export-auth-overview), [Export theme](#explainer-export-theme)
+- **Simulation summary and explorer**: [The Simulation Explorer](#explainer-sim-explorer), [FP magnets](#explainer-sim-fp-magnets), [Per-Taxon table](#explainer-sim-per-taxon), [Scorecard](#explainer-sim-scorecard), [Simulation summary tab](#explainer-sim-summary), [Cross-scenario comparison](#explainer-sim-cross-scenario), [Confusion breakdown](#explainer-sim-fp-confusion), [Origin vs Called](#explainer-sim-fp-origin-called), [FP reads and the alignment inspector](#explainer-sim-fp-reads), [Severity bands](#explainer-sim-severity)
 
 ## Tree view
 
@@ -31,35 +32,35 @@ Every `?` button and "Learn more" link in the Fillet GUI opens one of the pages 
 
 *Id `tree.badges`*
 
-> The small icon strip beside a tree node: evidence tier, your review mark, ecological context and read caveats.
+> Small icons around a tree node's rim: evidence tier, your review mark, ecological context and read caveats.
 
-Beside each node sits a short strip of small icons, in four families: the evidence tier, your own review mark, ecological context and read caveats. The strip never covers the node, keeps the same size at any zoom, and shows regardless of the colour mode.
+Small icons sit around the rim of each node, in four families, clockwise from the upper right: the evidence tier (upper right), your own review mark (lower right), ecological context (lower left) and read caveats (upper left). Each keeps one fixed pixel size at any zoom or node size, never covers the node centre, and shows regardless of the colour mode. On tiny nodes the badges are pushed outward so they still touch the rim, and labels and the +N collapsed count step aside so they never sit under a badge.
 
-| Family (strip order) | Icon | Meaning |
+| Family (slot) | Icon | Meaning |
 | --- | --- | --- |
-| 1 Evidence tier | hexagon, pentagon, square, diamond, triangle (each with a black outline) or a red X | the [evidence tier](#explainer-tier-legend) of the taxon; shown on every node with reads |
-| 2 Your review | rounded tag: green check, grey question mark, red cross, or violet open C | your own review mark (reviewed, uncertain, rejected, contaminant); see [Review marks](#explainer-review-marks) |
-| 3 Ecological context | teal disc with a circle and grid lines | the taxon is on the regional species list (GBIF or your regional table) |
-| 3 Ecological context | teal disc with a bone | a fossil or palaeo record supports the taxon (also drawn when the taxon is on the regional list as well) |
-| 3 Ecological context | hollow orange ring with an exclamation mark | a plausibility check doubted the taxon; see [Plausibility audit](#explainer-plausibility-audit) |
-| 4 Read caveats | amber disc with a wave | at least half of its direct reads are [conflicted](#explainer-details-conflicted): treat as tentative |
-| 4 Read caveats | amber disc, left half filled | the node went through [deconvolution](#explainer-details-deconvolution) |
-| 4 Read caveats | split disc with a wave | both of the above |
+| 1 Evidence tier (upper right) | hexagon, pentagon, square, diamond, triangle (each with a black outline) or a red X | the [evidence tier](#explainer-tier-legend) of the taxon; shown on every node with reads |
+| 2 Your review (lower right) | rounded tag: green check, grey question mark, red cross, or violet open C | your own review mark (reviewed, uncertain, rejected, contaminant); see [Review marks](#explainer-review-marks) |
+| 3 Ecological context (lower left) | teal disc with a circle and grid lines | the taxon is on the regional species list (GBIF or your regional table) |
+| 3 Ecological context (lower left) | teal disc with a bone | a fossil or palaeo record supports the taxon (also drawn when the taxon is on the regional list as well) |
+| 3 Ecological context (lower left) | hollow orange ring with an exclamation mark | a plausibility check doubted the taxon; see [Plausibility audit](#explainer-plausibility-audit) |
+| 4 Read caveats (upper left) | amber disc with a wave | at least half of its direct reads are [conflicted](#explainer-details-conflicted): treat as tentative |
+| 4 Read caveats (upper left) | amber disc, left half filled | the node went through [deconvolution](#explainer-details-deconvolution) |
+| 4 Read caveats (upper left) | split disc with a wave | both of the above |
 
 The flagged ring points you to the Plausibility Audit tab; it is not a verdict by itself, and it is never shown together with the regional-list icon. Every icon is drawn from vector shapes (no emoji, no special font), so it looks the same on every computer.
 
-#### Controlling the strip
+#### Controlling the badges
 
 In the Display panel (Node badges): tick or untick each family, set the badge size (9 to 20 pixels, default 12), choose the detail level and the colour intensity. The detail levels are:
 
-- Auto (the default): only the tier symbol and warnings while the tree is zoomed out; the full strip when you zoom in, hover a node or select it.
+- Auto (the default): only the tier symbol and warnings while the tree is zoomed out; every badge when you zoom in, hover a node or select it.
 - Always all: everything at every zoom.
 - Warnings only: the tier symbol plus rejected or contaminant marks, flagged context and read caveats.
-- Hidden: no strip at all (a clean figure export).
+- Hidden: no badges at all (a clean figure export).
 
 #### In the Legend
 
-The Legend dock paints the very same icons, grouped by family, with the number of nodes in the open file. By default it lists only what occurs in the file; tick Show all entries to see the rest. In the tier colour mode the node fill is the same colour as the tier icon.
+The Legend dock paints the very same icons, grouped by family, with the number of nodes in the open file. By default it lists only what occurs in the file; tick Show all entries to see the rest. Every Legend row has a tool-tip, and each section heading has a ? help button. In the tier colour mode the node fill is the same colour as the tier icon.
 
 See also: [Reading a tree node](#explainer-tree-node), [The tier legend and badges](#explainer-tier-legend), [Review marks](#explainer-review-marks), [Plausibility audit](#explainer-plausibility-audit), [Conflicted reads (amber wave badge)](#explainer-details-conflicted)
 
@@ -70,32 +71,32 @@ See also: [Reading a tree node](#explainer-tree-node), [The tier legend and badg
 
 > Chooses the one metric that colours tree nodes; the legend shows exactly what each colour means.
 
-Colour shows one metric at a time. Evidence tier is the default. Switch the mode in the Display panel; the Legend dock always shows the key for the mode you are in.
+Colour shows one metric at a time. Evidence tier is the default. Switch the mode in the Display panel; the Legend dock always shows the key for the mode you are in, and its Colour tree by box switches the mode too.
 
 #### The modes
 
 - Evidence tier: the tier colour of the taxon (see [the tier legend](#explainer-tier-legend)).
-- Support: by read count and flags. Green: 100 reads or more with no conflict flags; gold: 10 to 99 reads; orange: fewer than 10 reads, or conflicted reads present, or the taxon's family is absent from the sample's dominant groups (incongruent); red: a low-read-support flag. This is the colour mode named Support; it is different from the Min. support filter, which hides taxa (see [Min. support](#explainer-toolbar-min-support)).
-- Damage: by the pooled C to T rate over the first 5 aligned positions. Green at 0.10 or more, gold at 0.05, orange at 0.02, red below. Files without that figure fall back to the mean damage score. Absolute rates, calibrated on whole-read alignments; the library-relative judgement is the Damage spoke.
+- Support: by read count and flags. Green: 100 reads or more with no conflict flags; gold: 10 to 99 reads; orange: fewer than 10 reads, or conflicted reads present, or the taxon's family is absent from the sample's dominant groups (incongruent); red: a low-read-support flag. This is the colour mode named Support; it is different from the Evidence tier and read filter, which hides taxa (see [Evidence filter](#explainer-toolbar-evidence-filter)).
+- Damage: the node's Damage spoke itself, with the same number, thresholds and colours as the spider chart. The spoke is the lower 95% bound of the terminal C to T and G to A rate, minus the interior background (the excess), mapped to 0 to 1. The node takes the spoke's five zone colours. For whole-read alignment: green at an excess of about 5% or more, yellow-green from 3.5%, yellow from 2%, orange from 1%, red below 1%. Grey means damage cannot be assessed (fewer than 20 terminal observations, or a UDG-treated library). Grey is never drawn as red 'no damage'. With local alignment the same zones sit at lower values (green from about 1.5%); the Legend quotes the cut-offs for the open file.
 - Blank frac: green with no blank reads; gold for any; orange at 0.1 or more; red at 0.3 or more.
 - Posterior: green at 0.90 or more, gold at 0.70, orange at 0.50, red below. These are the same posterior bands as the coverage stripes and the Authentication tab.
 - Sample (dominant): the colour of the sample that contributes the most reads.
-- Simulation truth and Simulation truth (flat): only meaningful for a run scored against simulated reads. Green is correct, orange and red are false positives; the flat version shows only the dominant outcome. Without simulation data, nodes are grey.
+- Simulation truth (pie per node) and Simulation truth (dominant outcome): only meaningful for a run scored against simulated reads. Green is correct, orange and red are false positives; the pie version splits a node into its mixed outcomes, the dominant-outcome version shows one flat colour per node. Without simulation data, nodes are grey. The Legend swatches for these modes are circles, like the tree nodes.
 
 Grey means no reads or no data for that mode.
 
-**Limits.** These cut-offs are display choices for quick scanning, chosen by hand; only the Damage mode thresholds were calibrated (on whole-read alignments). They are not statistical tests.
+**Limits.** These cut-offs are display choices for quick scanning, chosen by hand; the Damage mode uses the Damage spoke's own calibrated scale. They are not statistical tests.
 
-See also: [Reading a tree node](#explainer-tree-node), [The tier legend and badges](#explainer-tier-legend), [Min. support filter](#explainer-toolbar-min-support), [Damage rows](#explainer-details-damage)
+See also: [Reading a tree node](#explainer-tree-node), [The tier legend and badges](#explainer-tier-legend), [Evidence tier and read filter](#explainer-toolbar-evidence-filter), [Damage rows](#explainer-details-damage)
 
 <a id="explainer-tree-node"></a>
 ### Reading a tree node
 
 *Id `tree.node`*
 
-> Size shows reads, colour shows the metric you chose, and a small badge strip beside the node shows extra evidence.
+> Size shows reads, colour shows the metric you chose, and small badges around the node rim show extra evidence.
 
-Each node is a taxon. Its size follows the number of reads, its colour shows one metric at a time, and small badges beside it show extra evidence or your own marks.
+Each node is a taxon. Its size follows the number of reads, its colour shows one metric at a time, and small badges around its rim show extra evidence or your own marks.
 
 #### Size and shape
 
@@ -108,53 +109,49 @@ Colour shows one metric at a time: see [Colour by](#explainer-tree-color-by). Ho
 
 #### Badges and collapse triangle
 
-A strip of small badges beside the node adds extra evidence or your own marks: see [Node badges](#explainer-tree-badges). A triangle with a number on a collapsed node shows how many descendants are hidden.
+Small badges around the node rim add extra evidence or your own marks: see [Node badges](#explainer-tree-badges). A triangle with a number on a collapsed node shows how many descendants are hidden.
 
 #### What the tree hides
 
-Some taxa may be hidden by [Min. support](#explainer-toolbar-min-support) and the Rank and Clade filters.
+Some taxa may be hidden by [Evidence filter](#explainer-toolbar-evidence-filter) and the Rank and Clade filters.
 
-See also: [Node badges](#explainer-tree-badges), [Colour by](#explainer-tree-color-by), [Count, Norm and Node scale](#explainer-display-count-norm), [Min. support filter](#explainer-toolbar-min-support), [Reading the Taxon details table](#explainer-details-table)
+See also: [Node badges](#explainer-tree-badges), [Colour by](#explainer-tree-color-by), [Count, Norm and Node scale](#explainer-display-count-norm), [Evidence tier and read filter](#explainer-toolbar-evidence-filter), [Reading the Taxon details table](#explainer-details-table)
 
 ## Toolbar and filters
 
-<a id="explainer-toolbar-min-support"></a>
-### Min. support filter
+<a id="explainer-toolbar-evidence-filter"></a>
+### Evidence tier and read filter
 
-*Id `toolbar.min_support`*
+*Id `toolbar.evidence_filter`*
 
-> Hides weakly supported taxa from the tree; the default, Confident, hides some taxa when a file first opens.
+> Hides taxa below a minimum evidence tier (T1 to T6) and/or minimum read count. Default: everything shown.
 
-This filter hides taxa that are weakly supported, and it is already on when a file first opens: the default, Confident, keeps only taxa with at least 20 reads and evidence tier 1 to 4, that also show some damage or a high posterior. Choose All to see everything.
+The tier symbols in the toolbar set a minimum evidence tier: click T3 and taxa of tier 4, 5 and 6 are hidden. The Filter button opens a small window where you also set a minimum number of direct reads. By default nothing is hidden. It only changes what you see; nothing is reclassified.
 
-#### The levels
+#### The two settings
 
-| Level | What a taxon needs to stay visible |
-| --- | --- |
-| All | nothing: no taxon is hidden |
-| 3 reads or more | at least 3 reads; nothing else |
-| 10 reads or more | at least 10 reads; nothing else |
-| Moderate | at least 10 reads, and (mean damage at least 0.02 or mean posterior at least 0.7), and any evidence tier except flagged |
-| Confident (default) | at least 20 reads, and (mean damage at least 0.05 or mean posterior at least 0.8), and evidence tier 1 to 4 |
-| High | at least 50 reads, and (mean damage at least 0.1 or mean posterior at least 0.85), and evidence tier 1 to 3 |
-| Flagged | only taxa that carry a quality flag |
+- Minimum evidence tier: T1 is the strongest tier and T6 the weakest (flagged, Blank-associated). Choosing Tn shows T1 to Tn and hides the rest; choosing T6 (the default) shows every tier. Files made by older versions call the flagged group tier 0; it is treated as T6. A taxon with no tier is never hidden by this rule.
+- Minimum read count: taxa with fewer reads are hidden. The window lets you count DIRECT reads (reads assigned to the taxon itself, the default) or CUMULATIVE reads (the taxon plus everything below it). 0 means no limit.
+- A taxon must pass both settings to be shown.
 
-#### How it works
+#### What is hidden where
 
-- The read count here is the clade count (the taxon plus everything below it).
-- Damage OR posterior is enough: a taxon passes the middle levels if its mean damage reaches the damage figure or its mean posterior reaches the posterior figure, so a well-supported undamaged taxon is not hidden by the damage rule alone.
-- Damage here is the mean damage score as a fraction (0.05 is 5 percent). See [Damage rows](#explainer-details-damage).
-- A flagged taxon (evidence tier 6, or 0 in older files) never passes Moderate, Confident or High.
-- A taxon that fails is pruned. Its ancestors stay as long as any descendant passes, and the Unclassified branch is always shown.
-- The table (list) view applies the same levels to each taxon's own numbers, so tree and table agree. In the list there is no ancestor rule: each row passes or fails by itself. The Top Taxa tab has no support filter; see [Top Taxa](#explainer-toptaxa-table).
+- Tree: a hidden taxon that still has a shown descendant stays as a connecting ancestor so the tree is not broken; the root and the Unclassified branch are never hidden.
+- Table (list) view: each row passes or fails on its own numbers; there is no ancestor rule.
+- Other tabs (Top Taxa, Data, Analyze, Krona) list every taxon; they do not use this filter. While the filter is active, the Top Taxa, Data and Analyze views show a 'Filter active' note to say so.
+- The tier used is each taxon's effective tier: a taxon you marked T6 yourself counts as T6 (see [Mark as T6](#explainer-tier-user-t6)).
 
-#### To see everything
+#### Quick settings
 
-Choose All. The Presets menu and the Display panel (Min reads, Min damage) combine with this filter; see [Presets and selection](#explainer-selection-presets).
+The Filter window and the Presets menu share one list of tier presets, named with the tier symbols: T1 only; T1 to T2; T1 to T3; T1 to T3 with at least 10 reads; any tier with at least 10 reads; any tier with at least 100 reads. See [Presets and selection](#explainer-selection-presets).
 
-**Limits.** The levels are conventional cut-offs chosen by hand for typical ancient-DNA data; they have not been calibrated on a benchmark. The damage figures were set when the damage score scale was about four times lower (local alignment); under whole-read alignment most taxa of a damaged library pass them, so the posterior and read-count rules do most of the work. A real, rare taxon with few reads or in an undamaged library may be hidden at Confident; check All before concluding something is absent.
+#### Saved between sessions
 
-See also: [Evidence tier](#explainer-tier-evidence), [Presets and selection shortcuts](#explainer-selection-presets), [Rank and Clade filters](#explainer-toolbar-rank-clade), [Damage rows](#explainer-details-damage)
+The settings are remembered with your other display options. Use Show everything in the window to reset them.
+
+**Limits.** The tier is a tally of evidence lines, not a probability (see [Evidence tier](#explainer-tier-evidence)). A real, rare taxon with few reads or in an undamaged library can sit in a weak tier; look at everything before concluding something is absent.
+
+See also: [Evidence tier](#explainer-tier-evidence), [The tier legend and badges](#explainer-tier-legend), [Presets and selection shortcuts](#explainer-selection-presets), [Rank and Clade filters](#explainer-toolbar-rank-clade), [Colour by](#explainer-tree-color-by)
 
 <a id="explainer-toolbar-rank-clade"></a>
 ### Rank and Clade filters
@@ -166,9 +163,9 @@ See also: [Evidence tier](#explainer-tier-evidence), [Presets and selection shor
 Rank decides how deep the tree is drawn (for example, collapse below family). Clade shows only one major group such as animals or bacteria. Neither deletes anything: they only change the view.
 
 - Rank: shows nodes at the chosen rank and above; 'all' shows every node, 'family' collapses below family level.
-- Clade: focuses on a group (Bacteria, Archaea, Eukaryota, Animals, Plants, Fungi, Viruses). Nodes outside it are collapsed. It works together with Rank and with [Min. support](#explainer-toolbar-min-support).
+- Clade: focuses on a group (Bacteria, Archaea, Eukaryota, Animals, Plants, Fungi, Viruses). Nodes outside it are collapsed. It works together with Rank and with [Evidence filter](#explainer-toolbar-evidence-filter).
 
-See also: [Min. support filter](#explainer-toolbar-min-support)
+See also: [Evidence tier and read filter](#explainer-toolbar-evidence-filter)
 
 ## Taxon details panel
 
@@ -219,7 +216,7 @@ Very old DNA is chemically worn at the ends of fragments. The damage rows say ho
 
 See deamination and UDG treatment: a fully UDG-treated library cannot show damage.
 
-**Limits.** In one benchmark, bacteria in a damaged library sat near 5 to 9 percent mean damage while a divergent modern taxon in an undamaged library reached about 3 percent. So compare with the library tick on the Damage spoke, not with a fixed cut-off. The Min damage filter of the Display panel, and the Well-supported / Damaged only presets, use this mean damage score as a fraction (0.05 is 5 percent).
+**Limits.** In one benchmark, bacteria in a damaged library sat near 5 to 9 percent mean damage while a divergent modern taxon in an undamaged library reached about 3 percent. So compare with the library tick on the Damage spoke, not with a fixed cut-off. The Min damage filter of the Display panel, and the Damaged only preset, use this mean damage score as a fraction (0.05 is 5 percent).
 
 See also: [Reading the Taxon details table](#explainer-details-table), [Reading the damage plot](#explainer-damage-plot), [Evidence tier](#explainer-tier-evidence)
 
@@ -242,7 +239,7 @@ Direct reads were assigned to exactly this taxon. Clade reads are the direct rea
 
 #### Which count does the tree use?
 
-Node size and the Min. support filter use the clade count by default; the Display option Count can switch to direct reads. See [Count, norm and scale](#explainer-display-count-norm) and [Min. support](#explainer-toolbar-min-support).
+Node size uses the clade count by default and the Display option Count can switch it to direct reads; the evidence filter's read minimum has its own choice of direct or cumulative reads. See [Count, norm and scale](#explainer-display-count-norm) and [Evidence filter](#explainer-toolbar-evidence-filter).
 
 **Limits.** Counts depend on the database: a missing species makes its reads fall back to a broader group.
 
@@ -391,7 +388,7 @@ See the key and glyphs on the tree in [The tier legend](#explainer-tier-legend).
 
 **Limits.** The tier thresholds are provisional scheme c6: calibrated on simulated benchmarks, not yet validated on real data. In simulated libraries tier 1 held about a third of the taxa (35.3%; 50.5% of direct reads) across the twelve simulated libraries. Across the twelve simulated libraries 1 of 361 tier-1 taxa was a false positive (a call to a sister species of the true one, with every assessable evidence line met), 0 of 190 tier-2 taxa and 3 of 467 tier-3 taxa. The nine libraries used for calibration gave 0 of 235, 0 of 147 and 1 of 308 (in-sample), and the two libraries not used for any tuning (New Zealand and East Africa) gave 1 of 88 tier-1 taxa. A tier cannot catch a call to a near-identical sister species. Tier 1 is therefore not a guarantee. Tiers describe called taxa after the classifier's gates; lower tiers (3 to 5) are not an FP-free guarantee. Always read the tier together with the spider chart, the coverage and damage plots, and your blanks.
 
-See also: [The tier legend and badges](#explainer-tier-legend), [Min. support filter](#explainer-toolbar-min-support), [Colour by](#explainer-tree-color-by), [Presets and selection shortcuts](#explainer-selection-presets)
+See also: [The tier legend and badges](#explainer-tier-legend), [Evidence tier and read filter](#explainer-toolbar-evidence-filter), [Colour by](#explainer-tree-color-by), [Presets and selection shortcuts](#explainer-selection-presets)
 
 <a id="explainer-tier-legend"></a>
 ### The tier legend and badges
@@ -400,7 +397,7 @@ See also: [The tier legend and badges](#explainer-tier-legend), [Min. support fi
 
 > Each evidence tier has a badge shape and a colour; the same pair is used on tree nodes, the legend and the tooltips.
 
-Every tier has one badge and one colour. The badge is the first icon of the strip beside a tree node, and in the evidence-tier colour mode the node fill uses the same colour. The same shapes and colours appear in the legend, the hover text and the Top Taxa T column.
+Every tier has one badge and one colour. The badge sits on the upper right rim of a tree node, and in the evidence-tier colour mode the node fill uses the same colour. The same shapes and colours appear in the legend, the hover text and the Top Taxa T column.
 
 | Badge | Colour | Evidence tier | In one phrase |
 | --- | --- | --- | --- |
@@ -483,6 +480,10 @@ Count picks which read count to use (clade total or direct). Norm picks the unit
 - Linear: emphasises the dominant taxa.
 - Log: evens out very large differences, so small taxa stay visible next to huge ones.
 
+#### Node size key in the Legend
+
+The Legend has a Node size key: it shows four or five example nodes with their read counts at the real on-screen size, a Size slider (25 to 300 percent, 100 percent is the standard size) and a Scaling selector (Linear / Square root / Log). The Scaling selector and the Display panel's Node scale combo are the same setting. The defaults (100 percent, Square root) reproduce the previous node sizes exactly.
+
 See also: [Reading a tree node](#explainer-tree-node), [Direct, clade and weighted reads](#explainer-details-reads), [Labels and the label filter](#explainer-display-labels)
 
 <a id="explainer-display-labels"></a>
@@ -534,9 +535,10 @@ See also: [Reading a tree node](#explainer-tree-node), [Colour by](#explainer-tr
 
 Right-click a node and choose Mark as to tag it: reviewed, uncertain, rejected or contaminant. The tag is a note to yourself, drawn as a small badge on the tree and shown in the table. It does not change the classification or the evidence tier.
 
-- The mark is drawn as a small rounded tag in the badge strip beside the node: a green check, a grey question mark, a red cross, or a violet open C. See [Node badges](#explainer-tree-badges); the Legend lists them with the number of marks in the open file.
+- The mark is drawn as a small rounded tag on the lower right rim of the node: a green check, a grey question mark, a red cross, or a violet open C. See [Node badges](#explainer-tree-badges); the Legend lists them with the number of marks in the open file.
 - Marks are remembered on this computer for this file, and are included when you save a Fillet project file, so you can reopen the file later with your marks.
 - To remove one, right-click the node and choose Clear mark.
+- To change the tier itself, use Mark as T6 (user contaminant) in the same menu; see [Mark as T6](#explainer-tier-user-t6).
 - A contaminant mark in the viewer does not feed back into the classifier. A contaminants file given when a run is made is a separate thing: it flags the listed taxa in all outputs, and they receive the flagged tier (tier 6).
 
 See Review mark.
@@ -556,25 +558,60 @@ A preset changes filters (what is shown). A selection highlights taxa (which one
 
 #### Presets menu
 
-- Well-supported: at least 10 reads, mean damage at least 0.05, and Min. support set to Confident. It filters on those numbers, not on the evidence tier.
+- The tier presets follow the six evidence tiers: T1 very high confidence, T2 high confidence, T3 supported, T4 tentative, T5 weak support, T6 flagged (Blank-associated). They are named with the tier symbols: T1 only; T1 to T2; T1 to T3; T1 to T3 with at least 10 reads; any tier with at least 10 reads; any tier with at least 100 reads. They set the minimum evidence tier and the minimum number of direct reads of the [Evidence filter](#explainer-toolbar-evidence-filter) and clear the other filters. A taxon you marked T6 yourself counts as T6. They are filters on view, not authenticity verdicts.
 - Damaged only: mean damage at least 0.10, with the other filters cleared.
 - Flagged only: shows taxa that carry a quality flag.
 - Reset all filters: back to showing everything at family level.
 
 #### Select menu
 
-- Select well-supported (evidence tiers 1 and 2): highlights taxa whose evidence tier is 1 or 2. See [Evidence tier](#explainer-tier-evidence). It is a tally, not an authenticity verdict.
+- Select by evidence tier: the same six entries as the tier presets, but they highlight the matching taxa (using each taxon's effective tier) instead of hiding the others. See [Evidence tier](#explainer-tier-evidence). It is a tally, not an authenticity verdict.
 - Select top N by reads, by rank, by read or posterior threshold, damaged taxa, or the subtree of a taxon; you can save a selection under a name and load it later.
 
 Selected taxa can be exported or extracted; see the right-click menu of a node.
 
-See also [Min. support](#explainer-toolbar-min-support), which presets set for you.
+See also [Evidence filter](#explainer-toolbar-evidence-filter), which presets set for you.
 
-**Limits.** The preset numbers (10 reads, 0.05, 0.10) are conventional starting points chosen by hand, not calibrated on a benchmark (and the damage figure was set when the damage score scale was about four times lower); they filter on numbers and say nothing about authenticity by themselves.
+**Limits.** The preset read counts (10, 100) and the damage figure (0.10) are conventional starting points chosen by hand, not calibrated on a benchmark; they filter on numbers and say nothing about authenticity by themselves.
 
-See also: [Min. support filter](#explainer-toolbar-min-support), [Evidence tier](#explainer-tier-evidence), [Review marks](#explainer-review-marks)
+See also: [Evidence tier and read filter](#explainer-toolbar-evidence-filter), [Evidence tier](#explainer-tier-evidence), [Review marks](#explainer-review-marks)
+
+<a id="explainer-tier-user-t6"></a>
+### Mark a taxon as T6 (user contaminant)
+
+*Id `tier.user_t6`*
+
+> Your own, reversible T6 for a taxon you judge to be contamination; the computed tier stays stored.
+
+Right-click a node and choose Mark as T6 (user contaminant) to set its evidence tier to T6 yourself, for that node or for that node and every taxon below it. The computed tier is never overwritten: Restore computed tier takes your mark away.
+
+- A taxon you set shows tier T6 (the flagged, Blank-associated symbol) with a small violet dot on the badge. Its hover card says 'computed T2, user-set T6' (or whatever the computed tier was).
+- The tier filter, the badges and the Legend counts, the Top Taxa and Data views and the exports all use this effective tier. The Data view and the CSV export carry both the effective and the computed tier, so nothing is lost.
+- 'This node and all descendants' marks the taxa below the node as the tree is at that moment; taxa that appear later are not added. Restore computed tier (this node, or node and descendants) removes the mark again.
+- The mark is stored with your other marks on this computer, per file, and is saved in a Fillet project file. It never changes the classification, the reads or any score, and it is not written into the results file.
+- It is separate from the Contaminant review mark (the violet C), which is only a note; a T6 mark changes the tier shown.
+
+**Limits.** Your T6 mark is your judgement, not a computed result. It does not travel inside the .fillet file, so a colleague opening the file does not see it unless you share the project file.
+
+See also: [Review marks](#explainer-review-marks), [Evidence tier](#explainer-tier-evidence), [Evidence tier and read filter](#explainer-toolbar-evidence-filter)
 
 ## Samples
+
+<a id="explainer-samples-sheet-metadata"></a>
+### Metadata tab and the sample sheet
+
+*Id `samples.sheet_metadata`*
+
+> Shows what you entered about each sample in the launch wizard (age, site, coordinates ...), plus your own notes.
+
+The upper table repeats the launch wizard's sample sheet for the samples in this file, read-only. The lower table is for your own notes, saved on this computer.
+
+- The sheet values come from the copy of the sheet that the run saved in its Metadata folder (next to the Libraries folder). Samples are matched by library ID.
+- A file that was moved away from its run folder, or made by an older version, has no sheet; the tab then says so and shows only your notes. Fillet does not look for the sheet anywhere else.
+- Columns that you added to the sheet show up too; file paths and pipeline switches are left out.
+- To change the sheet values, edit the sheet in the launch wizard and run again; edits here go to your own notes only.
+
+See also: [Sample types and metadata](#explainer-samples-types)
 
 <a id="explainer-samples-types"></a>
 ### Sample types and metadata
@@ -611,7 +648,7 @@ The Top Taxa tab lists the most read-rich taxa in each kingdom. Click a row to s
 - Each kingdom section (Bacteria, Animals, Plants, Fungi, Eukaryota (other eukaryotes such as protists), Archaea, Viruses, Other) shows its top 10 rows by reads; expanding a row shows up to 15 children.
 - Reads: the clade read count (the taxon and everything below it). See [Direct, clade and weighted reads](#explainer-details-reads).
 - T: the [evidence tier badge](#explainer-tier-legend). The sub-rows under a species show assembly readiness A to D instead, which is a different scale: see [Assembly readiness](#explainer-assembly-readiness).
-- Search filters by name. This tab does not use the Min. support filter.
+- Search filters by name. This tab does not use the evidence-tier filter.
 
 See also: [The tier legend and badges](#explainer-tier-legend), [Assembly readiness](#explainer-assembly-readiness), [Direct, clade and weighted reads](#explainer-details-reads)
 
@@ -976,7 +1013,7 @@ Two optional checks ask whether a taxon is ecologically believable. This tab lis
 
 #### Where else it shows
 
-A hollow orange ring with an exclamation mark in the badge strip of a tree node points here: see [Node badges](#explainer-tree-badges). A teal disc means regional or fossil support instead.
+A hollow orange ring with an exclamation mark on the rim of a tree node (lower left) points here: see [Node badges](#explainer-tree-badges). A teal disc means regional or fossil support instead.
 
 The strip at the top gives the totals: Flagged, Suppressed and Surviving.
 
@@ -1210,12 +1247,194 @@ See also the damage figure on its own: [Reading the damage plot](#explainer-dama
 
 See also: [Reading the damage plot](#explainer-damage-plot)
 
+## Simulation summary and explorer
+
+<a id="explainer-sim-explorer"></a>
+### The Simulation Explorer
+
+*Id `sim.explorer`*
+
+> A separate window for checking a simulated run against its known truth: scorecard, per-taxon table, false positives.
+
+The Simulation Explorer compares what the classifier called with what each simulated read really was. It has five tabs: Scorecard, Per-Taxon, FP Explorer, Severity Breakdown and Cross-Scenario. Click a taxon in most tabs to select it in the main tree.
+
+It opens from the Explorer button of the Simulation tab or from the Analysis menu, and only for files that contain simulation ground truth (made with the simulation option of a run, or scored afterwards with the score-simulation command).
+
+- Scorecard: run-level figures. See [Scorecard](#explainer-sim-scorecard).
+- Per-Taxon: one row per simulated organism. See [Per-Taxon table](#explainer-sim-per-taxon).
+- FP Explorer: which taxa soaked up wrong calls, and from where. See [FP magnets](#explainer-sim-fp-magnets).
+- Severity Breakdown: how far wrong the wrong calls are. See [Severity bands](#explainer-sim-severity).
+- Cross-Scenario: compare several simulated files. See [Cross-scenario comparison](#explainer-sim-cross-scenario).
+
+Every outcome uses the same colours as the tree's Simulation truth colouring (pie per node or dominant outcome). The outcome colours (exact match, near miss, false positive ...) describe how a call compares with the known truth. They are a different thing from the evidence tiers T1 to T6, which are drawn as shapes and describe how much evidence a call has; see [Evidence tier](#explainer-tier-evidence).
+
+See also: [Simulation summary tab](#explainer-sim-summary), [Scorecard](#explainer-sim-scorecard), [Per-Taxon table](#explainer-sim-per-taxon), [FP magnets](#explainer-sim-fp-magnets), [Severity bands](#explainer-sim-severity), [Cross-scenario comparison](#explainer-sim-cross-scenario)
+
+<a id="explainer-sim-fp-magnets"></a>
+### FP magnets
+
+*Id `sim.fp_magnets`*
+
+> Called taxa that soaked up false-positive reads, biggest first; select one for its confusion chart and reads.
+
+A magnet is a taxon that reads from other organisms were wrongly called as. The table lists them by how many wrong reads they absorbed and which true organisms fed them.
+
+- FP severe and FP moderate: wrong reads at each distance; Total FP is their sum.
+- Specificity: how many of the wrong calls named a concrete wrong species and how many stopped at a vaguer ancestor.
+- Origin taxa: the true organisms whose reads ended up here, with counts.
+
+Click a row to fill the confusion chart, the Origin vs Called table and the read list below it.
+
+See also: [Confusion breakdown](#explainer-sim-fp-confusion), [Origin vs Called](#explainer-sim-fp-origin-called), [FP reads and the alignment inspector](#explainer-sim-fp-reads), [The Simulation Explorer](#explainer-sim-explorer)
+
+<a id="explainer-sim-per-taxon"></a>
+### Per-Taxon table
+
+*Id `sim.per_taxon`*
+
+> One row per simulated organism: how its reads were graded, with recall, divergence and TAS.
+
+Each row is a TRUE (simulated) organism, not necessarily what the classifier called. The columns count its reads by outcome and then give recall, divergence and TAS. Click a row to select the taxon in the tree.
+
+- Outcome columns: TP exact, TP conservative (correct but stopped at the parent species), pTP (correct but coarser), Near TP (right genus, wrong species), TN (duplicates), FP moderate and FP severe, Unclassified.
+- FP columns are split by how specific the wrong call is: a species-level wrong claim could be misread ecologically; a vague ancestor-level one is mild.
+- Recall counts any call, right or wrong. Divergence is the average distance to the truth. TAS (recall minus divergence) is the correctness measure.
+- The Sample box limits the table to one sample; Export TSV saves what you see.
+
+The outcome colours (exact match, near miss, false positive ...) describe how a call compares with the known truth. They are a different thing from the evidence tiers T1 to T6, which are drawn as shapes and describe how much evidence a call has; see [Evidence tier](#explainer-tier-evidence).
+
+See also: [Simulation summary tab](#explainer-sim-summary), [The Simulation Explorer](#explainer-sim-explorer), [Scorecard](#explainer-sim-scorecard)
+
+<a id="explainer-sim-scorecard"></a>
+### Scorecard
+
+*Id `sim.scorecard`*
+
+> Five figures that summarise how well the run recovered the simulated organisms.
+
+The Scorecard is the run-level report card. The line at the top gives the totals; the five figures show recall against divergence, the fate of every simulated read, the Taxonomic Accuracy Score (TAS) per sample, and recall against the false-positive share.
+
+- Recall vs Divergence: each point is one simulated organism. Recall is the share of its reads that got any call; divergence is how far the call landed from the truth. The diagonal lines are lines of equal TAS (TAS = recall minus divergence). The green zone is high recall with low divergence. A cross-method overlay is drawn when a classifier TAS summary file sits next to the data file.
+- Read fate by category (counts and percent): every simulated read in one stacked bar, by outcome: duplicate (TN), exact match, correct but stopped at the parent species, correct coarser ancestor, near miss (right genus, wrong species), false positives (split into vague and species-level claims, moderate and severe) and unclassified. Good outcomes sit at the base.
+- Mean TAS per sample: the read-weighted TAS of each sample.
+- Recall vs FP fraction: each point is one organism; the vertical axis is the share of its reads that were false positives.
+
+A high recall with a low TAS means many calls were made but they were wrong. The outcome colours (exact match, near miss, false positive ...) describe how a call compares with the known truth. They are a different thing from the evidence tiers T1 to T6, which are drawn as shapes and describe how much evidence a call has; see [Evidence tier](#explainer-tier-evidence).
+
+**Limits.** Figures describe the simulated reads only; real libraries add things a simulation does not contain.
+
+See also: [The Simulation Explorer](#explainer-sim-explorer), [Simulation summary tab](#explainer-sim-summary), [Per-Taxon table](#explainer-sim-per-taxon)
+
+<a id="explainer-sim-summary"></a>
+### Simulation summary tab
+
+*Id `sim.summary`*
+
+> Run-level scores for a simulated library: how many reads were simulated and how well the calls matched the truth.
+
+This tab appears for libraries made with known (simulated) reads. It adds up every simulated organism in the run: how many reads, how many were wrongly called, and the overall recall, divergence and Taxonomic Accuracy Score (TAS).
+
+#### The rows
+
+- Simulated taxa and Simulated reads: how many true organisms and reads went into the simulation.
+- TN (dedup): PCR-duplicate reads that were correctly recognised as duplicates and left out. They are not counted against recall or TAS.
+- FP (moderate+severe): reads called as the wrong lineage. Moderate is off-lineage but in the same order or class; severe is a different phylum or kingdom.
+- Overall recall: the share of eligible reads (duplicates excluded) that received any call at all. A call can be wrong and still count here, so recall alone says nothing about correctness.
+- Mean divergence: the average taxonomic distance between the true organism and the call (0 is an exact match).
+- Mean TAS: the correctness score, the average of lineage recall minus lineage divergence per read. A wrong call lowers it.
+
+#### Simulation parameters
+
+When the run recorded how the reads were simulated (read length, damage, mixture and so on) they are listed under the numbers.
+
+#### On the tree
+
+Set Colour tree by to Simulation truth (pie per node) or Simulation truth (dominant outcome) (Colour tree by in the Legend tab, or Display, Color by) to colour nodes by these outcomes. The Legend then explains each colour. The outcome colours (exact match, near miss, false positive ...) describe how a call compares with the known truth. They are a different thing from the evidence tiers T1 to T6, which are drawn as shapes and describe how much evidence a call has; see [Evidence tier](#explainer-tier-evidence).
+
+The Explorer button opens [the Simulation Explorer](#explainer-sim-explorer) for the detail behind these totals.
+
+**Limits.** Only as good as the simulation: the truth is whatever organisms and damage the simulator was told to use.
+
+See also: [The Simulation Explorer](#explainer-sim-explorer), [Per-Taxon table](#explainer-sim-per-taxon), [Colour by](#explainer-tree-color-by), [Evidence tier](#explainer-tier-evidence)
+
+<a id="explainer-sim-cross-scenario"></a>
+### Cross-scenario comparison
+
+*Id `sim.cross_scenario`*
+
+> Compare the run-level accuracy of several simulated files side by side.
+
+Add other simulated .fillet files and compare them with the open one: number of taxa, reads, recall, divergence, mean TAS and the false-positive fraction.
+
+- Each added file is opened read-only and summarised with the same formula as the Scorecard.
+- Clicking here does not change the main tree: another project's taxa may not exist in it.
+- Remove selected takes a scenario off the list; the open file's own row stays.
+
+See also: [Scorecard](#explainer-sim-scorecard), [The Simulation Explorer](#explainer-sim-explorer)
+
+<a id="explainer-sim-fp-confusion"></a>
+### Confusion breakdown
+
+*Id `sim.fp_confusion`*
+
+> For the selected magnet, how many false-positive reads came from each true organism.
+
+A bar chart for the magnet you selected: one bar per true organism that fed it, showing how many reads were wrongly called as the magnet.
+
+The bars are coloured by the outcome category of the reads. A magnet fed mostly by one close relative can point to a reference-database gap or a near-identical genome; one fed by many unrelated organisms can point to a conserved or contaminated reference.
+
+See also: [FP magnets](#explainer-sim-fp-magnets), [Origin vs Called](#explainer-sim-fp-origin-called)
+
+<a id="explainer-sim-fp-origin-called"></a>
+### Origin vs Called
+
+*Id `sim.fp_origin_called`*
+
+> Side-by-side numbers for the true organism and the taxon its reads were called as, to explain the wrong call.
+
+Why did the classifier prefer the wrong answer? This table sets the metrics of the true origin next to those of the called taxon: reads, reference breadth, damage, identity, fragment length, uniqueness, number of references.
+
+- Select a magnet first; the table compares a true origin with that magnet.
+- Evidence tier (last row): the weakest tier of the taxon over its samples, shown with the same symbol as on the tree (T1 strongest, T6 flagged). A wrong call with a strong tier is the worrying case.
+- A dash means the taxon had too few reads to be reported on its own.
+
+See also: [FP magnets](#explainer-sim-fp-magnets), [The tier legend and badges](#explainer-tier-legend), [Evidence tier](#explainer-tier-evidence)
+
+<a id="explainer-sim-fp-reads"></a>
+### FP reads and the alignment inspector
+
+*Id `sim.fp_reads`*
+
+> The individual reads behind the selected magnet, 200 per page, with their alignment scores.
+
+Every read for the selected magnet: its true and called organism, its outcome category, recall, divergence, TAS and the best alignment it had. Use the alignment button to open a read in the inspector below.
+
+- Bitscore, %identity, E-value and query coverage come from the read's best alignment; they show why it won the call.
+- Prev and Next page through the reads; Alignment opens the shared alignment inspector, described in [Alignment window](#explainer-alignment-window).
+
+See also: [FP magnets](#explainer-sim-fp-magnets), [Reading the read alignments](#explainer-alignment-window)
+
+<a id="explainer-sim-severity"></a>
+### Severity bands
+
+*Id `sim.severity`*
+
+> Groups all false-positive reads by how taxonomically far the wrong call is from the truth.
+
+Not every wrong call is equally bad. This tab groups false positives into four severity bands: genus-level (a sister species), family/order/class, phylum or beyond (severe), and no shared rank.
+
+- The bar chart counts reads in each band; the table lists the biggest true-to-called pairs in each band. Click a pair to select the called taxon in the tree.
+- The bands use the same rank groups that grade each read, so a band here means what the category means for a single read.
+- These are severity bands, not evidence tiers: the tier symbols T1 to T6 are a different scale; see [Evidence tier](#explainer-tier-evidence).
+
+See also: [FP magnets](#explainer-sim-fp-magnets), [The Simulation Explorer](#explainer-sim-explorer), [Evidence tier](#explainer-tier-evidence)
+
 ## Glossary additions proposed by this page set
 
 | Term | Definition |
 | --- | --- |
 | Assembly readiness (A to D) | A grade for whether a taxon's reads cover enough of a reference genome to try assembling it. It is not the evidence tier: it says nothing about how strong the evidence for the call is. |
-| Badge strip | The short row of small icons beside a tree node, in four families: the evidence tier, your own review mark, ecological context (regional list, fossil record, flagged) and read caveats (conflicted reads, deconvolved node). The strip keeps the same screen size at every zoom and never covers the node; the Legend paints the same icons. |
+| Node badges | The small icons around a tree node's rim, in four families placed clockwise from the upper right: the evidence tier, your own review mark, ecological context (regional list, fossil record, flagged) and read caveats (conflicted reads, deconvolved node). Each keeps the same screen size at every zoom and never covers the node centre; the Legend paints the same icons. |
 | Clade reads | Reads assigned to this taxon plus every taxon below it in the tree. Always at least as large as the direct reads. |
 | Direct reads | Reads whose final assignment stopped at exactly this taxon (not at one of its descendants). The count of reads assigned to this node itself. |
 | KrakenUniq | A fast k-mer based classifier used as a first pass to find which taxa are probably present, so that the slower alignment step only has to consider references for those taxa. |

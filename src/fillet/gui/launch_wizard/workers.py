@@ -254,6 +254,30 @@ def _task_pool() -> QThreadPool:
     return _TASK_POOL
 
 
+def shutdown_task_infrastructure(timeout_ms: int = 3000) -> bool:
+    """End-of-process teardown of the two module-level objects (the shared task pool and the GUI-thread bridge).
+
+    Left alone they are destroyed during interpreter finalisation, after the QApplication is gone, which is the classic
+    intermittent exit crash. Waits (bounded) for running jobs, then drops both. True when nothing is still running."""
+    global _TASK_POOL, _BRIDGE
+    clean = True
+    pool, _TASK_POOL = _TASK_POOL, None
+    if pool is not None:
+        try:
+            pool.clear()
+            clean = bool(pool.waitForDone(int(timeout_ms)))
+        except RuntimeError:
+            pass
+    bridge, _BRIDGE = _BRIDGE, None
+    if bridge is not None:
+        try:
+            bridge.deleteLater()
+        except RuntimeError:
+            pass
+    _KEEP.clear()
+    return clean
+
+
 class _TaskBridge(QObject):
     """One long-lived GUI-thread object that receives every finished job and routes it to its runner.
 

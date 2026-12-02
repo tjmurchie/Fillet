@@ -166,7 +166,8 @@ class RelicOverviewWindow(QDialog):
         self.show()
         self.raise_()
         try:
-            scr = widget.screen().availableGeometry()
+            from .placement import available_geometry as _avail_geo
+            scr = _avail_geo(widget)          # real monitor holding the widget (never the unused gap)
         except Exception:
             scr = None
         if scr is not None:

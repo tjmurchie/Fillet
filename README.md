@@ -68,7 +68,7 @@ row is a final-gated rerun of the current code._
   LAST alignment and RELIC-LCA classification.
 - **Multi-proxy evidence**: damage, reference breadth, posterior, read count, stacking, blank control and ecological
   plausibility feed a classification score (C), an authenticity score (A) and the evidence tier T1 to T6.
-- **Interactive Qt GUI**: a MEGAN-like taxonomy tree with a badge strip beside each node (evidence tier, your review mark,
+- **Interactive Qt GUI**: a MEGAN-like taxonomy tree with badges around each node's rim (evidence tier, your review mark,
   ecological context, read caveats), seven-spoke spider charts, per-read alignment inspection, damage and coverage plots, the
   evidence heatmap with tier symbols, assembly candidates, the read-fate funnel, and export to publication figures or to R
   code for further customisation.
@@ -121,7 +121,7 @@ fillet classify --input examples/synthetic/sample_A.outfmt6 examples/synthetic/b
 fillet gui demo_out/fillet.fillet
 ```
 
-The tree shows evidence-tier symbols beside the nodes; click one for its spider chart. Then read
+The tree shows evidence-tier symbols on the node rims; click one for its spider chart. Then read
 [docs/READING_RESULTS.md](docs/READING_RESULTS.md).
 
 ## Quick start on real data
@@ -179,8 +179,10 @@ in [docs/GETTING_STARTED.md](docs/GETTING_STARTED.md), section 2.
    `Analyses/<sample>/<sample>.FINAL_read_classifications.tsv`.
 3. Browse with `fillet gui Libraries/<sample>.fillet`.
 4. Each taxon carries an evidence tier, T1 (strongly supported) to T6 (flagged), drawn as a symbol. T1 is strong support, not
-   a guarantee.
-5. The badge strip beside each node has four families: evidence tier, your review mark, ecological context and read caveats.
+   a guarantee. A default-on "T1 guard" caps a T1 species at T2 when only genus-level regional evidence exists or a much more
+   abundant same-family sister has longer fragments (reason shown as "capped at T2"; tiers only, never the reads; switch it off
+   with `c6_t1_guard = false` or the wizard's Advanced page).
+5. The badges around each node's rim have four families: evidence tier, your review mark, ecological context and read caveats.
 6. [docs/READING_RESULTS.md](docs/READING_RESULTS.md) is the one place that explains the symbols, badges and spider chart;
    [docs/OUTPUT_STRUCTURE.md](docs/OUTPUT_STRUCTURE.md) explains every output file.
 

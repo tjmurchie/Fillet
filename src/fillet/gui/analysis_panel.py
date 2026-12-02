@@ -160,10 +160,9 @@ _DAMAGE_CMAP_COLORS = [
 # tier 0 is shown as T6, see _node_tier)
 from ..tier_symbols import TEXT_GLYPHS as _TIER_TEXT_GLYPHS   # MetaMerge shape set: hexagon, pentagon, square, diamond, triangle, X
 _TIER_SHAPES = {t: _TIER_TEXT_GLYPHS[t] for t in (1, 2, 3, 4, 5, 6)}
-_TIER_COLORS = {
-    1: "#50b840", 2: "#3498e0", 3: "#c8a010",
-    4: "#e08028", 5: "#7890a0", 6: "#e03838",
-}
+from ..tier_symbols import tier_hex_map as _tier_hex_map, UNGRADED as _TIER_UNGRADED  # noqa: E402
+
+_TIER_COLORS = _tier_hex_map()   # unified T1-T6 palette (tier_symbols.py); same as tree node fill, badge, spider chip
 _TIER_LABELS = {
     1: "T1 all lines met", 2: "T2 at most one unmet", 3: "T3 at most two unmet",
     4: "T4 some met", 5: "T5 none met", 6: "T6 flagged",
@@ -599,7 +598,7 @@ def _r_char_vec(items: List[str]) -> str:
 
 def _r_named_color_vec(d: Dict[int, str]) -> str:
     """Named R vector keyed by backtick-quoted integer literals, e.g.
-    c(`0`="#e03838", `1`="#50b840", ...) -- matches how tier_color_for() in
+    c(`1`="#F5C400", `2`="#D9DEE4", ...) (tier_symbols palette) -- matches how tier_color_for() in
     the generated preamble looks keys up via as.character(tier)."""
     parts = [f"`{k}`={_r_string(v)}" for k, v in sorted(d.items())]
     return "c(" + ", ".join(parts) + ")"
@@ -721,7 +720,7 @@ scale_label <- function(what) {
 
 tier_color_for <- function(t) {
   key <- as.character(t)
-  if (is.na(t) || !(key %in% names(tier_colors))) return("#7890a0")
+  if (is.na(t) || !(key %in% names(tier_colors))) return("#9aa5b1")
   unname(tier_colors[[key]])
 }
 df$tier_color <- vapply(df$tier, tier_color_for, character(1))
@@ -1564,7 +1563,7 @@ class _TaxaSelector(QWidget):
             reads = _node_reads(node)
             posterior = _node_posterior(node)
 
-            color_hex = _TIER_COLORS.get(tier, "#7890a0") if tier is not None else "#7890a0"
+            color_hex = _TIER_COLORS.get(tier, _TIER_UNGRADED) if tier is not None else _TIER_UNGRADED
 
             # Format: "Name (rank)  1,234r  d=0.08  p=0.92"  (reads = clade reads over all samples)
             reads_s = f"{reads:,}" if reads else "0"
@@ -2232,13 +2231,8 @@ class AnalysisPanel(QWidget):
         self._gl_reads.addItem("Direct", READS_DIRECT)
         self._gl_reads.setFixedHeight(24)
         self._gl_reads.setFixedWidth(72)
-        self._gl_reads.setToolTip(
-            "How a taxon's reads are counted, over the ticked samples:\n"
-            "Clade: the taxon plus everything below it (selecting a genus or family adds up its subtree).\n"
-            "Direct: only the reads assigned exactly at the taxon. Direct counts never overlap, so they are what\n"
-            "proportion, diversity and ordination charts need; those charts switch to Direct automatically when\n"
-            "the selection holds a taxon together with one of its descendants (the figure says so)."
-        )
+        from .explainer_widgets import set_short_tip
+        set_short_tip(self._gl_reads, "reads_mode")
         self._gl_reads.currentIndexChanged.connect(self._on_global_changed)
         gl.addWidget(self._gl_reads)
 
@@ -3511,7 +3505,7 @@ class AnalysisPanel(QWidget):
 
     def _tier_color_for_node(self, node: dict) -> str:
         t = _node_tier(node)
-        return _TIER_COLORS.get(t, "#9e9e9e") if t is not None else "#7890a0"
+        return _TIER_COLORS.get(t, "#9e9e9e") if t is not None else _TIER_UNGRADED
 
     def _mat(self, nodes, samples):
         """taxa x ticked-samples read matrix in the reads mode of the chart being drawn."""
@@ -3615,7 +3609,7 @@ class AnalysisPanel(QWidget):
 
         if use_strip:
             self._ax_style(ax_tier)
-            tier_colors = [[_TIER_COLORS.get(_node_tier(n), "#7890a0") if _node_tier(n) is not None else "#7890a0"]
+            tier_colors = [[_TIER_COLORS.get(_node_tier(n), _TIER_UNGRADED) if _node_tier(n) is not None else _TIER_UNGRADED]
                            for n in nodes]
             import matplotlib.patches as mpatches
             for i, row_c in enumerate(tier_colors):
@@ -3726,7 +3720,7 @@ class AnalysisPanel(QWidget):
             if use_palette:
                 node_color = self._taxa_color_for(node, i)
             elif by_tier and show_support and t is not None:
-                node_color = _TIER_COLORS.get(t, "#7890a0")
+                node_color = _TIER_COLORS.get(t, _TIER_UNGRADED)
             else:
                 node_color = None
             for j, sid in enumerate(samples):
@@ -3797,7 +3791,7 @@ class AnalysisPanel(QWidget):
         if use_palette:
             colors = [self._taxa_color_for(n, i) for i, n in enumerate(disp_nodes)]
         elif color_mode == "By tier":
-            colors = [_TIER_COLORS.get(_node_tier(n), "#3498e0") if _node_tier(n) is not None else "#3498e0"
+            colors = [_TIER_COLORS.get(_node_tier(n), _TIER_UNGRADED) if _node_tier(n) is not None else _TIER_UNGRADED
                       for n in disp_nodes]
         else:
             max_r = max(reads) if reads else 1
@@ -4176,7 +4170,7 @@ class AnalysisPanel(QWidget):
         self._ax_style(ax)
 
         if color_mode == "Colour by tier":
-            colors = [_TIER_COLORS.get(_node_tier(n), "#7890a0") if _node_tier(n) is not None else "#7890a0"
+            colors = [_TIER_COLORS.get(_node_tier(n), _TIER_UNGRADED) if _node_tier(n) is not None else _TIER_UNGRADED
                       for n in nodes]
         else:
             reads_all = [_node_reads_selected(n, samples, mode) for n in nodes]
@@ -4287,7 +4281,7 @@ class AnalysisPanel(QWidget):
         self._ax_style(ax)
 
         if color_mode == "By tier":
-            colors = [_TIER_COLORS.get(_node_tier(n), "#7890a0") if _node_tier(n) is not None else "#7890a0"
+            colors = [_TIER_COLORS.get(_node_tier(n), _TIER_UNGRADED) if _node_tier(n) is not None else _TIER_UNGRADED
                       for n in nodes]
         else:
             # By damage — use damage colormap
@@ -4347,7 +4341,7 @@ class AnalysisPanel(QWidget):
         ax = self._fig.add_subplot(111)
         self._ax_style(ax)
         if color_mode == "By tier":
-            colors = [_TIER_COLORS.get(_node_tier(n), "#7890a0") if _node_tier(n) is not None else "#7890a0"
+            colors = [_TIER_COLORS.get(_node_tier(n), _TIER_UNGRADED) if _node_tier(n) is not None else _TIER_UNGRADED
                       for n in nodes]
         else:
             dmg_vals = ys

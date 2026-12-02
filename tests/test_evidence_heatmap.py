@@ -117,6 +117,24 @@ def test_columns_and_table(two_files):
     assert [r.group for r in taxa_rows] == sorted([r.group for r in taxa_rows], key=eh.GROUP_ORDER.index)
 
 
+def test_user_t6_marks_are_drawn_as_t6_and_the_stored_tier_is_kept(two_files, tmp_path):
+    cols, tax = eh.load_columns(list(two_files), user_t6=["9606"])
+    t = eh.build_table(cols, tax, top_n=10)
+    h = next(r for r in t.rows if r.taxid == 9606)
+    assert h.tiers == {"A": 6, "B": 6} and h.stored_tiers == {"A": 1, "B": 2}      # effective on the figure, computed kept
+    e = next(r for r in t.rows if r.taxid == 562)
+    assert e.tiers == {"A": 2, "B": 5} and e.stored_tiers == e.tiers                # unmarked taxa unchanged
+    # the tier filter sees the effective tier, like the browser: T1 no longer keeps the marked taxon
+    only1 = eh.build_table(cols, tax, top_n=10, tiers=frozenset({1}))
+    assert not any(r.taxid == 9606 for r in only1.rows if r.kind == "taxon")
+    paths = eh.make_evidence_heatmap(list(two_files), str(tmp_path / "hm"), user_t6=["9606"], formats=["tsv"])
+    rows = list(csv.DictReader(open(paths["tsv"], encoding="utf-8"), delimiter="\t"))
+    mark = [r for r in rows if r["taxid"] == "9606" and r["sample"] == "A"][0]
+    assert mark["tier_shown"] == "6" and mark["tier_stored"] == "1"
+    plain = eh.load_columns(list(two_files))[0]
+    assert plain[0].cells[9606].tier == 1 and not plain[0].cells[9606].user_set
+
+
 def test_exact_bacteria_row_counts_all_assigned_reads_below_the_domain(two_files):
     cols, tax = eh.load_columns(list(two_files))
     t = eh.build_table(cols, tax, top_n=10)

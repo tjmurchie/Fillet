@@ -59,7 +59,7 @@ def win(fixture_file):
     w.open_db(str(fixture_file))
     assert _wait(lambda: getattr(w, "_db", None) is not None)
     _pump(0.8)
-    w._support_combo.setCurrentIndex(0)
+    w._set_evidence_filter(max_tier=6, min_reads=0, persist=False)
     w._on_node_selected({"taxid": "12", "name": "Ursus arctos", "rank": "species", "metrics": {"hard_reads": 9000}})
     _pump(0.5)
     yield w
@@ -99,7 +99,7 @@ def test_every_explainer_id_used_in_gui_code_is_registered():
 
 def test_all_w37_integration_points_present():
     """Every id W37 asked to be wired is referenced from the GUI code at least once."""
-    wanted = {"toolbar.min_support", "toolbar.rank_clade", "details.table", "details.reads", "details.coverage",
+    wanted = {"toolbar.evidence_filter", "toolbar.rank_clade", "details.table", "details.reads", "details.coverage",
               "details.damage", "details.support", "tier.evidence", "tree.color_by", "tree.badges", "tier.legend",
               "display.count_norm", "display.labels", "display.layout_shape", "selection.presets", "export.theme",
               "samples.types", "review.marks", "run.relic_lca", "run.min_bitscore", "run.top_bitscore_fraction",
@@ -117,18 +117,18 @@ def test_main_window_has_explainer_buttons_that_open_popups(win):
     from fillet.gui.explainer_widgets import ExplainerButton, ExplainerHub
     btns = win.findChildren(ExplainerButton)
     ids = {b.explainer_id() for b in btns}
-    assert {"toolbar.min_support", "details.table", "details.reads", "details.coverage", "samples.types", "tree.color_by",
+    assert {"toolbar.evidence_filter", "details.table", "details.reads", "details.coverage", "samples.types", "tree.color_by",
             "tree.badges", "tier.legend", "alignment.window", "damage.plot", "coverage.plot", "toptaxa.table",
             "assembly.readiness"} <= ids
     b = win._support_explainer_btn
     b.click()
     _pump(0.2)
-    pop = ExplainerHub.instance()._popup
-    assert pop is not None and pop.isVisible() and pop.current_id() == "toolbar.min_support"
+    pop = ExplainerHub.instance().manual()          # W191: ? buttons open the Fillet Manual at that page
+    assert pop is not None and pop.isVisible() and pop.current_id() == "toolbar.evidence_filter"
     win._detail_panel._details_explainer_btn.click()
     _pump(0.2)
-    assert ExplainerHub.instance()._popup.current_id() == "details.table"
-    ExplainerHub.instance()._popup.close()
+    assert ExplainerHub.instance().manual().current_id() == "details.table"
+    ExplainerHub.instance().manual().close()
 
 
 def test_every_panel_and_dialog_has_its_explainer_button():
@@ -166,10 +166,10 @@ def test_every_panel_and_dialog_has_its_explainer_button():
 
 
 def test_f1_attached_to_toolbar_combos(win):
-    assert win._support_combo.property("explainer_id") == "toolbar.min_support"
+    assert win._support_explainer_btn.explainer_id() == "toolbar.evidence_filter"
     assert win._rank_combo.property("explainer_id") == "toolbar.rank_clade"
     assert win._clade_combo.property("explainer_id") == "toolbar.rank_clade"
-    assert "Min. support" in win._support_combo.toolTip()          # the old tooltip text is kept as the base
+    assert not hasattr(win, "_support_combo")                      # the old Min. support combo is gone
 
 
 def test_help_menu_explainer_index_lists_every_page(win):
@@ -185,8 +185,8 @@ def test_help_menu_explainer_index_lists_every_page(win):
     first = lst.item(0).data(Qt.UserRole)
     lst.itemActivated.emit(lst.item(0))
     _pump(0.2)
-    assert ExplainerHub.instance()._popup.current_id() == first
-    ExplainerHub.instance()._popup.close()
+    assert ExplainerHub.instance().manual().current_id() == first
+    ExplainerHub.instance().manual().close()
     dlg.close()
 
 
@@ -384,10 +384,11 @@ def test_top_taxa_table_applies_every_support_level_like_the_tree(win):
     assert seen["flagged"] == {"7"}
 
 
-def test_support_tooltip_no_longer_describes_simpler_table_rules():
-    from fillet.gui.main_window import FilletMainWindow
-    tip = FilletMainWindow._support_filter_tooltip()
-    assert "simpler rules" not in tip and "table (list) view applies the same levels" in tip
+def test_evidence_filter_tooltip_says_what_is_shown(win):
+    win._set_evidence_filter(max_tier=3, min_reads=7, persist=False)
+    tip = win._btn_evidence.toolTip()
+    assert "T1 to T3" in tip and "7 direct reads" in tip
+    win._set_evidence_filter(max_tier=6, min_reads=0, persist=False)
 
 
 # ── theme smoke ────────────────────────────────────────────────────────────────
@@ -397,7 +398,7 @@ def test_theme_switch_smoke_popup_labels_and_windows_follow(win, fixture_file):
     from fillet.gui.explainer_widgets import ExplainerHub, explainer_label, LearnMoreLink
     lab = explainer_label("Layout:", "display.layout_shape", win)
     link = LearnMoreLink("details.table", parent=win)
-    pop = ExplainerHub.instance().show("tier.evidence", near=win._support_combo)
+    pop = ExplainerHub.instance().show("tier.evidence", near=win._btn_evidence)
     aw = win.open_large_alignment_window("12", "Ursus arctos")
     assert _wait(lambda: bool(aw.canvas.ref_len))
     seen_html = {}

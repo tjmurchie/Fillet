@@ -2093,6 +2093,7 @@ def run_metagenome_pipeline(
     classify_args.__damage_mode_source__ = _overrides.get("_damage_mode_source")
     classify_args.suppress_unclassified_nodes = bool(_overrides.get("suppress_unclassified_nodes", False))
     classify_args.cross_clade_graduated_off = bool(_overrides.get("cross_clade_graduated_off", False))
+    classify_args.t1_guard_off = bool(_overrides.get("t1_guard_off", False))
 
     cmd_classify(classify_args)
 

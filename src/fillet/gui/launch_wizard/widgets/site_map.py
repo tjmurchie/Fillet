@@ -24,19 +24,24 @@ from __future__ import annotations
 
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-from qtpy.QtCore import QEvent, QPointF, QRectF, QSettings, Qt, Signal
+from qtpy.QtCore import QEvent, QPointF, QRectF, QSettings, Qt, QTimer, Signal
 from qtpy.QtGui import QColor, QFont, QImage, QPainter, QPainterPath, QPen, QPolygonF
-from qtpy.QtWidgets import QCheckBox, QFrame, QToolButton, QToolTip, QVBoxLayout, QWidget
+from qtpy.QtWidgets import QCheckBox, QComboBox, QFrame, QHBoxLayout, QLabel, QToolButton, QToolTip, QVBoxLayout, QWidget
 
 from fillet.gui.launch_wizard import style
+from fillet.wizard import maplod, maptiles
 from fillet.wizard import sitemap_data as md
+
+from . import map_detail
+from .map_edit import EDIT_MODES, MODE_POLYGON, MODE_REGION, MODE_SAMPLES, EditMixin
+from .map_overlay import OverlayMixin
 
 BBox = Tuple[float, float, float, float]
 
 MODE_PAN = "pan"
 MODE_BBOX = "bbox"
 MODE_POINT = "point"
-MODES = (MODE_PAN, MODE_BBOX, MODE_POINT)
+MODES = (MODE_PAN, MODE_BBOX, MODE_POINT, MODE_SAMPLES, MODE_REGION, MODE_POLYGON)
 
 MIN_SCALE = 0.8             # screen pixels per degree: about the whole world in a 290 px wide widget
 MAX_SCALE = 900.0           # about a tenth of a kilometre per pixel
@@ -45,28 +50,23 @@ CLICK_SLOP_PX = 4
 MIN_DRAW_PX = 4
 LAND_ALPHA = 0.55
 
-_LAND_PATH: Optional[QPainterPath] = None
-
-
-def _land_path() -> QPainterPath:
-    """All land rings as one path in (lon, lat) units, built once per process."""
-    global _LAND_PATH
-    if _LAND_PATH is None:
-        path = QPainterPath()
-        for ring in md.load_land_rings():
-            if len(ring) < 3:
-                continue
-            path.addPolygon(QPolygonF([QPointF(lon, lat) for lon, lat in ring]))
-            path.closeSubpath()
-        _LAND_PATH = path
-    return _LAND_PATH
-
-
 SETTINGS_KEY = "launch_wizard/map_layers"
+FETCH_KEY = "fetch_detail"
+DETAIL_DEBOUNCE_MS = 180
 HOVER_PLACE_PX = 8.0
+ONLINE_LIMIT_KEY = "online_limit_km"
+SITE_MARKER_KEY = "site_marker_km"
+#: "Site marker size" choices in km of ground radius (0 = the exact point as a small dot) and the default.
+SITE_MARKER_CHOICES_KM = (0, 5, 10, 20, 50)
+SITE_MARKER_DEFAULT_KM = 20
+SITE_MARKER_MIN_PX = 6.0                 # on-screen floor of a disc's radius, so it stays visible zoomed out
+ONLINE_LIMIT_TIP = ("The finest map tiles that may be requested online, as ground size. Finer views reuse cached or bundled data, "
+                    "upscaled, and send nothing. Keeps your site location vague.")
+SITE_MARKER_TIP = ("Draws each sample as a translucent disc of this ground radius instead of an exact point. For keeping exact "
+                   "locations out of screenshots and talks. Display only; the table is unchanged.")
 
-_COUNTRY_PATH: Optional[QPainterPath] = None
 _ECO_PATHS: Optional[Dict[str, QPainterPath]] = None
+_PACK_PLACES: Dict[str, List[md.Place]] = {}
 _ELEV_IMAGE: Optional[QImage] = None
 _ELEV_TRIED = False
 
@@ -83,13 +83,6 @@ def _regions_path(regions: Sequence[md.Region]) -> QPainterPath:
                 path.addPolygon(QPolygonF([QPointF(lon, lat) for lon, lat in ring]))
                 path.closeSubpath()
     return path
-
-
-def _country_path() -> QPainterPath:
-    global _COUNTRY_PATH
-    if _COUNTRY_PATH is None:
-        _COUNTRY_PATH = _regions_path(md.load_countries())
-    return _COUNTRY_PATH
 
 
 def _eco_paths() -> Dict[str, QPainterPath]:
@@ -118,6 +111,11 @@ def _elevation_image() -> Optional[QImage]:
     return _ELEV_IMAGE
 
 
+def tk_road(c: Dict[str, QColor]) -> QColor:
+    """Road colour: a warm tone that reads on both themes."""
+    return _mix(c["ocean"], QColor("#d98b3a"), 0.85)
+
+
 def _mix(a: QColor, b: QColor, t: float) -> QColor:
     return QColor(int(a.red() + (b.red() - a.red()) * t), int(a.green() + (b.green() - a.green()) * t),
                   int(a.blue() + (b.blue() - a.blue()) * t))
@@ -127,16 +125,26 @@ def _event_point(event) -> QPointF:
     return event.position() if hasattr(event, "position") else QPointF(event.pos())
 
 
-class SiteMap(QWidget):
-    """Pan and zoom world map with a draw-box mode and a click-point mode."""
+class SiteMap(OverlayMixin, EditMixin, QWidget):
+    """Pan and zoom world map with a draw-box mode and a click-point mode, plus the editing modes of the Map step
+    (editable sample dots and the plausibility region; see :mod:`.map_edit`)."""
 
     bboxChanged = Signal(float, float, float, float)
     pointChanged = Signal(float, float)
     hovered = Signal(float, float)
     layersChanged = Signal(dict)
+    dotSelected = Signal(str)
+    dotMoved = Signal(str, float, float)
+    dotPlaced = Signal(str, float, float)
+    regionChanged = Signal(object)
+    detailStatusChanged = Signal(str, str)      # ("Detail: ...", "Offline: ..." / "Online: ..." note)
+    fetchDetailChanged = Signal(bool)
+    overlayColoursChanged = Signal()            # a legend colour was set or reset
 
     def __init__(self, parent: Optional[QWidget] = None, theme: Optional[str] = None):
         super().__init__(parent)
+        self._edit_init()
+        self._overlay_init()
         self.setObjectName("siteMap")
         self.setMinimumSize(320, 200)
         self.setMouseTracking(True)
@@ -187,6 +195,7 @@ class SiteMap(QWidget):
         self._layer_panel = QFrame(self)
         self._layer_panel.setObjectName("mapLayerPanel")
         self._layer_panel.setAccessibleName("Map layers")
+        self._layer_panel.setMaximumWidth(400)
         self._layer_panel.hide()
         panel_layout = QVBoxLayout(self._layer_panel)
         panel_layout.setContentsMargins(10, 8, 10, 8)
@@ -202,6 +211,68 @@ class SiteMap(QWidget):
             box.toggled.connect(lambda on, k=key: self.set_layer(k, on))
             panel_layout.addWidget(box)
             self._layer_checks[key] = box
+        self._site_marker_km = SITE_MARKER_DEFAULT_KM
+        self._detail = map_detail.DetailLoader(self, enabled=maptiles.FETCH_DETAIL_DEFAULT)
+        self._detail.changed.connect(self.update)
+        self._detail.statusChanged.connect(self._on_detail_status)
+        self._view_key: Optional[tuple] = None
+        self._detail_timer = QTimer(self)
+        self._detail_timer.setSingleShot(True)
+        self._detail_timer.setInterval(DETAIL_DEBOUNCE_MS)
+        self._detail_timer.timeout.connect(self._request_detail)
+        # the opt-in control: a bare check box plus a wrapped label (a QCheckBox cannot wrap its long, privacy-explicit text,
+        # which would widen the panel over the map); clicking the label toggles the box
+        self.fetch_check = QCheckBox("", self._layer_panel)
+        self.fetch_check.setObjectName("mapFetchDetail")
+        self.fetch_check.setToolTip(maptiles.FETCH_TOOLTIP)
+        self.fetch_check.setAccessibleName("Enable finer map detail")
+        self.fetch_check.setAccessibleDescription(maptiles.FETCH_LABEL)
+        self.fetch_check.setChecked(self._detail.enabled)
+        self.fetch_check.toggled.connect(self.set_fetch_detail)
+        self.fetch_label = QLabel(maptiles.FETCH_LABEL, self._layer_panel)
+        self.fetch_label.setObjectName("mapFetchDetailLabel")
+        self.fetch_label.setWordWrap(True)
+        self.fetch_label.setToolTip(maptiles.FETCH_TOOLTIP)
+        self.fetch_label.mousePressEvent = lambda _e: self.fetch_check.toggle()
+        fetch_row = QHBoxLayout()
+        fetch_row.setContentsMargins(0, 0, 0, 0)
+        fetch_row.addWidget(self.fetch_check, 0, Qt.AlignmentFlag.AlignTop)
+        fetch_row.addWidget(self.fetch_label, 1)
+        panel_layout.addSpacing(4)
+        panel_layout.addLayout(fetch_row)
+        self.limit_label = QLabel("Finest online detail (tile size on the ground)", self._layer_panel)
+        self.limit_label.setObjectName("mapOnlineLimitLabel")
+        self.limit_label.setWordWrap(True)
+        panel_layout.addWidget(self.limit_label)
+        self.limit_combo = QComboBox(self._layer_panel)
+        self.limit_combo.setObjectName("mapOnlineLimit")
+        for km in maptiles.ONLINE_LIMIT_CHOICES_KM:
+            self.limit_combo.addItem("%d km" % km, km)
+        self.limit_combo.setCurrentIndex(maptiles.ONLINE_LIMIT_CHOICES_KM.index(self._detail.online_limit_km))
+        self.limit_combo.setToolTip(ONLINE_LIMIT_TIP)
+        self.limit_combo.setAccessibleName("Finest online detail (tile size on the ground)")
+        self.limit_combo.setAccessibleDescription(ONLINE_LIMIT_TIP)
+        self.limit_label.setToolTip(ONLINE_LIMIT_TIP)
+        self.limit_combo.currentIndexChanged.connect(lambda _i: self.set_online_limit_km(self.limit_combo.currentData()))
+        panel_layout.addWidget(self.limit_combo)
+        self.marker_label = QLabel("Site marker size", self._layer_panel)
+        self.marker_label.setObjectName("mapSiteMarkerLabel")
+        panel_layout.addWidget(self.marker_label)
+        self.marker_combo = QComboBox(self._layer_panel)
+        self.marker_combo.setObjectName("mapSiteMarker")
+        for km in SITE_MARKER_CHOICES_KM:
+            self.marker_combo.addItem("Exact point (small dot)" if km == 0 else "%d km" % km, km)
+        self.marker_combo.setCurrentIndex(SITE_MARKER_CHOICES_KM.index(SITE_MARKER_DEFAULT_KM))
+        self.marker_combo.setToolTip(SITE_MARKER_TIP)
+        self.marker_combo.setAccessibleName("Site marker size")
+        self.marker_combo.setAccessibleDescription(SITE_MARKER_TIP)
+        self.marker_label.setToolTip(SITE_MARKER_TIP)
+        self.marker_combo.currentIndexChanged.connect(lambda _i: self.set_site_marker_km(self.marker_combo.currentData()))
+        panel_layout.addWidget(self.marker_combo)
+        self.detail_label = QLabel("", self._layer_panel)
+        self.detail_label.setObjectName("mapDetailStatus")
+        self.detail_label.setWordWrap(True)
+        panel_layout.addWidget(self.detail_label)
         elev = self._layer_checks[md.LAYER_ELEVATION]
         if not md.elevation_available():
             elev.setEnabled(False)
@@ -258,6 +329,13 @@ class SiteMap(QWidget):
         key = getattr(self, "_settings_key", SETTINGS_KEY)
         for name, on in self._layers.items():
             s.setValue("%s/%s" % (key, name), on)
+        # the finer-detail choice is saved only when the user makes it (set_fetch_detail), never as a side effect of a layer toggle,
+        # so "has the user ever decided?" stays answerable (the Map page explains the choice until they have)
+
+    def fetch_choice_made(self) -> bool:
+        """True once the user has switched finer map detail on or off (the saved choice exists)."""
+        s = QSettings("TackleBox", "Fillet")
+        return s.value("%s/%s" % (getattr(self, "_settings_key", SETTINGS_KEY), FETCH_KEY)) is not None
 
     def restore_layers(self) -> None:
         s = QSettings("TackleBox", "Fillet")
@@ -269,7 +347,127 @@ class SiteMap(QWidget):
                 saved[name] = str(v).lower() in ("true", "1")
         persist, self._persist = self._persist, False
         self.set_layers(saved)
+        fetch = s.value("%s/%s" % (key, FETCH_KEY))
+        if fetch is not None:
+            self.set_fetch_detail(str(fetch).lower() in ("true", "1"))
+        lim = s.value("%s/%s" % (key, ONLINE_LIMIT_KEY))
+        if lim is not None:
+            self.set_online_limit_km(lim)
+        mk = s.value("%s/%s" % (key, SITE_MARKER_KEY))
+        if mk is not None:
+            self.set_site_marker_km(mk)
         self._persist = persist
+
+    # ------------------------------------------------------------------------------------------ finer detail
+    def detail_loader(self) -> "map_detail.DetailLoader":
+        return self._detail
+
+    def fetch_detail(self) -> bool:
+        """Whether finer detail may be fetched and used (the Settings toggle; default maptiles.FETCH_DETAIL_DEFAULT)."""
+        return self._detail.enabled
+
+    def set_fetch_detail(self, on: bool) -> None:
+        """Switch the online fetching of finer map detail on or off (bundled data are always used)."""
+        on = bool(on)
+        if self.fetch_check.isChecked() != on:
+            self.fetch_check.blockSignals(True)
+            self.fetch_check.setChecked(on)
+            self.fetch_check.blockSignals(False)
+        if on == self._detail.enabled:
+            return
+        self._detail.set_enabled(on)
+        self._view_key = None
+        if self._persist:
+            QSettings("TackleBox", "Fillet").setValue("%s/%s" % (getattr(self, "_settings_key", SETTINGS_KEY), FETCH_KEY), on)
+        self.fetchDetailChanged.emit(on)
+        self.update()
+
+    def online_limit_km(self) -> int:
+        """The privacy limit on online tiles (10, 20 or 50 km; default 20): nothing finer is ever requested."""
+        return self._detail.online_limit_km
+
+    def set_online_limit_km(self, km: Any) -> None:
+        km = maptiles.normalise_online_limit(km)
+        idx = maptiles.ONLINE_LIMIT_CHOICES_KM.index(km)
+        if self.limit_combo.currentIndex() != idx:
+            self.limit_combo.blockSignals(True)
+            self.limit_combo.setCurrentIndex(idx)
+            self.limit_combo.blockSignals(False)
+        if km == self._detail.online_limit_km:
+            return
+        self._detail.set_online_limit_km(km)
+        self._view_key = None
+        if self._persist:
+            QSettings("TackleBox", "Fillet").setValue("%s/%s" % (getattr(self, "_settings_key", SETTINGS_KEY), ONLINE_LIMIT_KEY), km)
+        self.update()
+
+    def site_marker_km(self) -> int:
+        """Ground radius of the sample discs in km (0: exact point, drawn as a small dot)."""
+        return self._site_marker_km
+
+    def set_site_marker_km(self, km: Any) -> None:
+        try:
+            v = float(km)
+        except (TypeError, ValueError):
+            v = SITE_MARKER_DEFAULT_KM
+        km = min(SITE_MARKER_CHOICES_KM, key=lambda c: abs(c - v))
+        idx = SITE_MARKER_CHOICES_KM.index(km)
+        if self.marker_combo.currentIndex() != idx:
+            self.marker_combo.blockSignals(True)
+            self.marker_combo.setCurrentIndex(idx)
+            self.marker_combo.blockSignals(False)
+        if km == self._site_marker_km:
+            return
+        self._site_marker_km = km
+        if self._persist:
+            QSettings("TackleBox", "Fillet").setValue("%s/%s" % (getattr(self, "_settings_key", SETTINGS_KEY), SITE_MARKER_KEY), km)
+        self.update()
+
+    def site_disc_radii_px(self, lat: float) -> Tuple[float, float]:
+        """On-screen radii ``(horizontal, vertical)`` in pixels of a sample disc at latitude *lat*: the true ground radius at
+        the current zoom, never less than :data:`SITE_MARKER_MIN_PX`. ``(0, 0)`` for "Exact point" (the caller draws its
+        normal small dot)."""
+        km = self._site_marker_km
+        if not km:
+            return 0.0, 0.0
+        dlon, dlat = md.radius_degrees(lat, km)
+        return max(SITE_MARKER_MIN_PX, dlon * self._scale), max(SITE_MARKER_MIN_PX, dlat * self._scale)
+
+    def detail_status(self) -> str:
+        """The "Detail: bundled / online tiles cached / offline" line for the current view."""
+        self._detail._view_bbox = self._view_bbox()
+        return self._detail.status_texts(self._scale, self._layers)[0]
+
+    def detail_note(self) -> str:
+        """The offline / online mode note shown on the Map page."""
+        self._detail._view_bbox = self._view_bbox()
+        return self._detail.status_texts(self._scale, self._layers)[1]
+
+    def _on_detail_status(self, line: str, note: str) -> None:
+        self.detail_label.setText(line + " - " + note)
+        self.detailStatusChanged.emit(line, note)
+        self.update()
+
+    def _view_bbox(self) -> BBox:
+        lon0, lat1 = self._raw_lonlat(QPointF(0, 0))
+        lon1, lat0 = self._raw_lonlat(QPointF(self.width(), self.height()))
+        return (lon0, max(-90.0, lat0), lon1, min(90.0, lat1))
+
+    def _schedule_detail(self) -> None:
+        """Called from paint: when the view or the layers changed, ask for finer data once the view has settled."""
+        key = (round(self._scale, 1), round(self._clon, 2), round(self._clat, 2), self.width(), self.height(),
+               tuple(sorted(k for k, v in self._layers.items() if v)))
+        if key != self._view_key:
+            self._view_key = key
+            self._detail.set_view_context(self._scale, self._layers, self._view_bbox())
+            if self._detail.enabled:
+                self._detail_timer.start()
+
+    def _request_detail(self) -> None:
+        lon0, lat0, lon1, lat1 = self._view_bbox()
+        parts = [(max(lon0, -180.0), lat0, min(lon1, 180.0), lat1)]
+        self._detail._view_bbox = self._view_bbox()
+        self._detail.request_view(parts[0], self._scale, self._layers)
 
     def layers_panel_visible(self) -> bool:
         return self._layer_button.isChecked()
@@ -289,7 +487,7 @@ class SiteMap(QWidget):
         tk = style.tokens(self._theme or getattr(self.window(), "theme", None) or style.current_theme_name())
         self._layer_panel.setStyleSheet(
             "QFrame#mapLayerPanel { background: %s; border: 1px solid %s; border-radius: 4px; }"
-            "QFrame#mapLayerPanel QCheckBox { color: %s; background: transparent; }" % (tk["base"], tk["border"], tk["text"]))
+            "QFrame#mapLayerPanel QCheckBox, QFrame#mapLayerPanel QLabel { color: %s; background: transparent; }" % (tk["base"], tk["border"], tk["text"]))
 
     # ------------------------------------------------------------------------------------------ modes
     def mode(self) -> str:
@@ -309,6 +507,12 @@ class SiteMap(QWidget):
             return "Drag to draw a bounding box. Wheel zooms, right-drag pans."
         if self._mode == MODE_POINT:
             return "Click to place the site. Wheel zooms, right-drag pans."
+        if self._mode == MODE_SAMPLES:
+            return "Click a dot to select it, drag it to move it; with a sample selected, click the map to place it there."
+        if self._mode == MODE_REGION:
+            return "Drag the square handles to resize the region, drag inside it to move it; right-click a polygon corner to delete it."
+        if self._mode == MODE_POLYGON:
+            return "Click to add corners; double-click or Enter closes the polygon, Backspace removes the last corner, Esc cancels."
         return "Drag to pan, wheel to zoom."
 
     # ------------------------------------------------------------------------------------------ setters
@@ -481,6 +685,11 @@ class SiteMap(QWidget):
         super().showEvent(event)
         self._place_buttons()
 
+    def hideEvent(self, event) -> None:                                           # noqa: N802
+        super().hideEvent(event)
+        self._view_key = None                    # so the visible area is asked for again when the map is shown again
+        self._detail.cancel_pending()            # page left / window closed: abandon downloads in flight, never wait on them
+
     def resizeEvent(self, event) -> None:                                         # noqa: N802
         super().resizeEvent(event)
         self._place_buttons()
@@ -496,6 +705,13 @@ class SiteMap(QWidget):
         pos = _event_point(event)
         button = event.button()
         self.setFocus(Qt.FocusReason.MouseFocusReason)
+        if self._overlay_press(pos, event):                 # the legend and the scale bar are clickable; nothing else is
+            event.accept()
+            return
+        if self._mode in EDIT_MODES and self._edit_press(pos, event):
+            self._last = pos
+            event.accept()
+            return
         if button in (Qt.MouseButton.RightButton, Qt.MouseButton.MiddleButton):
             self._drag, self._press = "pan", pos
         elif button == Qt.MouseButton.LeftButton:
@@ -512,6 +728,14 @@ class SiteMap(QWidget):
         lon, lat = self.widget_to_lonlat(pos)
         self.hovered.emit(lat, lon)
         self._hover_text = self.hover_text(pos) if self._drag is None else ""
+        over = self._drag is None and self._edit is None and self.overlay_hit(pos) not in (None, "north")
+        if over != getattr(self, "_over_overlay", False):
+            self._over_overlay = over
+            self.setCursor(Qt.CursorShape.PointingHandCursor if over else
+                           (Qt.CursorShape.CrossCursor if self._mode != MODE_PAN else Qt.CursorShape.OpenHandCursor))
+        if self._edit is not None and self._edit_move(pos):
+            self.update()
+            return
         if self._drag == "pan" and self._press is not None:
             dx, dy = pos.x() - self._last.x(), pos.y() - self._last.y()
             self._clon -= dx / self._scale
@@ -532,6 +756,12 @@ class SiteMap(QWidget):
 
     def mouseReleaseEvent(self, event) -> None:                                   # noqa: N802
         pos = _event_point(event)
+        if self._overlay_down is not None and self._overlay_release(pos):
+            event.accept()
+            return
+        if self._edit is not None and self._edit_release(pos):
+            self.update()
+            return
         drag, press = self._drag, self._press
         self._cancel_drag()
         if drag is None or press is None:
@@ -590,16 +820,21 @@ class SiteMap(QWidget):
         if not self._layers[md.LAYER_PLACES]:
             return None
         best, best_d = None, HOVER_PLACE_PX
-        for place in md.visible_places(md.load_places(), self._scale):
+        for place in md.visible_places(self._all_places(), self._scale):
             for offset in self._offsets():
                 d = (self.lonlat_to_widget(place.lon + offset, place.lat) - pos).manhattanLength()
                 if d <= best_d:
                     best, best_d = place, d
         return best
 
+    def fillet_tooltip_at(self, pos) -> str:
+        """The text under *pos* for the application-wide tooltip manager (it asks before showing the static hint, so the
+        per-position text of a dot, a place or an ecoregion is never hidden by the long mode hint)."""
+        return self.overlay_tooltip_at(QPointF(pos)) or self.hover_text(QPointF(pos)) or self.toolTip()
+
     def event(self, ev) -> bool:
         if ev.type() == QEvent.Type.ToolTip:
-            text = self.hover_text(QPointF(ev.pos()))
+            text = self.overlay_tooltip_at(QPointF(ev.pos())) or self.hover_text(QPointF(ev.pos()))
             if text:
                 QToolTip.showText(ev.globalPos(), text, self)
                 return True
@@ -611,7 +846,16 @@ class SiteMap(QWidget):
         self.update()
         super().leaveEvent(event)
 
+    def mouseDoubleClickEvent(self, event) -> None:                               # noqa: N802
+        if self._mode in EDIT_MODES and event.button() == Qt.MouseButton.LeftButton and self._edit_double_click(_event_point(event)):
+            event.accept()
+            return
+        super().mouseDoubleClickEvent(event)
+
     def keyPressEvent(self, event) -> None:                                       # noqa: N802
+        if self._mode in EDIT_MODES and self._edit_key(event):
+            event.accept()
+            return
         key = event.key()
         step = 40.0 / self._scale
         if key == Qt.Key.Key_Left:
@@ -645,8 +889,10 @@ class SiteMap(QWidget):
             "coast": _mix(ocean, text, 0.55),
             "grid": _mix(ocean, text, 0.20),
             "label": _mix(ocean, text, 0.75),
-            "site": QColor(tk["key"]),
-            "box": QColor(tk["orange"]),
+            "site": self.overlay_colour("site"),
+            "selected": self.overlay_colour("selected"),
+            "region": self.overlay_colour("region"),
+            "box": self.overlay_colour("region"),
             "tier": QColor(tk["blue"]),
             "frame": QColor(tk["border"]),
             "text": text,
@@ -668,13 +914,18 @@ class SiteMap(QWidget):
             self._paint_land(p, c, fill=not elevation)
         if layers[md.LAYER_ECOREGIONS]:
             self._paint_ecoregions(p)
+        if layers[md.LAYER_STATES]:
+            self._paint_states(p, c)
         if layers[md.LAYER_COUNTRIES]:
             self._paint_countries(p, c)
+        if layers[md.LAYER_ROADS]:
+            self._paint_roads(p, c)
         self._paint_graticule(p, c)
         if layers[md.LAYER_PLACES]:
             self._paint_places(p, c)
         self._paint_site(p, c)
         self._paint_markers(p, c)
+        self._paint_edit(p, c)
         if self._rubber is not None:
             p.setPen(QPen(c["box"], 1.5, Qt.PenStyle.DashLine))
             fill = QColor(c["box"])
@@ -682,10 +933,13 @@ class SiteMap(QWidget):
             p.setBrush(fill)
             p.drawRect(self._rubber)
         self._paint_readout(p, c)
+        self._paint_detail_status(p, c)
+        self._paint_overlays(p, c)
         p.setBrush(Qt.BrushStyle.NoBrush)
         p.setPen(QPen(c["frame"], 1))
         p.drawRect(self.rect().adjusted(0, 0, -1, -1))
         p.end()
+        self._schedule_detail()
 
     def _draw_world_path(self, p: QPainter, path: QPainterPath, pen: QPen, brush: Any) -> None:
         """Draw a path given in (lon, lat) units once per visible copy of the world."""
@@ -700,12 +954,59 @@ class SiteMap(QWidget):
             p.drawPath(path)
             p.restore()
 
+    def _tier_set(self, layer: str, kind: str):
+        """The feature set of the finest tier of *layer* that is ready at this zoom, falling back to coarser tiers while a
+        finer file is still being read; ``(label, FeatureSet)`` or ``(None, None)``."""
+        cache = self._detail.cache if self._detail.enabled else None
+        for tier in sorted(maplod.tiers_for(layer), key=lambda t: -t.min_scale):
+            if tier.min_scale > self._scale:
+                continue
+            f = maplod.tier_file(tier, cache if tier.pack else None)
+            if f is None:
+                continue
+            fs = map_detail.feature_set(f, kind, self._detail)
+            if fs is not None and fs.items:                  # an empty or unreadable file never hides the coarser tier
+                return tier.label, fs
+        return None, None
+
+    def _draw_set(self, p: QPainter, fs, pen: QPen, brush: Any, tag_ok=None) -> None:
+        """Draw the features of *fs* that intersect the view, once per visible copy of the world."""
+        lon0, lat0, lon1, lat1 = self._view_bbox()
+        pen.setCosmetic(True)
+        for offset in self._offsets():
+            p.save()
+            p.translate(self.width() / 2.0 - (self._clon - offset) * self._scale,
+                        self.height() / 2.0 + self._clat * self._scale)
+            p.scale(self._scale, -self._scale)
+            p.setPen(pen)
+            p.setBrush(brush)
+            for qpath, tag in fs.in_view(lon0 - offset, lat0, lon1 - offset, lat1):
+                if tag_ok is None or tag_ok(tag):
+                    p.drawPath(qpath)
+            p.restore()
+
     def _paint_land(self, p: QPainter, c: Dict[str, QColor], fill: bool = True) -> None:
-        self._draw_world_path(p, _land_path(), QPen(c["coast"], 1.0), c["land"] if fill else Qt.BrushStyle.NoBrush)
+        _label, fs = self._tier_set(md.LAYER_LAND, map_detail.KIND_LAND)
+        if fs is None:
+            return
+        self._draw_set(p, fs, QPen(c["coast"], 1.0), c["land"] if fill else Qt.BrushStyle.NoBrush)
 
     def _paint_countries(self, p: QPainter, c: Dict[str, QColor]) -> None:
-        pen = QPen(_mix(c["ocean"], c["text"], 0.40), 0.8)
-        self._draw_world_path(p, _country_path(), pen, Qt.BrushStyle.NoBrush)
+        _label, fs = self._tier_set(md.LAYER_COUNTRIES, map_detail.KIND_REGIONS)
+        if fs is not None:
+            self._draw_set(p, fs, QPen(_mix(c["ocean"], c["text"], 0.40), 0.8), Qt.BrushStyle.NoBrush)
+
+    def _paint_states(self, p: QPainter, c: Dict[str, QColor]) -> None:
+        _label, fs = self._tier_set(md.LAYER_STATES, map_detail.KIND_REGIONS)
+        if fs is not None:
+            pen = QPen(_mix(c["ocean"], c["text"], 0.30), 0.6, Qt.PenStyle.DashLine)
+            self._draw_set(p, fs, pen, Qt.BrushStyle.NoBrush)
+
+    def _paint_roads(self, p: QPainter, c: Dict[str, QColor]) -> None:
+        _label, fs = self._tier_set(md.LAYER_ROADS, map_detail.KIND_LINES)
+        if fs is not None:
+            pen = QPen(QColor(tk_road(c)), 1.0)
+            self._draw_set(p, fs, pen, Qt.BrushStyle.NoBrush, tag_ok=lambda t: maplod.road_visible(t, self._scale))
 
     def _paint_ecoregions(self, p: QPainter) -> None:
         for biome, path in _eco_paths().items():
@@ -735,11 +1036,39 @@ class SiteMap(QWidget):
             src = QRectF((lo - ext[0]) * px_w, (ext[3] - la1) * px_h, (hi - lo) * px_w, (la1 - la0) * px_h)
             dst = QRectF(self.lonlat_to_widget(lo + offset, la1), self.lonlat_to_widget(hi + offset, la0))
             p.drawImage(dst, image, src)
+        self._paint_tiles(p)
         p.restore()
         return True
 
-    def _paint_places(self, p: QPainter, c: Dict[str, QColor]) -> None:
+    def _paint_tiles(self, p: QPainter) -> None:
+        """Online elevation tiles over the bundled relief (coarse zoom levels first), only those in view."""
+        z = maplod.tile_zoom(self._scale, self._detail.max_zoom)
+        if not z:
+            return
+        lon0, lat0, lon1, lat1 = self._view_bbox()
+        floor = maplod.view_online_zoom((lon0, lat0, lon1, lat1), self._detail.online_limit_km, self._detail.max_zoom)
+        for (tz, tx, ty), img in self._detail.tile_images(z, floor):
+            w, s, e, n = maptiles.tile_bounds(tz, tx, ty)
+            for offset in self._offsets():
+                if e + offset < lon0 or w + offset > lon1 or n < lat0 or s > lat1:
+                    continue
+                p.drawImage(QRectF(self.lonlat_to_widget(w + offset, n), self.lonlat_to_widget(e + offset, s)), img)
+
+    def _all_places(self) -> List[md.Place]:
+        """Bundled places plus, when its pack is cached and the zoom calls for it, Natural Earth populated places."""
         places = md.load_places()
+        cache = self._detail.cache if self._detail.enabled else None
+        got = maplod.resolve_tier(md.LAYER_PLACES, self._scale, cache)
+        if got is not None and got[0].pack:
+            key = str(got[1])
+            if key not in _PACK_PLACES:
+                _PACK_PLACES.clear()
+                _PACK_PLACES[key] = maplod.load_pack_places(got[1], places)
+            return places + _PACK_PLACES[key]
+        return places
+
+    def _paint_places(self, p: QPainter, c: Dict[str, QColor]) -> None:
+        places = self._all_places()
         dots = md.visible_places(places, self._scale)
         if not dots:
             return
@@ -752,7 +1081,7 @@ class SiteMap(QWidget):
         dot = _mix(c["ocean"], c["text"], 0.9)
         halo = QColor(c["ocean"])
         halo.setAlpha(170)
-        taken: List[QRectF] = [QRectF(self.width() - 90, 0, 90, 140)]      # keep the map buttons clear
+        taken: List[QRectF] = self.reserved_rects()      # keep the map buttons and the overlays clear
         for place in dots:
             for offset in self._offsets():
                 pt = self.lonlat_to_widget(place.lon + offset, place.lat)
@@ -761,7 +1090,7 @@ class SiteMap(QWidget):
                 capital = place.kind == "capital"
                 r = 3.2 if capital else 2.2
                 p.setPen(QPen(c["ocean"], 1.0))
-                p.setBrush(dot if not capital else c["box"])
+                p.setBrush(dot if not capital else c["text"])
                 p.drawEllipse(pt, r, r)
                 if id(place) not in labelled:
                     continue
@@ -841,17 +1170,26 @@ class SiteMap(QWidget):
         fm = p.fontMetrics()
         halo = QColor(c["ocean"])
         halo.setAlpha(190)
-        taken: List[QRectF] = [QRectF(self.width() - 90, 0, 90, 140)]
+        taken: List[QRectF] = self.reserved_rects()      # keep the map buttons and the overlays clear
         w, h = self.width(), self.height()
         for name, lat, lon in self._markers:
             for offset in self._offsets():
                 pt = self.lonlat_to_widget(lon + offset, lat)
                 if not (-6 <= pt.x() <= w + 6 and -6 <= pt.y() <= h + 6):
                     continue
-                p.setPen(QPen(c["ocean"], 1.5))
-                p.setBrush(c["site"])
-                p.drawEllipse(pt, 5.0, 5.0)
-                rect = QRectF(pt.x() + 8, pt.y() - fm.height() / 2.0, fm.horizontalAdvance(name) + 8, fm.height())
+                rx, ry = self.site_disc_radii_px(lat)
+                if rx > 5.0 or ry > 5.0:
+                    disc = QColor(c["site"])
+                    disc.setAlpha(80)
+                    p.setPen(QPen(c["site"], 1.4))
+                    p.setBrush(disc)
+                    p.drawEllipse(pt, rx, ry)
+                else:
+                    rx = 5.0
+                    p.setPen(QPen(c["ocean"], 1.5))
+                    p.setBrush(c["site"])
+                    p.drawEllipse(pt, 5.0, 5.0)
+                rect = QRectF(pt.x() + rx + 3, pt.y() - fm.height() / 2.0, fm.horizontalAdvance(name) + 8, fm.height())
                 if any(rect.intersects(t) for t in taken):
                     continue
                 taken.append(rect)
@@ -886,6 +1224,27 @@ class SiteMap(QWidget):
         p.drawRoundedRect(rect, 3, 3)
         p.setPen(c["text"])
         p.drawText(rect, int(Qt.AlignmentFlag.AlignCenter), "\n".join(lines))
+
+    def _paint_detail_status(self, p: QPainter, c: Dict[str, QColor]) -> None:
+        """The "Detail: ..." line in the bottom-right corner (with the tier names that are in use)."""
+        line = self.detail_status()
+        used = ", ".join("%s %s" % (n, lab) for n, k, kind in (("land", md.LAYER_LAND, map_detail.KIND_LAND),
+                                                              ("borders", md.LAYER_COUNTRIES, map_detail.KIND_REGIONS))
+                         if self._layers[k] for lab in [self._tier_set(k, kind)[0]] if lab)
+        text = line + (" (%s)" % used if used else "")
+        font = QFont(self.font())
+        font.setPixelSize(style.FONT_SMALL - 1)
+        p.setFont(font)
+        fm = p.fontMetrics()
+        w = fm.horizontalAdvance(text) + 12
+        rect = QRectF(self.width() - w - 6, self.height() - fm.height() - 12, w, fm.height() + 4)
+        bg = QColor(c["ocean"])
+        bg.setAlpha(200)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(bg)
+        p.drawRoundedRect(rect, 3, 3)
+        p.setPen(c["label"])
+        p.drawText(rect, int(Qt.AlignmentFlag.AlignCenter), text)
 
     def sizeHint(self):                                                           # noqa: N802
         from qtpy.QtCore import QSize

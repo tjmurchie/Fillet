@@ -103,7 +103,8 @@ class TestTierColorForNode:
 
     def test_no_tier_data_falls_back_to_default(self):
         panel = AnalysisPanel()
-        assert panel._tier_color_for_node({"metrics": {}}) == "#7890a0"
+        from fillet import tier_symbols
+        assert panel._tier_color_for_node({"metrics": {}}) == tier_symbols.UNGRADED
 
 
 class TestTaxaColorFor:
@@ -132,7 +133,8 @@ class TestReproducibleScriptTierColors:
         for tier, color in _TIER_COLORS.items():
             assert f'`{tier}`="{color}"' in script
         # Confirm the old stale literal (tier 5 wrongly red) is gone; W24: tier 6 is now the legitimate flagged tier.
-        assert '`6`="#e03838"' in script
+        from fillet.tier_symbols import FLAG_RED
+        assert f'`6`="{FLAG_RED.lower()}"' in script
         assert '`5`="#e03838"' not in script
         assert "`0`=" not in script
 

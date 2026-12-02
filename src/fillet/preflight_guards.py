@@ -35,6 +35,20 @@ def plausibility_input_error(args: argparse.Namespace) -> Optional[str]:
         )
     except ValueError as exc:
         return str(exc)
+    from .cli import parse_gbif_basis
+    try:
+        parse_gbif_basis(getattr(args, "gbif_basis", None))
+    except ValueError as exc:
+        return "--gbif-basis: %s" % exc
+    path = getattr(args, "plausibility_region", None)
+    if path:
+        from .wizard import regionmodel
+        try:
+            region = regionmodel.region_from_file(path)
+        except (OSError, ValueError) as exc:
+            return "--plausibility-region %s: %s" % (path, exc)
+        if region.problems_blocking():
+            return "--plausibility-region %s: %s" % (path, " ".join(region.problems_blocking()))
     return None
 
 

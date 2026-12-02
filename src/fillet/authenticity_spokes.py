@@ -216,7 +216,7 @@ SPOKE_DOCS: Dict[str, str] = {
     "Damage": (
         "Excess terminal C->T/G->A rate above the interior background (95% lower "
         "bound), so a handful of reads cannot fill the wedge. The printed label is "
-        "that excess (e.g. '18% exc.'); wedge length is the excess rescaled so that "
+        "that excess (e.g. '18% exc.'), not the raw C->T rate; wedge length is the excess rescaled so that "
         "5% excess (whole-read alignment) reaches green (0.8) and 15% fills the wedge. Red means no "
         "detectable deamination: expected for modern DNA or UDG-treated libraries; it "
         "does not by itself mean the call is wrong, and damaged reads misassigned "
@@ -759,6 +759,42 @@ def piecewise(x: float, knots: List[Tuple[float, float]]) -> float:
         if x <= x1:
             return y0 + (y1 - y0) * (x - x0) / (x1 - x0)
     return knots[-1][1]
+
+
+def damage_zone_excess_cuts(mode: str = "whole_read") -> List[Tuple[float, float]]:
+    """[(spoke value, excess)] at the zone boundaries 0.2 / 0.4 / 0.6 / 0.8 of the Damage spoke: the excess
+    (lower 95% bound minus interior background) that the piecewise Damage scale maps to each boundary. The
+    tree's Damage colour mode and its legend quote these, so tree colour, spoke and legend share ONE scale."""
+    knots = DMG_KNOTS.get(mode, DMG_KNOTS["whole_read"])
+    out: List[Tuple[float, float]] = []
+    for target in (0.2, 0.4, 0.6, 0.8):
+        ex = knots[-1][0]
+        for (x0, y0), (x1, y1) in zip(knots, knots[1:]):
+            if y0 <= target <= y1 and y1 > y0:
+                ex = x0 + (x1 - x0) * (target - y0) / (y1 - y0)
+                break
+        out.append((target, ex))
+    return out
+
+
+def damage_legend_rows(mode: str = "whole_read") -> List[Tuple[str, str]]:
+    """[(zone name or "na", label)] for the tree's Damage colour legend, best first. Thresholds come from
+    :func:`damage_zone_excess_cuts` (the Damage spoke's own scale), so they can never drift from the spoke."""
+    cuts = {round(v, 1): e for v, e in damage_zone_excess_cuts(mode)}
+
+    def pc(x: float) -> str:
+        return f"{round(x * 100, 3):g}%"
+    basis = "excess = lower 95% bound of the terminal C->T / G->A rate minus the interior background"
+    return [
+        ("green", f"Strong damage: excess >= {pc(cuts[0.8])} (Damage spoke >= 0.8, green)"),
+        ("yellow_green", f"Good: excess {pc(cuts[0.6])} to {pc(cuts[0.8])} (spoke 0.6-0.8)"),
+        ("yellow", f"Moderate: excess {pc(cuts[0.4])} to {pc(cuts[0.6])} (spoke 0.4-0.6)"),
+        ("orange", f"Weak: excess {pc(cuts[0.2])} to {pc(cuts[0.4])} (spoke 0.2-0.4)"),
+        ("red", f"Very low or no excess: < {pc(cuts[0.2])} (spoke < 0.2); assessed, nothing detectable"),
+        ("na", "Damage not assessable (too few terminal reads: < "
+               f"{DMG_MIN_OBS} observations, or UDG-treated library)"),
+        ("basis", basis),
+    ]
 
 
 def wilson_lower(p: float, n: float, z: float = DMG_Z) -> float:
@@ -2118,6 +2154,10 @@ def tier_reason_text(m: Optional[Mapping[str, Any]], ctx: Optional["SpokeContext
         return ""
     if tier == 1 or tier in FLAGGED_TIERS:
         return ""
+    # W210: the T1 guard capped this species-rank row from T1 to T2 (evidence_tier.apply_t1_guard); the recorded reason wins
+    _guard = str(m.get("tier_guard_reason") or "").strip()
+    if _guard and tier == 2:
+        return f"capped at T2: {_guard}"
     detail = m.get("tier_lines_detail")
     if not detail:
         try:
@@ -3107,6 +3147,10 @@ def _tier_content(panel: Optional["SpokePanel"], m: Mapping[str, Any], ctx: Spok
         _l, ex = parse_tier_detail(m.get("tier_lines_detail"))
         if ex.get("cap"):
             this.append(f"Damage gate: this tier was lowered by the damage gate ({ex['cap']}); damage can only lower a tier, never raise it.")
+        if str(m.get("tier_guard_reason") or "").strip() and tier == 2:
+            this.append("T1 guard: every evidence line was met, but this species-level row was capped at tier 2 because "
+                        + str(m.get("tier_guard_reason")).strip() + ". The guard changes only the tier shown: no read assignment or "
+                        "classification changes. Switch it off with [authenticity] c6_t1_guard = false (wizard: Advanced page, Evidence tier).")
     elif scheme == "c5":
         th = c5_thresholds(ctx)
         this.append(f"Thresholds: Coverage >= {th['c5_min_coverage']:g}, posterior >= {th['c5_min_posterior']:g}, "

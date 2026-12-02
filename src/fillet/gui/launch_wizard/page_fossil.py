@@ -17,10 +17,12 @@ from qtpy.QtCore import QEvent, QModelIndex, QStringListModel, Qt, QTimer
 from qtpy.QtWidgets import (QComboBox, QCompleter, QFileDialog, QGridLayout, QGroupBox, QHBoxLayout, QLabel, QLineEdit, QListWidget,
                             QListWidgetItem, QMenu, QMessageBox, QPushButton, QSizePolicy, QToolButton, QVBoxLayout, QWidget)
 
+from fillet.wizard import columninfo
 from fillet.wizard import fossiltable as ft
 from fillet.wizard.emit import Sheet, SheetError, read_sheet
 
-from .style import GLYPH_ERROR, GLYPH_OK, GLYPH_WARNING, SPACE_M, SPACE_S, repolish
+from .style import GLYPH_ERROR, GLYPH_OK, GLYPH_WARNING, SPACE_M, SPACE_S, auto_fit_columns, repolish
+from .widgets.help_header import ROLE_CUE, ROLE_HELP
 from .widgets.path_field import PathField
 from .widgets.sample_table import R_TOOLTIP, ROLE_CHOICES, ROLE_COLUMN_KIND, SheetModel, make_table_view
 from .widgets.scroll_page import WizardPageBase
@@ -92,9 +94,17 @@ class FossilModel(SheetModel):
 
     def headerData(self, section: int, orientation: Any, role: Any = None) -> Any:  # noqa: N802
         if role is not None and orientation == Qt.Orientation.Horizontal and 0 <= section < len(self._visible):
-            if int(getattr(role, "value", role)) == R_TOOLTIP:
-                name = self._sheet.columns[self._visible[section]]
+            r = int(getattr(role, "value", role))
+            name = self._sheet.columns[self._visible[section]]
+            if r == R_TOOLTIP:
                 return COLUMN_HELP.get(ft.norm(name), "%s (not read by the run; kept as it is)" % name)
+            if r == ROLE_HELP:
+                return columninfo.fossil_help_markdown(ft.norm(name))
+            if r == ROLE_CUE:
+                i = columninfo.fossil_info(name)
+                if i is None:
+                    return ""
+                return "essential" if i.tier == columninfo.TIER_ESSENTIAL else ""
         return super().headerData(section, orientation, role) if role is not None else super().headerData(section, orientation)
 
     def header_problems(self) -> List[str]:
@@ -832,11 +842,7 @@ class FossilPage(WizardPageBase):
         self._update_edit_buttons()
 
     def _fit_columns(self) -> None:
-        if self._model.rowCount() <= 400:
-            self.table.resizeColumnsToContents()
-            header = self.table.horizontalHeader()
-            for c in range(self._model.columnCount()):
-                header.resizeSection(c, max(70, min(header.sectionSize(c), 300)))
+        auto_fit_columns(self.table, cap=300)
 
     def save_dialog(self) -> bool:
         start = os.path.expanduser(self._loaded_path) if self._loaded_path else os.path.join(

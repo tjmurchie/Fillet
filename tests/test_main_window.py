@@ -512,36 +512,36 @@ class TestSupportColorDeadFlag:
         assert result.name() != red.name()
 
 
-class TestFilterPresetsUseCorrectComboIndex:
-    """2026-10 audit finding: _support_combo's real item order (its own
-    addItem() calls) is 0=All, 1='≥3 reads', 2='≥10 reads', 3=Moderate,
-    4=Confident, 5=High, 6=Flagged. _preset_authenticated() set index 1
-    (the WEAKEST real filter, '≥3 reads') while its own comment claimed
-    'Confident (≥10 reads)' -- a preset literally named 'Authenticated taxa'
-    removed the authenticity gate it claims to apply. _preset_flagged() set
-    index 3 ('Moderate') while claiming 'Flagged only' -- the real 'Flagged'
-    entry is index 6."""
+class TestFilterPresets:
+    """The toolbar's old Min. support combo was replaced by the evidence-tier / minimum-read filter. The old Well-supported
+    preset is gone: the Presets menu follows the six-tier scheme (T1 only, T1 to T2, T1 to T3, plus minimum-read presets);
+    Flagged only keeps the internal 'flagged' support level; Reset clears both."""
 
-    def test_preset_authenticated_selects_confident_not_minimal(self):
+    @pytest.mark.parametrize("key, want", [("t1", (1, 0)), ("t1_t2", (2, 0)), ("t1_t3", (3, 0)), ("t1_t3_reads10", (3, 10)),
+                                           ("reads10", (6, 10)), ("reads100", (6, 100))])
+    def test_tier_presets_set_min_tier_and_reads(self, key, want):
         from fillet.gui.main_window import FilletMainWindow
 
         win = FilletMainWindow()
         try:
-            win._preset_authenticated()
-            assert win._support_combo.currentText() == "Confident"
-            assert win._support_combo.currentData() == "confident"
+            assert win.apply_preset(key)
+            assert win.evidence_filter()[:2] == want and win.evidence_filter()[2] == "direct" and win._support_key == "all"
+            assert win._min_reads_spin.value() == 0 and win._min_damage_spin.value() == 0.0
+            assert not win.apply_preset("well_supported") and not win.apply_preset("authenticated")
         finally:
             win.close()
             win.deleteLater()
 
-    def test_preset_flagged_selects_flagged_not_moderate(self):
+    def test_preset_flagged_selects_flagged_and_reset_clears(self):
         from fillet.gui.main_window import FilletMainWindow
 
         win = FilletMainWindow()
         try:
             win._preset_flagged()
-            assert win._support_combo.currentText() == "Flagged"
-            assert win._support_combo.currentData() == "flagged"
+            assert win._support_key == "flagged" and win.evidence_filter()[:2] == (6, 0)
+            win.apply_preset("t1_t3")
+            win._preset_reset()
+            assert win._support_key == "all" and win.evidence_filter()[:2] == (6, 0)
         finally:
             win.close()
             win.deleteLater()
@@ -1185,11 +1185,13 @@ class TestColorLegendPanelTracksActiveMode:
         assert "Simulation truth" not in txt
 
     def test_threshold_modes_get_their_own_legend(self):
+        from fillet.gui import tree_graphics as tg
+        tg.set_spoke_context(None)       # whole-read default bands (other tests may have registered a local-mode context)
         panel = ColorLegendPanel()
         panel.set_color_mode("damage")
         txt = panel._text.toPlainText()
-        assert "Strong aDNA damage signal" in txt
-        assert "pooled C->T 5' >= 10%" in txt          # W51 N15: the legend quotes the thresholds
+        assert "Strong damage: excess >= 5%" in txt
+        assert "Damage not assessable" in txt         # grey row: the spoke's N/A is never painted as 'no damage'
         assert "Evidence-tier badges" not in txt
 
     def test_sample_mode_shows_no_redundant_second_section(self):
@@ -1233,7 +1235,8 @@ class TestColorLegendPanelSwatchesActuallyRender:
         panel.resize(260, 420)
         panel.show()
         QApplication.processEvents()
-        doc_height = int(panel._text.document().size().height()) + 60
+        # (plus the node-size key that now sits below the text sections)
+        doc_height = int(panel._text.document().size().height()) + 60 + panel._size_key.sizeHint().height() + 40
         panel.resize(300, max(420, doc_height))
         QApplication.processEvents()
         img = panel.grab().toImage()
@@ -1301,14 +1304,14 @@ class TestColorLegendPanelBorderSwatchTracksLiveTheme:
         from fillet.gui.main_window import apply_theme, C_BORDER
         panel = ColorLegendPanel()
         panel.set_color_mode("simulation")
-        assert f'bgcolor="{C_BORDER.name()}"' in panel._text.toHtml()
+        # W190: the simulation swatches are circle images (like the tree nodes), named after their colour
+        assert f"swatch:circle/{C_BORDER.name()}" in panel._img_names
 
         apply_theme("Dark Graphite")  # C_BORDER -> "#4a4a4a", distinct from Dark Navy's "#2c3a4a"
         panel.set_color_mode("tier")     # force a re-render (set_color_mode no-ops on same mode)
         panel.set_color_mode("simulation")
-        html = panel._text.toHtml()
-        assert f'bgcolor="{C_BORDER.name()}"' in html
-        assert 'bgcolor="#2c3a4a"' not in html
+        assert f"swatch:circle/{C_BORDER.name()}" in panel._img_names
+        assert "swatch:circle/#2c3a4a" not in panel._img_names
 
     def test_threshold_no_reads_swatch_tracks_theme_change(self):
         from fillet.gui.main_window import apply_theme, C_BORDER
@@ -1316,8 +1319,8 @@ class TestColorLegendPanelBorderSwatchTracksLiveTheme:
         apply_theme("Dark Graphite")
         panel.set_color_mode("damage")
         html = panel._text.toHtml()
-        assert f'bgcolor="{C_BORDER.name()}"' in html
-        assert 'bgcolor="#2c3a4a"' not in html
+        assert f"swatch:circle/{C_BORDER.name()}" in panel._img_names      # circle swatch, live border colour
+        assert "swatch:circle/#2c3a4a" not in panel._img_names
 
 
 class TestColorLegendPanelNodeBadgesSection:
@@ -1327,7 +1330,8 @@ class TestColorLegendPanelNodeBadgesSection:
 
     @staticmethod
     def _img_names(panel):
-        return set(getattr(panel, "_img_names", []))
+        """The glyph (badge) image resources; the circular colour swatches are listed separately."""
+        return {n for n in getattr(panel, "_img_names", []) if n.startswith("badge:")}
 
     def test_node_badges_section_present_regardless_of_mode(self):
         panel = ColorLegendPanel()
@@ -1403,7 +1407,7 @@ class TestColorLegendPanelNodeBadgesSection:
         panel.set_color_mode("tier")
         panel.set_badge_counts({("tier", 1): 4, ("tier", 3): 9})
         html = panel._text.toHtml()
-        assert f'bgcolor="{ts.fill_colour(1)}"' in html.lower() or f'bgcolor="{ts.fill_colour(1).lower()}"' in html.lower()
+        assert f"swatch:circle/{ts.fill_colour(1)}" in panel._img_names      # circle in the tier fill colour
         assert 'src="badge:tier/1"' in html and 'src="badge:tier/3"' in html
         assert 'src="badge:tier/2"' not in html       # not in this file
         txt = panel._text.toPlainText()

@@ -48,7 +48,7 @@ def _same(a, b) -> bool:
 
 def test_defaults_land_and_countries_on():
     m = SiteMap()
-    assert m.layers() == {"land": True, "countries": True, "ecoregions": False, "elevation": False, "places": False}
+    assert m.layers() == {"land": True, "countries": True, "states": False, "ecoregions": False, "elevation": False, "roads": False, "places": False}
     assert m.layer("countries") is True
 
 

@@ -74,6 +74,33 @@ def database_paths(state: WizardState) -> List[Tuple[str, str]]:
     return out
 
 
+def plausibility_lines(state: WizardState) -> str:
+    """One Summary line for a batch run: the Map step's region (shape, realm, pre-step) and the GBIF record types when they
+    are not the default. Empty when neither applies."""
+    if state.workflow != "batch":
+        return ""
+    from . import mapmodel, regionmodel
+    bits = []
+    region = mapmodel.region_in_use(state)
+    if region is not None:
+        box = region.geometry_bbox()
+        shape = "polygon" if region.kind == regionmodel.KIND_POLYGON else "box"
+        text = "your region (%s%s, realm %s" % (shape, ", %s" % metasites_box(box) if box else "", region.realm)
+        if region.realm != "both":
+            text += ", %g km coastal buffer" % region.coastal_buffer_km
+        text += ")"
+        bits.append("area: " + text + (", tables built before the run" if mapmodel.prestep_wanted(state) else ""))
+    basis = _get(state, "gbif-basis")
+    if basis and tuple(regionmodel.GBIF_DEFAULT_BASIS) != tuple(b for b in str(basis).split(",") if b):
+        warn = " (includes specimen records)" if regionmodel.basis_warning(str(basis).split(",")) else ""
+        bits.append("GBIF records: %s%s" % (str(basis).replace(",", ", "), warn))
+    return "Plausibility: " + " · ".join(bits) if bits else ""
+
+
+def metasites_box(box: Any) -> str:
+    return "%g, %g to %g, %g" % (box[0], box[1], box[2], box[3])
+
+
 def summary_lines(state: WizardState, sheet: Any = None) -> List[str]:
     """The Summary card: what will run, on what, with which databases, threads and output folder."""
     parts = [WORKFLOW_TITLE.get(state.workflow, state.workflow)]
@@ -104,6 +131,9 @@ def summary_lines(state: WizardState, sheet: Any = None) -> List[str]:
         paths = database_paths(state)
         if paths:
             lines.append("Databases: " + " · ".join("%s %s" % p for p in paths))
+    plaus = plausibility_lines(state)
+    if plaus:
+        lines.append(plaus)
     threads = state.options.get("threads", "auto")
     lines.append("Threads: %s   Output: %s" % (_threads_text(threads), state.options.get("outdir") or "(not set)"))
     return lines

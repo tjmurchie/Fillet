@@ -829,17 +829,13 @@ class CoverageGraphicsView(QGraphicsView):
         lbl.setDefaultTextColor(C_TEXT)
         lbl.setPos(2, _SUMM_Y)
         lbl.setFlag(lbl.ItemIgnoresTransformations, True)
+        from .. import tip_details as _td
         tip_text = (
-            f"Coverage summary for {taxon_name or 'selected taxon'}.\n"
-            f"{n_refs} reference sequence{'s' if n_refs != 1 else ''}.\n"
-            "Area chart shows aggregated read depth across all references.\n"
-            "Coloured stripes at base show posterior probability of reads at each position:\n"
-            "  green = high posterior (≥0.9)\n"
-            "  yellow = moderate (0.7–0.9)\n"
-            "  orange = uncertain (0.5–0.7)\n"
-            "  red = low posterior (<0.5)\n"
-            "Scroll down to see per-reference detail tracks."
+            f"Coverage summary for {taxon_name or 'selected taxon'}: "
+            f"{n_refs} reference sequence{'s' if n_refs != 1 else ''}, read depth summed. "
+            "Stripe colour = read posterior (green high, red low). Press F1 for details."
         )
+        self.setProperty("manual_target", _td.anchor("cov_summary"))
         lbl.setToolTip(tip_text)
         self._scene.addItem(lbl)
 
@@ -1268,12 +1264,9 @@ class CoveragePanel(QWidget):
         self._title_label.setSizePolicy(_QSP.Ignored, _QSP.Preferred)
         self._title_label.setMinimumWidth(140)
         self._title_label.setStyleSheet(f"color: {C_DIM.name()}; font-style: italic;")
-        self._title_label.setToolTip(
-            "Genomic coverage panel — shows how aligned reads distribute across reference sequences.\n"
-            "Each track is one reference sequence (e.g. mitochondrion, chloroplast, chromosome).\n"
-            "Bar colour indicates read posterior probability (green = high confidence, red = low).\n"
-            "The summary strip at the top aggregates all references."
-        )
+        from .explainer_widgets import set_short_tip
+        set_short_tip(self._title_label, "cov_panel")
+        self.setProperty("manual_target", "ctl-cov_panel")
         hdr.addWidget(self._title_label, 1)
         hdr.addWidget(ExplainerButton("coverage.plot"))      # W41a
 
@@ -1340,13 +1333,8 @@ class CoveragePanel(QWidget):
         # Legend
         legend = QHBoxLayout()
         legend.setSpacing(12)
-        _cov_tip = (
-            "Bar colour indicates the RELIC-LCA posterior probability for reads at that position.\n"
-            "Green (≥0.90): strong, unambiguous assignments.\n"
-            "Yellow/Orange: moderate confidence — reads had competing alignments to other taxa.\n"
-            "Red (<0.50): weak assignments — these reads were pulled to LCA with low confidence.\n"
-            "High green coverage across the full reference length is the strongest signal of genuine detection."
-        )
+        from .. import tip_details as _td
+        _cov_tip = _td.short("cov_posterior") + " Press F1 for details."
         for color, label in [
             (C_GREEN, "≥0.90 posterior"),
             (C_YELLOW, "≥0.70"),
@@ -1732,19 +1720,10 @@ class CoveragePanel(QWidget):
         self._canon_metrics_label.setStyleSheet(
             f"color: {'#c8a010' if concerning else C_DIM.name()}; font-size: 8pt;"
         )
+        from .. import tip_details as _td
         self._canon_metrics_label.setToolTip(
-            "These are the project's own authoritative per-taxon metrics computed\n"
-            "once during classification (relic_lca.py) and used by its stacking/\n"
-            "authenticity filters -- shown here for comparison with this panel's own\n"
-            "recomputed Cov. score badge above, which is a different (bin breadth x evenness)\n"
-            "calculation over only the reads loaded in this tab (it is not the RELIC Coverage spoke).\n\n"
-            f"stack_concentration = {stack_conc:.3f}  (peak stack depth / evidence reads)\n"
-            f"coverage_gini       = {gini:.3f}  (Gini coefficient of 50bp-bin depth)\n"
-            f"max_stack_depth     = {max_depth}\n"
-            f"top_locus_fraction  = {top_locus:.3f}\n"
-            f"best_reference_breadth = {best_breadth:.3f}\n"
-            f"stacking_status     = {stacking or '(not assessed)'}"
-        )
+            _td.short("cov_stack_metrics") + f"\nstatus: {stacking or '(not assessed)'}. Press F1 for details.")
+        self._canon_metrics_label.setProperty("manual_target", _td.anchor("cov_stack_metrics"))
         self._canon_metrics_label.show()
 
     def _on_error(self, msg: str) -> None:

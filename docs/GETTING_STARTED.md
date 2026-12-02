@@ -752,8 +752,12 @@ happens on write, so these are exactly what you'll see in the file / need to ref
 
 ## 7. The GUI
 
-Every table, filter and chart in the GUI has a small round `?` button (or a hover tip; press F1 on a combo box) that opens a
-plain-language page. Help > Explainer index lists all of them. The same pages are collected in
+Every table, filter and chart in the GUI has a small round `?` button (or a hover tip; press F1 on a combo box) that opens the
+matching page of the **Fillet Manual**: one non-modal window with a table of contents, search, back and forward, that you can
+also open at any time with Help > Fillet Manual or F1. It holds every explainer, the glossary, the evidence tiers, the C and A
+scores and the seven spokes, the node badges (drawn as the real icons), the Legend, the display settings, the analysis charts,
+the alignment, coverage, damage and authentication tabs, the launch wizard overview and the exports. Help > Explainer index
+lists the pages by title. Long hover tips open in a wrapped popup that always stays on screen. The same pages are collected in
 [EXPLAINERS_GENERATED.md](EXPLAINERS_GENERATED.md), generated from the program itself.
 
 ### Opening a database
@@ -796,7 +800,7 @@ The GUI can also open old `.viewer.sqlite` files for backward compatibility.
 - **Click**: selects a node; detail panels on the right update.
 - **Right-click** a node for context menu:
   - **Inspect reads** → opens alignment inspector for that taxon
-  - **Mark as Contaminant** → tags the taxon with a violet C review tag in the node's badge strip
+  - **Mark as Contaminant** → tags the taxon with a violet C review tag on the node's rim (lower right)
   - **Expand subtree / Collapse subtree**
 - **Ctrl+click**: multi-select (for overlay damage/coverage panels).
 - **Scroll wheel**: zoom in/out; middle-click drag to pan.
@@ -805,12 +809,16 @@ The GUI can also open old `.viewer.sqlite` files for backward compatibility.
 
 #### Tree badges
 
-Each node carries a small badge strip beside it, in four families: the evidence tier (a T1 to T6 symbol), your own review
-mark, ecological context and read caveats. The tier is a yes/no tally of independent lines of evidence (the spider-chart
+Each node carries small badges around its rim, in four families placed clockwise from the upper right: the evidence tier (a
+T1 to T6 symbol), your own review mark, ecological context and read caveats. Badges keep one fixed pixel size at any zoom or
+node size and never cover the node centre. The tier is a yes/no tally of independent lines of evidence (the spider-chart
 spokes plus ecological plausibility); lines that cannot be assessed are never held against a taxon. T1 means
 strongly supported, not a guarantee, and in an undamaged or UDG-treated library T2 is the ceiling. In the simulated
 benchmark, 1 of 361 T1 taxa was a false positive (a sister-species call). Display > Node badges
-switches each family on or off, and the Legend dock lists every badge with the number of nodes in the open file.
+switches each family on or off, and the Legend dock lists every badge with the number of nodes in the open file. Hover any
+Legend row for a short explanation; Samples, Node badges, the colour key and Node size are separate sections, each with its
+own `?` button. The Node size key shows example nodes at their real size, with a Size slider (25 to 300 percent) and a
+Linear / Square root / Log selector (the same setting as Display > Node scale).
 
 The canonical tier table (symbols, colours, plain meanings, rules) and the badge table are in
 [READING_RESULTS.md](READING_RESULTS.md); benchmark precision is in [FILLET_MANUAL.md section 9.3](../FILLET_MANUAL.md#93-the-evidence-tier-t1-t6).
@@ -1089,7 +1097,7 @@ fillet batch ... \
     --regional-prior-weight 1.0
 ```
 
-In the GUI: confirmed taxa show a teal ecological-context badge in the strip beside the node. The Authentication panel
+In the GUI: confirmed taxa show a teal ecological-context badge on the lower left rim of the node. The Authentication panel
 shows `eco_support = TRUE/FALSE` for the selected taxon. Unconfirmed taxa are still fully
 shown — the prior never hides them.
 

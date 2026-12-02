@@ -23,6 +23,7 @@ from qtpy.QtWidgets import (QApplication, QComboBox, QDialog, QFileDialog, QFram
 from fillet.wizard import bigtable as bt
 
 from ..style import SPACE_S, SPACE_XS, set_property, style_table
+from .help_header import ROLE_HELP
 
 EDITED_COLOUR = QColor(255, 235, 160)
 ADDED_COLOUR = QColor(200, 236, 200)
@@ -100,6 +101,8 @@ class BigTableModel(QAbstractTableModel):
                 return name
             if role == Qt.ItemDataRole.ToolTipRole:
                 return bt.column_help(name) or "A column the run does not read by name."
+            if role == ROLE_HELP:
+                return "**%s**\n\n%s" % (name, bt.column_help(name) or "A column the run does not read by name; it is kept as it is.")
             return None
         if role == Qt.ItemDataRole.DisplayRole and section < len(t.view):
             rid = t.view[section]
@@ -326,7 +329,7 @@ class TableViewerDialog(QDialog):
         self.view.setSelectionMode(QTableView.SelectionMode.ExtendedSelection)
         self.view.setWordWrap(False)
         self.view.setTextElideMode(Qt.TextElideMode.ElideRight)
-        style_table(self.view, min_section=MIN_COL)
+        style_table(self.view, min_section=MIN_COL, help_header=True)
         self.view.horizontalHeader().setSectionsClickable(True)
         self.view.horizontalHeader().setSortIndicatorShown(True)
         self.view.horizontalHeader().setSortIndicator(-1, Qt.SortOrder.AscendingOrder)

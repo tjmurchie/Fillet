@@ -2,10 +2,11 @@ Fillet - third-party data notices
 =================================
 
 Fillet itself is distributed under the licence in LICENSE. The launch wizard's site map bundles the following
-third-party data files (src/fillet/data/map/). Nothing is downloaded at run time.
+third-party data files (src/fillet/data/map/). Nothing is downloaded unless the optional online map detail is
+switched on (see item 5).
 
-1. Natural Earth (ne_110m_land.geojson, ne_110m_countries.geojson)
-   Natural Earth 1:110m physical and cultural vectors. Public domain; no attribution required.
+1. Natural Earth (ne_110m_land.geojson, ne_50m_land.geojson, ne_110m_countries.geojson)
+   Natural Earth 1:110m and 1:50m physical and cultural vectors. Public domain; no attribution required.
    https://www.naturalearthdata.com/about/terms-of-use/
    The country file is a slimmed copy (unused properties dropped, coordinates rounded).
 
@@ -27,3 +28,11 @@ third-party data files (src/fillet/data/map/). Nothing is downloaded at run time
 
 4. places.csv
    Capitals and major cities written for this project from well-known public coordinates; public domain.
+
+5. Optional online map detail (not bundled; downloaded to the user's cache only when "Fetch finer map detail when online"
+   is on, and only for the visible map area)
+   - Natural Earth 1:50m and 1:10m vectors (land, countries, states and provinces, roads, populated places): public
+     domain, https://www.naturalearthdata.com/about/terms-of-use/ , fetched from the nvkelso/natural-earth-vector mirror.
+   - Terrain Tiles (Terrarium) on AWS Open Data, https://registry.opendata.aws/terrain-tiles/ : a composite of SRTM,
+     GEBCO, ETOPO1, NED and other public elevation and bathymetry sources, to be attributed to those sources; used for
+     map context only.

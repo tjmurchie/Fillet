@@ -95,6 +95,12 @@ class Invocation:
     outdir: str = ""
     config_path: Optional[str] = None
     sheet_path: Optional[str] = None
+    # The Map step's plausibility region (a file next to the launch script) and the optional pre-step that builds the
+    # plausibility tables for it before the run (a jobs file read by ``python -m fillet.wizard.prebuild``).
+    region_json: Optional[str] = None
+    region_path: Optional[str] = None
+    prestep_json: Optional[str] = None
+    prestep_path: Optional[str] = None
     steps: List[Step] = field(default_factory=list)          # prepare-databases only
     warnings: List[str] = field(default_factory=list)
 
@@ -470,6 +476,8 @@ def build_invocation(
         inv.sheet_tsv = sheet_to_tsv(sheet)
         inv.sheet_path = os.path.join(folder, "%s.batch_metadata.tsv" % name)
         values["metadata"] = inv.sheet_path
+    if workflow == "batch":
+        _add_region(state, inv, values, sheet, folder, name)
 
     order = _catalogue_order(state)
     for rid in sorted(values, key=lambda k: (order.get(k, 10 ** 9), k)):
@@ -483,6 +491,59 @@ def build_invocation(
     inv.threads_intent = parse_threads(state.options.get("threads", "auto"))
     inv.argv = list(FILLET_MODULE_ARGS) + [workflow] + [tok for g in inv.groups for tok in g]
     return inv
+
+
+def _add_region(state: WizardState, inv: Invocation, values: Dict[str, Any], sheet: Optional[Sheet],
+                folder: str, name: str) -> None:
+    """The Map step's region: write it next to the script, pass it with --plausibility-region and (when wanted) plan the
+    plausibility pre-step. A region that is saved but switched off, or has a blocking problem, adds nothing."""
+    from . import mapmodel, prebuild
+    saved = mapmodel.saved_region(state)
+    region = mapmodel.region_in_use(state)
+    if region is None:
+        if saved is not None and values.get("plausibility-region") is None:
+            why = "switched off" if not state.wizard_ui.get(mapmodel.UI_USE_REGION, True) else "not usable (%s)" % " ".join(
+                saved.problems_blocking())
+            inv.warnings.append("the plausibility region saved on the Map step is %s, so each sample keeps its own point and radius" % why)
+        return
+    if values.get("plausibility-region") not in (None, ""):
+        inv.warnings.append("the --plausibility-region file chosen in the wizard is replaced by the region drawn on the Map step")
+    table = None
+    if sheet is not None:
+        table = (list(sheet.columns), [list(r) for r in sheet.rows])
+    else:
+        path = state.options.get("metadata")
+        try:
+            if path and os.path.isfile(os.path.expanduser(str(path))):
+                read = read_sheet(os.path.expanduser(str(path)))
+                table = (list(read.columns), [list(r) for r in read.rows])
+        except (SheetError, OSError):
+            table = None
+    if table is not None:
+        try:
+            mapmodel.attach_check_points(state, region, *table)
+        except Exception:                          # noqa: BLE001 - without the sites the shape is simply not cross-checked
+            region.check_points = []
+    note = region.wkt_note()
+    if note:
+        inv.warnings.append(note)
+    inv.region_json = mapmodel.region_file_text(region)
+    inv.region_path = os.path.join(folder, mapmodel.region_file_name(name))
+    values["plausibility-region"] = inv.region_path
+    if not mapmodel.prestep_wanted(state):
+        return
+    if table is None:
+        inv.warnings.append("the plausibility pre-step was left out: the sample sheet could not be read")
+        return
+    try:
+        jobs = mapmodel.prestep_jobs(state, *table)
+    except Exception as exc:                       # noqa: BLE001 - a bad optional pre-step must not block the save
+        inv.warnings.append("the plausibility pre-step was left out: %s" % exc)
+        return
+    if not jobs:
+        return
+    inv.prestep_path = os.path.join(folder, mapmodel.default_jobs_name(name))
+    inv.prestep_json = prebuild.jobs_text(jobs)
 
 
 # ------------------------------------------------------------------------------------ prepare

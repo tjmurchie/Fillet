@@ -345,10 +345,8 @@ class AuthenticationPanel(QWidget):
             self._x_combo.setItemData(self._x_combo.count() - 1, x.tip, Qt.ToolTipRole)
         self._x_combo.setCurrentIndex(max(0, _ap.X_METRIC_KEYS.index(self._cfg.x_metric)
                                           if self._cfg.x_metric in _ap.XMETRICS else 0))
-        self._x_combo.setToolTip(
-            "Measure on the x axis of the damage plots. Breadth is the fraction of BASES covered (small for a big "
-            "genome at modest read counts); the Coverage spoke is the evidence-based spread value the spider chart "
-            "shows. Hover an entry for what it measures.")
+        from .explainer_widgets import set_short_tip
+        set_short_tip(self._x_combo, "x_metric")
         self._x_combo.currentIndexChanged.connect(self._on_x_metric_changed)
         hdr.addWidget(self._x_combo)
 
@@ -1254,7 +1252,7 @@ class AuthenticationPanel(QWidget):
             self._tier_badge.setText(f"{_node_tier_label(m, t, self._spoke_ctx)} ({_tier_fraction_text(m, self._spoke_ctx)} lines)")
             self._tier_badge.setToolTip(_tier_tooltip_text(m, self._spoke_ctx))
             self._tier_badge.setStyleSheet(
-                f"font-weight: bold; font-size: 9pt; padding: 1px 8px; color: {_TIER_COLORS.get(t, '#7890a0')};"
+                f"font-weight: bold; font-size: 9pt; padding: 1px 8px; color: {_TIER_COLORS.get(t, '#9aa5b1')};"
             )
             self._tier_badge.show()
         else:

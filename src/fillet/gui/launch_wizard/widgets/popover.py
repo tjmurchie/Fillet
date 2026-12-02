@@ -9,7 +9,6 @@ from __future__ import annotations
 from typing import Any, Optional
 
 from qtpy.QtCore import QEvent, QPoint, QRect, Qt, Signal
-from qtpy.QtGui import QGuiApplication
 from qtpy.QtWidgets import (QApplication, QFrame, QHBoxLayout, QPushButton, QTextBrowser, QVBoxLayout, QWidget)
 
 from .. import style
@@ -116,15 +115,12 @@ class OptionPopover(QFrame):
         self.setFixedSize(width, max(POPOVER_MIN_HEIGHT, min(POPOVER_MAX_HEIGHT, height)))
 
     def _screen_rect(self, anchor: Optional[QWidget]) -> QRect:
-        screen = None
-        if anchor is not None and hasattr(anchor, "screen"):
-            try:
-                screen = anchor.screen()
-            except Exception:       # noqa: BLE001
-                screen = None
-        if screen is None:
-            screen = QGuiApplication.primaryScreen()
-        return screen.availableGeometry() if screen is not None else QRect(0, 0, 1280, 800)
+        """Usable area of the REAL monitor holding the anchor (primary without one); never the unused gap between panels."""
+        try:
+            from fillet.gui.placement import available_geometry
+            return available_geometry(anchor if isinstance(anchor, QWidget) else None)
+        except Exception:       # noqa: BLE001
+            return QRect(0, 0, 1280, 800)
 
     def _position_for(self, anchor: Optional[QWidget]) -> QPoint:
         area = self._screen_rect(anchor)

@@ -144,6 +144,60 @@ there; build the curated regional table once when they are not, or to repeat a r
 The site map bundles Natural Earth (public domain), NOAA ETOPO1 (public domain) and RESOLVE Ecoregions 2017 (Dinerstein et al.
 2017, CC BY 4.0, a modified copy). Full notices are in the `NOTICE` file and `src/fillet/data/map/README.md`.
 
+### Map detail: offline and online
+
+The map always works offline from the bundled data, and **finer map detail is opt-in: it is OFF by default and nothing leaves
+your machine until you tick it** (the *Enable finer map detail* box in the Layers panel, or the *Finer detail (sends tile
+locations)* box above the map; an explicit choice, on or off, is remembered between sessions, and until you have made one the
+Map page carries a short note explaining what ticking it sends). With it ticked the map also loads finer elevation and bathymetry tiles, coastlines, borders, states and
+provinces, major roads and more cities for the visible area as you zoom, in the background, and caches them under
+`$XDG_CACHE_HOME/fillet/map` (capped at 400 MB). Ticking it sends network requests, and this is exactly what is sent: for each
+elevation tile, its zoom level and tile numbers (z/x/y) on the fixed global tile grid go to Amazon S3, at no finer than the
+granularity set by **Finest online detail (tile size on the ground)** in the Layers panel (10, 20 or 50 km; default 20 km;
+remembered between sessions), plus your computer's IP address, as for any web request; the client name is the generic
+`Fillet-map/1.1` (no e-mail address, user name or host name), and nothing else is sent (no coordinates, no sample names).
+Past that limit the map still zooms freely but draws the finest cached or bundled data, enlarged, and makes no new request;
+the corner says "Online detail limited to ~20 km tiles to protect site locations". The whole-world Natural Earth outline packs
+are downloaded from GitHub; they are the same files for every user and which one is fetched depends on the zoom level and
+the layers that are on, not on where you look. Untick it to keep the map fully offline; nothing is requested while it is
+unticked.
+
+**Site marker size** (Layers panel: Exact point, 5, 10, 20 or 50 km; default 20 km; remembered) draws every sample on the map as
+a translucent disc whose radius is that true ground distance (with a few pixels as a minimum so it stays visible zoomed out),
+so that screenshots and presentations do not show exact locations. It affects only what the map widget displays: the
+coordinates in the sample table and the GBIF search region are unchanged. Every request has a time limit, is abandoned when the map is closed, and may only use https.
+Compute nodes usually have no internet anyway; the map runs on the machine where you use the wizard, and finer map
+detail never changes the analysis. A note above the map says "Finer detail is off - enable it to load sharper terrain online",
+"Online: finer detail loads as you zoom and is cached" or "Offline: bundled map detail only (no connection...)", and a line in the corner of the map says "Detail: bundled", "Detail: online tiles cached" or
+"Detail: offline". Sources and licences are in `src/fillet/data/map/README.md`.
+
+### Legend, scale bar and north arrow
+
+The map draws four overlays itself, so they appear in any screenshot of the map and never block panning or placing dots:
+
+* **Legend** (bottom left, fold it with its header): swatches for the *Ecological plausibility search area*, *Sites / samples*
+  and the *Selected sample*. Click a swatch to choose that colour in a colour dialog; it applies at once and is remembered
+  between sessions. *Reset colours* restores the defaults, which differ from each other and from the map in the light and the
+  dark theme. The region outline, fill and handles, the sample dots and the site discs all use these colours.
+* **Scale bar** (bottom left, under the legend): a 1, 2 or 5 x 10^n km bar about 80 to 160 px wide that follows the zoom and the
+  latitude of the view centre. The map is a plate carree projection, so the bar is exact along that parallel and distances
+  stretch towards the poles. Click it to switch between kilometres and miles (remembered).
+* **North arrow** (bottom right): the map is always north-up.
+* **Search-area note**: the words "Ecological plausibility search area (GBIF query region) - be generous" are drawn on the map in
+  a small plate, word-wrapped over as many lines as needed (never shortened), inside the area when it fits, otherwise above or
+  beside it, and always fully in view; it reflows as you zoom or resize. The same words wrap in the Region box beside the map.
+
+### Saved map data (for the browser map window)
+
+The Map step's data are stored as: the `latitude` / `longitude` (and `age_years`) columns of the sample sheet; the search area as
+a region in `<run name>.plausibility_region.json` / any `regions.json` (`{"version": 1, "regions": [...]}`: `kind` `bbox` or `polygon`,
+`bbox` or `rings` as `[lon, lat]`, `realm`, `coastal_buffer_km`, `mask`, `source`); and the versioned site snapshot
+`{"version": 1, "samples": [{"name", "lat", "lon", "age_years"}], "regions": [region + "signature"]}` that a later phase stores
+in the `meta` table of the `.fillet` file under the key `site_geo_json`. `fillet.wizard.mapdata.load_site_geo(path)` reads a
+snapshot, a regions file or a `.fillet` file (it returns `None` for a `.fillet` file written before the snapshot existed);
+`mapdata.combine(sheet, regions)` builds the same object from a sample sheet and a regions file. The browser map window and the
+write into the `.fillet` file are not part of this release.
+
 ### Setting up a site
 
 Choose "Set up a site (plausibility table)" on the Mode page, or press "Set up a site..." on the Pre-setup or Plausibility page.
@@ -154,7 +208,8 @@ Modern records need a network connection and the FlyGuide tool; without FlyGuide
 only, and the page says so. Fossil and pollen records are used for samples older than 500 years.
 
 "Build site table" saves the files and starts the build on the Save and launch page, where the console and Stop button are.
-This is the only step that uses the network. A finished table is registered as a `regional_table` in the database registry,
+Besides the optional map tile and pack fetching described under "Map detail: offline and online" (off unless you tick the
+finer-map-detail checkbox), this is the only step that uses the network. A finished table is registered as a `regional_table` in the database registry,
 and "Use this site table in a new run" starts a batch run that uses it. On the Plausibility page of a run, the one-regional-table
 mode lists the registered site tables, and the per-sample mode has "Pre-build the tables for this sheet now", which fetches the
 records for every distinct site in the sheet so the run finds them in the cache. The cache folder must be the same one the run
@@ -269,6 +324,11 @@ command and start nothing) or `bash launch_<name>.sh --foreground` (run in the t
   Full variants, fossil table, plausible-taxa, never-implausible and captive-prone lists, regional table) with an
   explanatory columns file. Fill one in with a spreadsheet program, save it as tab-separated text and load it with "Load a
   filled template"; the wizard says in plain words whether a run can read it. A file is never overwritten.
+* **Column cues.** The coloured band under a column name in the sample tables has three meanings: blue, *Essential* (needed
+  for the run; these are the columns of the Essential column set), green, *Enables a feature* (optional, but filling it
+  switches something on, for example age_BP gives age-scaled plots; hover the header to see which), and dashed grey, a
+  column that is not in your sheet yet and is added when you type in it. There is no separate "required" category: a column
+  is either Essential or not, and the others are optional.
 * **Per-user paths.** Database folders you choose are remembered in `~/.config/fillet/user_paths.toml` (`$FILLET_USER_PATHS`
   overrides it) and pre-fill later runs.
 * **Reproducibility manifest.** Every save also writes `<name>.fillet_run.manifest.json`: time, Fillet version, tool

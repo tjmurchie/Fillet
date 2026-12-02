@@ -123,7 +123,7 @@ WHAT: Dict[str, List[str]] = {
         "Identity) plus ecological plausibility, counts how many are met out of those that can be assessed for this taxon, and "
         "turns the result into a tier: 1 means every assessable line is met (at least five were assessed), 5 means none is, and "
         "6 means the taxon was flagged. (Files made with the older c5 scheme use 0 for flagged and fewer lines.)",
-        "It is shown as a small T-number with 'n/N' (lines met out of lines assessed) in the middle of the chart. It is NOT an "
+        "It is shown as a small T-number with 'n/N' (lines met out of lines assessed) in the upper right corner of the chart. It is NOT an "
         "authenticity verdict and it is not the same as C or A. The default scheme (c6) is provisional until it is validated "
         "on real data; files made with the older seven-line scheme show 'n/7'.",
     ],

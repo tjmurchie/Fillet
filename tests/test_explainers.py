@@ -19,7 +19,7 @@ SRC = ROOT / "src" / "fillet"
 
 # ids the W19 audit lists as high / medium priority GUI areas (every one must have a page)
 HIGH_IDS = ["details.table", "details.reads", "details.coverage", "details.damage", "tier.evidence", "tier.legend",
-            "toolbar.min_support", "tree.node", "tree.badges", "tree.color_by", "run.relic_lca"]
+            "toolbar.evidence_filter", "tree.node", "tree.badges", "tree.color_by", "run.relic_lca"]
 MEDIUM_IDS = ["details.conflicted", "details.support", "assembly.readiness", "damage.plot", "damage.fragment_length",
               "coverage.plot", "alignment.window", "readfate.funnel", "readfate.fates", "plausibility.audit",
               "display.count_norm", "display.labels", "display.layout_shape", "selection.presets", "review.marks",
@@ -57,7 +57,7 @@ class TestRegistry:
         for i in MEDIUM_IDS:
             assert get(i).level in ("medium", "high"), i
         # the six audit "wave A" surfaces are all high priority
-        for i in ("details.table", "tier.evidence", "toolbar.min_support", "tree.node", "tree.color_by", "run.relic_lca"):
+        for i in ("details.table", "tier.evidence", "toolbar.evidence_filter", "tree.node", "tree.color_by", "run.relic_lca"):
             assert get(i).level == "high"
 
     def test_levels_and_areas_are_known(self):
@@ -76,7 +76,7 @@ class TestRegistry:
     def test_anchors_are_unique_and_derived(self):
         anchors = [e.anchor() for e in all_explainers()]
         assert len(anchors) == len(set(anchors))
-        assert get("toolbar.min_support").anchor() == "explainer-toolbar-min-support"
+        assert get("toolbar.evidence_filter").anchor() == "explainer-toolbar-evidence-filter"
 
     def test_validator_catches_problems(self):
         bad = Explainer(id="Bad Id", title="", tooltip="two\nlines", short="", learn_more=(), area="nope", level="x",
@@ -93,7 +93,7 @@ class TestRegistry:
             assert "click" not in t.lower(), e.id                  # the widget helper appends the hint
 
     def test_search_and_by_level(self):
-        assert {e.id for e in EX.search("min. support")} >= {"toolbar.min_support"}
+        assert {e.id for e in EX.search("evidence tier and read")} >= {"toolbar.evidence_filter"}
         assert len(EX.by_level("high")) >= 11 and len(EX.search("")) == len(all_explainers())
 
     def test_source_citations_point_at_real_lines(self):
@@ -239,30 +239,25 @@ class TestWording:
             assert not re.search(r"about \d\d ?%", (SRC / name).read_text(encoding="utf-8"))
 
     def test_limits_present_on_threshold_pages(self):
-        for i in ("tier.evidence", "toolbar.min_support", "tree.color_by", "run.relic_lca", "selection.presets",
+        for i in ("tier.evidence", "toolbar.evidence_filter", "tree.color_by", "run.relic_lca", "selection.presets",
                   "assembly.readiness", "details.damage"):
             assert get(i).limits_text(), i
         assert "tuned on simulated" in get("run.relic_lca").limits_text()
-        # W51 M6: the Min. support levels are hand-chosen, not tuned (the claim was retracted)
-        assert "not been calibrated" in get("toolbar.min_support").limits_text()
+        # the evidence filter filters on the tier tally; its limits page says the tier is not a probability
+        assert "not a probability" in get("toolbar.evidence_filter").limits_text()
 
 
 # ── code sync (text follows the live constants) ─────────────────────────────────────────────────────────────────────
 
 class TestCodeSync:
-    def test_min_support_levels_come_from_the_live_table(self):
-        L = EX.support_levels()
-        t = get("toolbar.min_support").all_text()
-        for k in ("moderate", "confident", "high"):
-            v = L[k]
-            assert f"at least {int(v['reads'])} reads" in t
-            assert f"mean damage at least {v['damage']:g}" in t and f"posterior at least {v['posterior']:g}" in t
-        assert "evidence tier 1 to 4" in t and "evidence tier 1 to 3" in t and "any evidence tier except flagged" in t
-        assert f"at least {int(L['confident']['reads'])} reads" in get("toolbar.min_support").short_text()
+    def test_evidence_filter_page_matches_the_code_defaults(self):
+        t = get("toolbar.evidence_filter").all_text()
+        for needle in ("T6 (the default) shows every tier", "DIRECT reads", "CUMULATIVE reads", "Unclassified branch"):
+            assert needle in t, needle
 
-    def test_default_support_level_is_still_confident(self):
+    def test_evidence_filter_settings_keys_and_default(self):
         src = (SRC / "gui" / "main_window.py").read_text(encoding="utf-8")
-        assert re.search(r'"toolbar/supportFilter",\s*4\b', src)
+        assert re.search(r'"filter/evidenceMaxTier",\s*6\b', src) and '"filter/minReads"' in src and '"filter/minReadsBasis"' in src
 
     def test_support_levels_literal_matches_the_imported_module(self):
         pytest.importorskip("qtpy")
@@ -271,14 +266,17 @@ class TestCodeSync:
 
     def test_colour_mode_thresholds_match_tree_graphics_source(self):
         src = (SRC / "gui" / "tree_graphics.py").read_text(encoding="utf-8")
-        for lit in ("tc >= 0.10", "tc >= 0.05", "tc >= 0.02", "blank >= 0.3", "blank >= 0.1", "post >= HIGH_MIN", "post >= MODERATE_MIN", "post >= LOW_MIN"):
+        # Damage mode is the Damage SPOKE itself (same scale and zone colours), not absolute pooled rates.
+        assert "_spider_metrics_to_values(m, _SPOKE_CTX[0])[0]" in src and "tc >= 0.10" not in src
+        for lit in ("blank >= 0.3", "blank >= 0.1", "post >= HIGH_MIN", "post >= MODERATE_MIN", "post >= LOW_MIN"):
             assert lit in src, lit
         from fillet import posterior_zones as pz     # W55: the one posterior scheme (was 0.9 / 0.7 / 0.4 here, 0.5 elsewhere)
         assert (pz.HIGH_MIN, pz.MODERATE_MIN, pz.LOW_MIN) == (0.90, 0.70, 0.50)
         t = get("tree.color_by").all_text()
-        for frag in ("0.10 or more", "0.05", "0.02", "0.1 or more", "0.3 or more", "0.90 or more", "0.70", "0.50"):
+        for frag in ("Damage spoke", "Grey means damage cannot be assessed", "0.1 or more", "0.3 or more", "0.90 or more", "0.70", "0.50"):
             assert frag in t, frag
         main = (SRC / "gui" / "main_window.py").read_text(encoding="utf-8")
+        assert "damage_legend_rows" in main
         for legend in ("Mean posterior ≥ 0.90", "Mean posterior ≥ 0.70", "Mean posterior ≥ 0.50", "Blank fraction ≥ 10%", "Blank fraction ≥ 30%",
                        "≥ 100 reads, no conflict flags", "10–99 reads"):
             assert legend in main, legend
@@ -445,17 +443,17 @@ class TestWidgets:
         from qtpy.QtCore import Qt
         from qtpy.QtTest import QTest
         from fillet.gui import explainer_widgets as W
-        b = W.ExplainerButton("toolbar.min_support")
+        b = W.ExplainerButton("toolbar.evidence_filter")
         b.click()
-        pop = W.ExplainerHub.instance().popup()
-        assert pop.current_id() == "toolbar.min_support" and pop.isVisible()
+        pop = W.ExplainerHub.instance().manual()          # W191: ? opens the Fillet Manual
+        assert pop.current_id() == "toolbar.evidence_filter" and pop.isVisible()
         pop.close()
         W.ExplainerHub.reset_instance()
         b2 = W.ExplainerButton("tier.evidence")
         b2.show()
         b2.setFocus()
         QTest.keyClick(b2, Qt.Key_Space)
-        assert W.ExplainerHub.instance().popup().current_id() == "tier.evidence"
+        assert W.ExplainerHub.instance().manual().current_id() == "tier.evidence"
         b.deleteLater()
         b2.deleteLater()
 
@@ -478,8 +476,8 @@ class TestWidgets:
         pop = W.ExplainerPopup()
         pop.show_explainer("details.table")
         pop.handle_link("expl:tier.evidence")
-        pop.handle_link("expl:toolbar.min_support")
-        assert pop.current_id() == "toolbar.min_support" and pop.history() == ["details.table", "tier.evidence"]
+        pop.handle_link("expl:toolbar.evidence_filter")
+        assert pop.current_id() == "toolbar.evidence_filter" and pop.history() == ["details.table", "tier.evidence"]
         assert not pop._back.isHidden() or not pop.isVisible()
         pop.go_back()
         assert pop.current_id() == "tier.evidence" and pop.history() == ["details.table"]
@@ -512,24 +510,24 @@ class TestWidgets:
         lab = W.explainer_label("Direct reads", "details.reads")
         assert 'href="expl:details.reads"' in lab.text() and "Direct reads" in lab.text()
         lab.linkActivated.emit("expl:details.reads")
-        assert W.ExplainerHub.instance().popup().current_id() == "details.reads"
+        assert W.ExplainerHub.instance().manual().current_id() == "details.reads"
         lm = W.LearnMoreLink("tier.evidence")
         assert lm.href() == "expl:tier.evidence" and "Learn more" in lm.text()
         assert W.LearnMoreLink("gloss:posterior").href() == "gloss:posterior"
         assert W.LearnMoreLink("gloss:rpm").title_text() == "RPM (reads per million)"
         lm.linkActivated.emit("expl:tier.evidence")
-        assert W.ExplainerHub.instance().popup().current_id() == "tier.evidence"
+        assert W.ExplainerHub.instance().manual().current_id() == "tier.evidence"
         W.ExplainerHub.instance().open_link("gloss:posterior")                    # opens the glossary dialog without error
 
     def test_attach_explainer_gives_tooltip_whatsthis_and_f1(self, app):
         from qtpy.QtWidgets import QComboBox
         from fillet.gui import explainer_widgets as W
         cb = QComboBox()
-        sc = W.attach_explainer(cb, "toolbar.min_support")
-        assert "Press F1 for more" in cb.toolTip() and cb.whatsThis() == get("toolbar.min_support").short_text()
-        assert cb.property("explainer_id") == "toolbar.min_support"
+        sc = W.attach_explainer(cb, "toolbar.evidence_filter")
+        assert "Press F1 for more" in cb.toolTip() and cb.whatsThis() == get("toolbar.evidence_filter").short_text()
+        assert cb.property("explainer_id") == "toolbar.evidence_filter"
         sc.activated.emit()
-        assert W.ExplainerHub.instance().popup().current_id() == "toolbar.min_support"
+        assert W.ExplainerHub.instance().manual().current_id() == "toolbar.evidence_filter"
 
     def test_show_help_tooltip_does_not_crash(self, app):
         from qtpy.QtWidgets import QWidget

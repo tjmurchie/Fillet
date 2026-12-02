@@ -9,7 +9,7 @@ read extraction.
 from __future__ import annotations
 
 import math
-from typing import Dict, List, Optional, Set
+from typing import Dict, List, Optional, Set, Tuple
 
 from qtpy.QtWidgets import (
     QGraphicsView, QGraphicsScene, QGraphicsEllipseItem,
@@ -97,6 +97,59 @@ def _node_radius(reads: int, max_reads: int, scale_mode: str = "sqrt") -> float:
     return max(_MIN_POS_RADIUS, min(_MAX_RADIUS, r))
 
 
+#: Node outline: the fill colour darkened by this factor, drawn with this pen width. The one source for the tree nodes
+#: and for the circular Legend swatches, so the two always look alike.
+NODE_OUTLINE_DARKER = 140
+NODE_OUTLINE_WIDTH = 1.2
+
+#: Node-size controls (Legend tab): the scale multiplies every radius (1.0 = the original sizes); the mode is how the
+#: read count maps to the radius. Defaults reproduce the sizes of earlier versions exactly.
+NODE_SIZE_MODES = (("linear", "Linear"), ("sqrt", "Square root"), ("log", "Log"))
+DEFAULT_NODE_SIZE_MODE = "sqrt"
+NODE_SIZE_SCALE_MIN = 0.25
+NODE_SIZE_SCALE_MAX = 3.0
+DEFAULT_NODE_SIZE_SCALE = 1.0
+
+
+def clean_node_size_mode(value) -> str:
+    v = str(value or "").strip().lower()
+    return v if v in dict(NODE_SIZE_MODES) else DEFAULT_NODE_SIZE_MODE
+
+
+def clamp_node_size_scale(value) -> float:
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        return DEFAULT_NODE_SIZE_SCALE
+    if v != v:          # NaN
+        return DEFAULT_NODE_SIZE_SCALE
+    return max(0.1, min(8.0, v))     # wider than the slider: the +/- buttons on the tree may go beyond 25%-300%
+
+
+def nice_read_counts(lo: int, hi: int, n: int = 5) -> List[int]:
+    """Up to ``n`` round read counts (1, 2, 5 x 10^k) spanning ``lo``..``hi`` for the node-size key; the last entry is the
+    true maximum (the node that sets the scale)."""
+    lo = max(1, int(lo))
+    hi = max(lo, int(hi))
+    if lo == hi:
+        return [hi]
+    cands = sorted({m * 10 ** e for e in range(0, 13) for m in (1, 2, 5) if lo <= m * 10 ** e <= hi})
+    if not cands:
+        return [lo, hi]
+    if cands[0] > lo * 2:
+        cands.insert(0, lo)
+    if hi > cands[-1]:
+        if hi < cands[-1] * 1.5:
+            cands[-1] = hi
+        else:
+            cands.append(hi)
+    while len(cands) > max(2, n):         # thin evenly, always keeping the smallest and the largest
+        keep = max(2, n)
+        idx = sorted({round(i * (len(cands) - 1) / (keep - 1)) for i in range(keep)})
+        cands = [cands[i] for i in idx]
+    return cands
+
+
 # ─── Internal tree layout node ────────────────────────────────────────────────
 
 class _LayoutNode:
@@ -136,6 +189,12 @@ class _LayoutNode:
             int(_top_tier) if _top_tier is not None else None
         )
         self.authenticity_badge: str = _top_badge
+        # The user's own T6 override (user_tier.py): authenticity_tier above is then the EFFECTIVE tier (6).
+        self.user_tier_set: bool = bool(m.get("authenticity_tier_user"))
+        self.computed_tier: Optional[int] = (
+            (None if m.get("authenticity_tier_computed") is None else int(m.get("authenticity_tier_computed")))
+            if self.user_tier_set else self.authenticity_tier
+        )
         # Pre-computed metric scalars for support filtering
         from ..authenticity_spokes import node_mean_damage_score   # W41b (B7): pooled, non-blank, hard-read-weighted
         _dmg = node_mean_damage_score(m)
@@ -310,6 +369,15 @@ def _subtree_taxids(data: dict) -> Set[str]:
     return result
 
 
+def _iter_subtree_dicts(data: dict):
+    """Yield the raw taxon dict and every descendant dict (iterative)."""
+    stack = [data]
+    while stack:
+        d = stack.pop()
+        yield d
+        stack.extend(d.get("children") or [])
+
+
 def _layout_subtree_taxids(node: "_LayoutNode") -> List[str]:
     """Collect all taxids in a _LayoutNode subtree (for collapsed-node panel queries)."""
     result = [node.taxid]
@@ -338,6 +406,7 @@ def _build_layout_tree(
     selected_samples: Optional[List[str]] = None,
     focus_taxids: Optional[Set[str]] = None,
     support_filter: str = "all",
+    evidence_filter: Optional[tuple] = None,
 ) -> Optional[_LayoutNode]:
     """Recursively build _LayoutNode tree, pruning nodes with no reads.
 
@@ -347,6 +416,9 @@ def _build_layout_tree(
     support_filter: multi-metric threshold key from _SUPPORT_LEVELS; leaf
     nodes that fail the threshold are pruned (internal nodes kept when a
     descendant passes).
+    evidence_filter: optional (max_tier, min_reads, basis) display filter (gui.evidence_filter); a node that fails it is
+    pruned unless a descendant is kept (ancestors stay so the tree is connected); the root and the Unclassified branch
+    are never pruned.
     """
     node = _LayoutNode(data, depth, parent)
 
@@ -378,7 +450,7 @@ def _build_layout_tree(
 
     for child_data in (data.get("children") or []):
         child_node = _build_layout_tree(
-            child_data, depth + 1, node, selected_samples, child_focus, support_filter
+            child_data, depth + 1, node, selected_samples, child_focus, support_filter, evidence_filter
         )
         if child_node is not None:
             node.children.append(child_node)
@@ -396,6 +468,14 @@ def _build_layout_tree(
     # Internal nodes (with children) are kept as long as a descendant passed.
     if support_filter != "all" and not node.children:
         if not _node_passes_support(node, support_filter):
+            return None
+
+    # Evidence-tier / read-count display filter (toolbar). A node with a shown descendant stays as its ancestor.
+    if evidence_filter is not None and not node.children and parent is not None and not node.is_virtual_node:
+        from .evidence_filter import node_passes_evidence
+        _had_kids = bool(data.get("children"))
+        _direct = node.direct_reads if (_had_kids or node.direct_reads) else node.reads
+        if not node_passes_evidence(node.authenticity_tier, _direct, node.reads, *evidence_filter):
             return None
 
     # Infer direct_reads for leaf nodes in old SQLite files (pre-direct_hard_reads).
@@ -671,24 +751,12 @@ def _metric_color(
     if color_by == "damage":
         if node.reads == 0:
             return C_BORDER
-        from ..authenticity_spokes import node_mean_damage_score   # W41b (B7)
-        dmg = node_mean_damage_score(m)
-        # W23: colour by the pre-computed POOLED terminus_ct_5p (first 5 aligned positions; v0.9+
-        # files). Position 1 is never used (a "_terminus_ct" pos-1 override used to take
-        # precedence here): it is 0 under -T 0 and ~1.5x the pooled rate under -T 1, so one set of
-        # thresholds could not serve both. The cut-offs are absolute pooled rates calibrated on
-        # whole-read data; the library-relative judgement is the Damage spoke.
-        tc = float(m.get("terminus_ct_5p") or 0)
-        if tc > 0:
-            if tc >= 0.10: return C_GREEN
-            if tc >= 0.05: return C_YELLOW
-            if tc >= 0.02: return C_ORANGE
-            return C_RED
-        # Fallback: mean_damage_score for old files without terminus_ct_5p
-        if dmg >= 0.04: return C_GREEN
-        if dmg >= 0.015: return C_YELLOW
-        if dmg >= 0.004: return C_ORANGE
-        return C_RED
+        # ONE scale: the node's Damage SPOKE value (lower 95% Wilson bound of the terminal C->T / G->A excess over the
+        # interior background, piecewise-mapped to 0-1 by authenticity_spokes._damage_terms for this run's alignment
+        # mode) painted with the spoke's own five zone colours. NaN = not assessable (< 20 terminal observations, full
+        # UDG, no alignment strings): neutral grey, never the red of an assessed zero excess.
+        v = _spider_metrics_to_values(m, _SPOKE_CTX[0])[0]
+        return _spider_zone_solid(v)
     if color_by == "tier":
         tier = node.authenticity_tier
         return _AUTH_TIER_COLORS.get(tier, C_DIM) if tier is not None else C_DIM
@@ -771,15 +839,19 @@ class _BadgeConfig:
 
 
 class _BadgeStripItem(QGraphicsItem):
-    """The node's badge strip: a child item at a CONSTANT screen size (ItemIgnoresTransformations), drawn to the right
-    of the node rim, never on top of the node. One strip paints all of the node's badges via ``badges.paint_strip``,
-    the same painter the Legend uses. What is drawn depends on the detail setting and the zoom (level of detail)."""
+    """The node's badges, laid out AROUND the node rim: a child item at a CONSTANT screen size (ItemIgnoresTransformations)
+    whose origin is the node centre. The tier symbol sits on the rim at the upper right, the other families at fixed
+    angular slots clockwise from it (review lower right, ecological context lower left, read caveats upper left; see
+    ``badges.SLOT_ANGLES``). Every badge has the same pixel size at any zoom / node radius; for a tiny node they are moved
+    radially outward so they still touch the rim but never cover the node centre. One item paints and hit-tests all of the
+    node's badges via ``badges.paint_badge``, the same painter the Legend uses. What is drawn depends on the detail setting
+    and the zoom (level of detail)."""
 
     def __init__(self, node_item: "_NodeItem", badges_list, cfg: _BadgeConfig):
         super().__init__(node_item)
         self.setFlag(QGraphicsItem.ItemIgnoresTransformations, True)
         self.setAcceptedMouseButtons(Qt.NoButton)   # clicks fall through to the view's own hit-testing
-        self.setAcceptHoverEvents(True)             # hovering the strip shows the node's caption card
+        self.setAcceptHoverEvents(True)             # hovering a badge shows the node's caption card
         self._node = node_item
         self._badges = list(badges_list)
         self._cfg = cfg
@@ -797,28 +869,47 @@ class _BadgeStripItem(QGraphicsItem):
                                       overview=self.overview(), focused=self.focused())
 
     def badge_px(self) -> float:
-        """Drawn size in screen pixels (overview strips are slightly smaller)."""
+        """Drawn size in screen pixels (overview badges are slightly smaller)."""
         s = float(self._cfg.size)
         if self._cfg.detail != "all" and self.overview() and not self.focused():
             s *= _badges.OVERVIEW_SCALE
         return s
 
-    def shown_width_px(self) -> float:
-        return _badges.strip_width(len(self.shown()), self.badge_px())
+    # -- geometry (screen pixels relative to the node centre; the item ignores the view transform) ---------------
+    def rim_px(self) -> float:
+        """The node radius in screen pixels at the current zoom."""
+        return float(self._node._radius) * self._cfg.zoom()
 
-    # -- geometry (screen pixels; the item ignores the view transform) --------------------------------------------
-    def _max_width(self) -> float:
-        fams = [b for b in self._badges if b.family in self._cfg.families]
-        return _badges.strip_width(len(fams), float(self._cfg.size))
+    def _n_total(self) -> int:
+        return sum(1 for b in self._badges if b.family in self._cfg.families)
+
+    def centres(self, shown=None) -> list:
+        """[(badge, cx, cy)] of the currently shown badges (screen px relative to the node centre)."""
+        shown = self.shown() if shown is None else shown
+        if not shown:
+            return []
+        pos = _badges.rim_layout([b.family for b in shown], self.rim_px(), float(self._cfg.size), self._n_total())
+        return [(b, cx, cy) for b, (_f, cx, cy) in zip(shown, pos)]
+
+    def half_extent(self, badge) -> float:
+        return _badges.badge_extent(badge.family, self.badge_px())
 
     def boundingRect(self) -> QRectF:
-        h = float(self._cfg.size) * 1.15 + 4.0
-        return QRectF(0.0, -h / 2.0, _badges.RIM_GAP + self._max_width() + 3.0, h)
+        fams = [b.family for b in self._badges if b.family in self._cfg.families]
+        if not fams:
+            return QRectF()
+        rects = _badges.rim_rects(fams, self.rim_px(), float(self._cfg.size), len(fams), pad=3.0)
+        l = min(r[1] for r in rects)
+        t = min(r[2] for r in rects)
+        rr = max(r[3] for r in rects)
+        bb = max(r[4] for r in rects)
+        return QRectF(l, t, rr - l, bb - t)
 
     def shape(self) -> QPainterPath:
         path = QPainterPath()
-        h = float(self._cfg.size) * 1.15
-        path.addRect(QRectF(_badges.RIM_GAP, -h / 2.0, max(0.0, self.shown_width_px()), h))
+        for b, cx, cy in self.centres():
+            h = self.half_extent(b)
+            path.addEllipse(QPointF(cx, cy), h, h)
         return path
 
     def paint(self, painter, option=None, widget=None) -> None:
@@ -826,7 +917,14 @@ class _BadgeStripItem(QGraphicsItem):
         if not shown:
             return
         painter.setOpacity(max(0.0, min(1.0, self._cfg.intensity / 100.0)))
-        _badges.paint_strip(painter, shown, _badges.RIM_GAP, 0.0, self.badge_px())
+        size = self.badge_px()
+        for b, cx, cy in self.centres(shown):
+            _badges.paint_badge(painter, b.family, b.state, cx, cy, size, user_set=b.user_set)
+
+    def geometry_changed(self) -> None:
+        """Zoom / node radius / settings changed: the rim position in pixels moved."""
+        self.prepareGeometryChange()
+        self.update()
 
     # -- forward hover to the node so the caption card (tooltip) works over the strip too ------------------------
     def hoverEnterEvent(self, event) -> None:
@@ -908,13 +1006,13 @@ class _NodeItem(QGraphicsEllipseItem):
 
         if not self._is_pie:
             self.setBrush(QBrush(color))
-            self.setPen(QPen(color.darker(140), 1.2))
+            self.setPen(QPen(color.darker(NODE_OUTLINE_DARKER), NODE_OUTLINE_WIDTH))
 
-        # Badge strip (badges.py): ordered data model + ONE child item at constant screen size beside the node.
+        # Rim badges (badges.py): ordered data model + ONE child item at constant screen size beside the node.
         self._badge_list = _badges.node_badges(layout_node, review_mark)
         if badge_cfg is not None and self._badge_list:
             self._strip = _BadgeStripItem(self, self._badge_list, badge_cfg)
-            self._strip.setPos(radius + rim_extra, 0.0)
+            self._strip.setPos(0.0, 0.0)     # origin = node centre; badges sit on the rim (rim_extra: legacy, unused)
 
     def badge_list(self):
         return list(self._badge_list)
@@ -945,7 +1043,7 @@ class _NodeItem(QGraphicsEllipseItem):
         self._label_item = lbl
 
     def hoverEnterEvent(self, event) -> None:
-        """Show tooltip immediately on hover — bypasses the OS delay. Hovering also shows the node's full badge strip."""
+        """Show tooltip immediately on hover — bypasses the OS delay. Hovering also shows the node's full badge set."""
         self._hovered = True
         self.update()
         tip = self.toolTip()
@@ -1178,7 +1276,7 @@ class _NodeItem(QGraphicsEllipseItem):
                     angle += span
                 # Border
                 painter.setBrush(Qt.NoBrush)
-                painter.setPen(QPen(self._color.darker(140), 1.2))
+                painter.setPen(QPen(self._color.darker(NODE_OUTLINE_DARKER), NODE_OUTLINE_WIDTH))
                 painter.drawEllipse(rect)
         elif self._sim_slices:
             for sc, start, span in self._sim_slices:
@@ -1186,14 +1284,14 @@ class _NodeItem(QGraphicsEllipseItem):
                 painter.setPen(QPen(Qt.NoPen))
                 painter.drawPie(rect, start, span)
             painter.setBrush(Qt.NoBrush)
-            painter.setPen(QPen(self._color.darker(140), 1.2))
+            painter.setPen(QPen(self._color.darker(NODE_OUTLINE_DARKER), NODE_OUTLINE_WIDTH))
             painter.drawEllipse(rect)
         else:
             painter.setBrush(QBrush(self._color))
             if self._dark_taxon:
                 painter.setPen(QPen(_DARK_TAXON_BORDER, 1.5))
             else:
-                painter.setPen(QPen(self._color.darker(140), 1.2))
+                painter.setPen(QPen(self._color.darker(NODE_OUTLINE_DARKER), NODE_OUTLINE_WIDTH))
             painter.drawEllipse(rect)
             # Draw a hollow-circle "ghost" icon for dark taxa (no ref sequences)
             if self._dark_taxon:
@@ -1223,8 +1321,8 @@ class _NodeItem(QGraphicsEllipseItem):
             painter.drawEllipse(rect.adjusted(-3, -3, 3, 3))
 
         # Badges (tier symbol, review mark, ecological context, read caveats) are NOT painted here: they live in the
-        # node's _BadgeStripItem child (badges.py painter), beside the node at a constant screen size, so they never
-        # cover the node fill and stay legible at any zoom.
+        # node's _BadgeStripItem child (badges.py painter), at fixed angular slots around the node rim at a constant
+        # screen size, so they never cover the node centre and stay legible at any zoom.
 
     def boundingRect(self) -> QRectF:
         r = self._radius + 6   # selection / search / multi-select rings (badges are a separate child item)
@@ -1286,6 +1384,20 @@ def _build_virtual_tooltip(node: "_LayoutNode") -> str:
     return tip
 
 
+def scroll_hint_axes(ltr: bool) -> tuple:
+    """Screen directions driven by the two wheel gestures, as (Shift+scroll, Ctrl+Shift+scroll).
+
+    Shift+scroll changes LEAF spacing and Ctrl+Shift+scroll changes DEPTH spacing. In the left-to-right layout
+    leaves spread vertically and depth runs horizontally; the top-to-bottom layout is transposed."""
+    return ("vertical", "horizontal") if ltr else ("horizontal", "vertical")
+
+
+def scroll_hint_phrases(ltr: bool) -> tuple:
+    """Plain-language hint phrases (Shift+scroll, Ctrl+Shift+scroll) that always match the real screen direction."""
+    shift_ax, cs_ax = scroll_hint_axes(ltr)
+    return (f"{shift_ax} spacing (spread leaves)", f"{cs_ax} spacing (depth)")
+
+
 class _ShortcutsOverlay(QWidget):
     """Semi-transparent shortcut-key hint pinned to the bottom-left of the tree viewport."""
 
@@ -1294,8 +1406,8 @@ class _ShortcutsOverlay(QWidget):
         "  Left-drag          Pan\n"
         "  Middle-drag        Pan\n"
         "  Ctrl+scroll        Zoom\n"
-        "  Shift+scroll       H-stretch\n"
-        "  Ctrl+Shift+scroll  V-stretch\n"
+        "  Shift+scroll       {SHIFT}\n"
+        "  Ctrl+Shift+scroll  {CTRLSHIFT}\n"
         "  Double-click       Expand / collapse\n"
         "  Right-click        Context menu\n"
         "  Ctrl+click         Multi-select\n"
@@ -1314,12 +1426,23 @@ class _ShortcutsOverlay(QWidget):
         self.setAttribute(Qt.WA_TranslucentBackground)
         self.setWindowFlags(Qt.SubWindow)
         self._font = QFont("Consolas", 8)
+        self._ltr = True
         self._update_size()
+
+    def text(self) -> str:
+        sh, cs = scroll_hint_phrases(self._ltr)
+        return self._TEXT.replace("{SHIFT}", sh).replace("{CTRLSHIFT}", cs)
+
+    def set_ltr(self, ltr: bool) -> None:
+        """Re-word the scroll hints for the current tree orientation."""
+        self._ltr = bool(ltr)
+        self._update_size()
+        self.update()
 
     def _update_size(self) -> None:
         from qtpy.QtGui import QFontMetrics
         fm = QFontMetrics(self._font)
-        lines = self._TEXT.split("\n")
+        lines = self.text().split("\n")
         w = max(fm.horizontalAdvance(l) for l in lines) + 24
         h = fm.height() * len(lines) + 16
         self.setFixedSize(w, h)
@@ -1333,7 +1456,7 @@ class _ShortcutsOverlay(QWidget):
         p.drawRoundedRect(self.rect().adjusted(1, 1, -1, -1), 6, 6)
         p.setFont(self._font)
         p.setPen(QPen(QColor(160, 200, 230, 220)))
-        p.drawText(self.rect().adjusted(8, 6, -8, -6), Qt.AlignLeft | Qt.AlignTop, self._TEXT)
+        p.drawText(self.rect().adjusted(8, 6, -8, -6), Qt.AlignLeft | Qt.AlignTop, self.text())
         p.end()
 
     def reposition(self, viewport_size) -> None:
@@ -1373,6 +1496,7 @@ class TaxonGraphicsTree(QGraphicsView):
     selection_cleared = Signal()           # emitted when clicking on empty space to deselect
     extract_requested = Signal(list)       # list of taxid strings
     mark_changed = Signal(str, str)        # taxid, mark ("reviewed"/"uncertain"/"rejected"/"")
+    user_tier_requested = Signal(str, bool, bool)   # taxid, True = mark as user T6 / False = restore computed tier, with descendants
     multi_selection_changed = Signal(list) # list of selected taxid strings (empty = cleared)
     subtree_focus_changed = Signal(bool)   # True = focused view active, False = full tree
     show_in_list_requested = Signal(str)      # taxid — switch to list view and scroll to taxon
@@ -1380,6 +1504,9 @@ class TaxonGraphicsTree(QGraphicsView):
     bookmark_requested = Signal(str, str)     # taxid, name — add to bookmarks
     reclassify_requested = Signal(list, str)  # [taxids], taxon_name — re-classify subtree
     open_alignment_requested = Signal(str, str)   # W41a: taxid, name — open the large alignment window
+    node_size_changed = Signal()              # node size scale / mode changed (the Legend's size key follows)
+    zoom_changed = Signal()                   # the view transform changed (the Legend's size key follows)
+    node_range_changed = Signal()             # a tree was (re)loaded: the read-count range behind the sizes changed
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -1683,26 +1810,72 @@ class TaxonGraphicsTree(QGraphicsView):
         outer.addLayout(sz_row)
 
         # ── colour-by indicator ────────────────────────────────────────────
-        self._overlay_color_lbl = QLabel("Color: Auth tier")
+        self._overlay_color_lbl = QLabel("Color: Evidence tier")
         self._overlay_color_lbl.setStyleSheet(
             "color: #80b0d0; font-size: 7pt; background: transparent; border: none;"
         )
-        outer.addWidget(self._overlay_color_lbl)
+        color_row = QHBoxLayout()
+        color_row.setSpacing(4)
+        color_row.addWidget(self._overlay_color_lbl)
+        color_row.addStretch()
+        # Small chip that collapses / expands the grey keyboard-shortcut legend below (state persisted).
+        self._keys_chip = QPushButton()
+        self._keys_chip.setObjectName("keysChip")
+        self._keys_chip.setFixedSize(46, 16)
+        self._keys_chip.setCursor(Qt.PointingHandCursor)
+        self._keys_chip.setFocusPolicy(Qt.NoFocus)
+        self._keys_chip.clicked.connect(self._toggle_keys_hint)
+        color_row.addWidget(self._keys_chip)
+        outer.addLayout(color_row)
 
         # ── shortcut legend ────────────────────────────────────────────────
-        tips = QLabel(
-            "Ctrl+scroll Zoom  ·  Shift+scroll H-space\n"
-            "Ctrl+Shift+scroll V-space  ·  Home Fit\n"
-            "Ctrl++ Expand  ·  Ctrl+- Collapse\n"
-            "Dbl-click Expand/collapse  ·  Ctrl+click Multi-sel"
-        )
-        tips.setWordWrap(True)
-        outer.addWidget(tips)
+        self._overlay_tips_lbl = QLabel(self._tips_text())
+        self._overlay_tips_lbl.setWordWrap(True)
+        outer.addWidget(self._overlay_tips_lbl)
+        self._keys_hint_expanded = self._load_keys_hint_state()
+        self._apply_keys_hint_state()
 
         panel.adjustSize()
         panel.show()
         self._overlay_panel = panel
         self._reposition_overlay()
+
+    # ── keyboard-shortcut legend (layout-aware wording + collapsible chip) ─────
+
+    _KEYS_HINT_SETTING = "tree/keys_hint_expanded"
+
+    def _tips_text(self) -> str:
+        sh, cs = scroll_hint_phrases(self._ltr_layout)
+        return (
+            "Ctrl+scroll: zoom  ·  Home: fit\n"
+            f"Shift+scroll: {sh}\n"
+            f"Ctrl+Shift+scroll: {cs}\n"
+            "Ctrl++ Expand  ·  Ctrl+- Collapse\n"
+            "Dbl-click Expand/collapse  ·  Ctrl+click Multi-sel"
+        )
+
+    @staticmethod
+    def _load_keys_hint_state() -> bool:
+        from qtpy.QtCore import QSettings
+        v = QSettings("TackleBox", "Fillet").value(TaxonGraphicsTree._KEYS_HINT_SETTING, True)
+        return str(v).lower() not in ("false", "0", "")
+
+    def _apply_keys_hint_state(self) -> None:
+        exp = bool(self._keys_hint_expanded)
+        self._overlay_tips_lbl.setVisible(exp)
+        self._keys_chip.setText("Keys ▾" if exp else "Keys ▸")
+        self._keys_chip.setToolTip("Hide the keyboard-shortcut hints" if exp
+                                   else "Show the keyboard-shortcut hints")
+        panel = getattr(self, "_overlay_panel", None)
+        if panel is not None:
+            panel.adjustSize()
+            self._reposition_overlay()
+
+    def _toggle_keys_hint(self) -> None:
+        from qtpy.QtCore import QSettings
+        self._keys_hint_expanded = not self._keys_hint_expanded
+        QSettings("TackleBox", "Fillet").setValue(self._KEYS_HINT_SETTING, self._keys_hint_expanded)
+        self._apply_keys_hint_state()
 
     # ── overlay action helpers ─────────────────────────────────────────────────
 
@@ -1756,14 +1929,69 @@ class TaxonGraphicsTree(QGraphicsView):
     def _node_size_up(self) -> None:
         self._node_size_factor = min(8.0, self._node_size_factor * 1.4)
         self._relayout()
+        self.node_size_changed.emit()
 
     def _node_size_down(self) -> None:
         self._node_size_factor = max(0.1, self._node_size_factor / 1.4)
         self._relayout()
+        self.node_size_changed.emit()
 
     def _node_size_reset(self) -> None:
         self._node_size_factor = 1.0
         self._relayout()
+        self.node_size_changed.emit()
+
+    # ─── Node size scale / mode / legend samples ─────────────────────────────────────────────────────────────
+    def node_size_scale(self) -> float:
+        return float(self._node_size_factor)
+
+    def set_node_size_scale(self, factor) -> None:
+        """Multiply every node radius by ``factor`` (1.0 = today's sizes; clamped to NODE_SIZE_SCALE_MIN..MAX)."""
+        f = clamp_node_size_scale(factor)
+        if abs(f - self._node_size_factor) > 1e-9:
+            self._node_size_factor = f
+            self._relayout()
+            self.node_size_changed.emit()
+
+    def scale_mode(self) -> str:
+        return self._scale_mode
+
+    def node_radius_for_reads(self, reads: int) -> float:
+        """The scene radius the tree gives a node of ``reads`` reads right now (mode, scale and count display
+        included). The Legend's size key calls this, so it can never disagree with the tree."""
+        mx = self._max_direct_reads if self._count_display == "direct" else self._max_reads
+        return max(_MIN_RADIUS, _node_radius(int(reads), mx, self._scale_mode) * self._node_size_factor)
+
+    def node_read_range(self) -> Tuple[int, int]:
+        """(smallest positive, largest) read count among the tree's nodes under the current count display; (0, 0) when
+        the tree is empty."""
+        if self._root is None:
+            return (0, 0)
+        direct = self._count_display == "direct"
+        lo, hi = 0, 0
+        stack = [self._root]
+        while stack:
+            n = stack.pop()
+            stack.extend(n.children)
+            v = int(n.direct_reads if direct else n.reads)
+            if v > 0:
+                hi = max(hi, v)
+                lo = v if lo == 0 else min(lo, v)
+        return (lo, hi)
+
+    def node_size_legend_samples(self, n: int = 5) -> List[Tuple[int, float]]:
+        """[(reads, scene_radius)] for the Legend: round numbers spanning this file's smallest..largest node."""
+        lo, hi = self.node_read_range()
+        if hi <= 0:
+            return []
+        return [(c, self.node_radius_for_reads(c)) for c in nice_read_counts(lo, hi, n)]
+
+    def view_zoom(self) -> float:
+        return float(self.transform().m11())
+
+    def _notify_zoom(self) -> None:
+        self.refresh_badge_geometry()
+        self.zoom_changed.emit()
 
     def _update_spacing_buttons(self) -> None:
         """Wire spacing d-pad buttons so top/bottom control screen-vertical spacing
@@ -1867,6 +2095,7 @@ class TaxonGraphicsTree(QGraphicsView):
         self._max_reads = max(1, _max_reads_in_tree(tree))
         self._support_filter = support_filter
         self._build_scene(tree)
+        self.node_range_changed.emit()
 
     def set_selected_samples(self, selected: List[str]) -> None:
         self._selected_samples = selected
@@ -1878,6 +2107,7 @@ class TaxonGraphicsTree(QGraphicsView):
         if mode != self._scale_mode:
             self._scale_mode = mode
             self._relayout()
+            self.node_size_changed.emit()
 
     def set_layout_mode(self, mode: str) -> None:
         """Set tree layout: 'cladogram' (depth-based) or 'dendrogram' (right-aligned leaves)."""
@@ -1890,7 +2120,20 @@ class TaxonGraphicsTree(QGraphicsView):
         if ltr != self._ltr_layout:
             self._ltr_layout = ltr
             self._update_spacing_buttons()
+            self._refresh_scroll_hints()
             self._relayout()
+
+    def _refresh_scroll_hints(self) -> None:
+        """Re-word every scroll hint (overlay legend + shortcuts popup) for the current orientation."""
+        lbl = getattr(self, "_overlay_tips_lbl", None)
+        if lbl is not None:
+            lbl.setText(self._tips_text())
+            panel = getattr(self, "_overlay_panel", None)
+            if panel is not None:
+                panel.adjustSize()
+        ov = getattr(self, "_shortcuts_overlay", None)
+        if ov is not None:
+            ov.set_ltr(self._ltr_layout)
 
     def refresh_theme(self) -> None:
         """Re-apply current global theme colors to background and redraw scene."""
@@ -1908,15 +2151,15 @@ class TaxonGraphicsTree(QGraphicsView):
             self._rebuild_scene()
 
     _COLOR_BY_LABELS = {
-        "tier":      "Auth tier",
+        "tier":      "Evidence tier",
         "support":   "Support",
         "damage":    "Damage",
         "blank":     "Blank ctrl",
         "posterior": "Posterior",
         "sample":    "Sample",
         "depth":     "Depth",
-        "simulation": "Sim truth",
-        "simulation_flat": "Sim truth (flat)",
+        "simulation": "Sim truth (pie)",
+        "simulation_flat": "Sim truth (dominant)",
     }
 
     def set_color_by(self, mode: str) -> None:
@@ -1949,6 +2192,7 @@ class TaxonGraphicsTree(QGraphicsView):
         if mode != self._count_display:
             self._count_display = mode
             self._relayout()
+            self.node_size_changed.emit()
 
     def set_cumulative_counts(self, enabled: bool) -> None:
         """Backward-compatible shim; prefer set_count_display()."""
@@ -2063,20 +2307,52 @@ class TaxonGraphicsTree(QGraphicsView):
             stack.extend(n.children)
         return _badges.count_states(nodes, self._review_marks)
 
-    def _strip_px_for(self, node: "_LayoutNode", mark: str) -> float:
-        """Screen width (px, incl. the gap to the rim) the badge strip of this node takes at the CURRENT zoom/settings."""
+    def _badge_extents_for(self, node: "_LayoutNode", mark: str, radius: float) -> Dict[str, object]:
+        """Rectangles the node's currently shown badges cover, in SCENE units relative to the node centre, as extents
+        {'left','top','right','bottom','rects'} (each extent >= 0 = how far the badges reach beyond the centre; the
+        rects are (l, t, r, b) tuples). Used so labels / counts step aside. Empty extents when nothing is shown."""
         cfg = self._badge_cfg
+        out: Dict[str, object] = {"left": 0.0, "top": 0.0, "right": 0.0, "bottom": 0.0, "rects": []}
         bl = _badges.node_badges(node, mark)
         if not bl:
-            return 0.0
-        zoom = cfg.zoom()
+            return out
+        zoom = max(0.05, cfg.zoom())
         shown = _badges.visible_badges(bl, cfg.families, cfg.detail, overview=_badges.is_overview(zoom), focused=False)
         if not shown:
-            return 0.0
+            return out
         size = float(cfg.size)
-        if cfg.detail != "all" and _badges.is_overview(zoom):
-            size *= _badges.OVERVIEW_SCALE
-        return _badges.RIM_GAP + _badges.strip_width(len(shown), size)
+        draw = size * (_badges.OVERVIEW_SCALE if (cfg.detail != "all" and _badges.is_overview(zoom)) else 1.0)
+        n_total = sum(1 for b in bl if b.family in cfg.families)
+        pos = _badges.rim_layout([b.family for b in shown], radius * zoom, size, n_total)
+        rects = []
+        for fam, cx, cy in pos:
+            h = _badges.badge_extent(fam, draw) + 1.0
+            rects.append(((cx - h) / zoom, (cy - h) / zoom, (cx + h) / zoom, (cy + h) / zoom))
+        out["rects"] = rects
+        out["left"] = max(0.0, -min(r[0] for r in rects))
+        out["top"] = max(0.0, -min(r[1] for r in rects))
+        out["right"] = max(0.0, max(r[2] for r in rects))
+        out["bottom"] = max(0.0, max(r[3] for r in rects))
+        return out
+
+    def refresh_badge_geometry(self) -> None:
+        """Re-measure every node's badges (the rim position in screen pixels depends on the zoom)."""
+        for it in list(getattr(self, "_node_items", {}).values()):
+            strip = getattr(it, "_strip", None)
+            if strip is not None:
+                strip.geometry_changed()
+
+    def scale(self, sx, sy) -> None:                 # zoom changes: badge positions (screen px) follow the rim
+        super().scale(sx, sy)
+        self._notify_zoom()
+
+    def resetTransform(self) -> None:
+        super().resetTransform()
+        self._notify_zoom()
+
+    def setTransform(self, matrix, combine: bool = False) -> None:
+        super().setTransform(matrix, combine)
+        self._notify_zoom()
 
     def set_branch_style(self, style: str) -> None:
         """Set branch drawing style: 'square' (Manhattan) or 'rounded' (S-curve bezier)."""
@@ -2104,6 +2380,23 @@ class TaxonGraphicsTree(QGraphicsView):
             self._support_filter = sf
             self._rebuild_scene()
 
+    def set_evidence_filter(self, max_tier: int = 6, min_reads: int = 0, basis: str = "direct") -> None:
+        """Hide taxa below a minimum evidence tier and/or minimum read count (see gui.evidence_filter).
+
+        The default (6, 0) is "show everything".  Hidden taxa that still have a shown descendant stay as connecting
+        ancestors.  Rebuilds the scene only when the setting changes."""
+        from .evidence_filter import clean_basis, clean_max_tier, clean_min_reads, is_active
+        mt, mr, bs = clean_max_tier(max_tier), clean_min_reads(min_reads), clean_basis(basis)
+        new = (mt, mr, bs) if is_active(mt, mr) else None
+        if new != getattr(self, "_evidence_filter", None):
+            self._evidence_filter = new
+            self._rebuild_scene()
+
+    def refresh_user_tiers(self) -> None:
+        """The user's T6 marks changed (metrics were updated in place): rebuild the scene so tiers, badges, tooltips and the
+        evidence filter follow the effective tier."""
+        self._rebuild_scene()
+
     # ─── Internal scene building ────────────────────────────────────────────────
 
     def _build_scene(self, tree: dict) -> None:
@@ -2125,6 +2418,7 @@ class TaxonGraphicsTree(QGraphicsView):
             selected_samples=self._selected_samples,
             focus_taxids=self._focus_taxids,
             support_filter=getattr(self, "_support_filter", "all"),
+            evidence_filter=getattr(self, "_evidence_filter", None),
         )
         if self._root is None:
             return
@@ -2244,16 +2538,26 @@ class TaxonGraphicsTree(QGraphicsView):
         # Node circle drawn on top of branch lines
         mark = self._review_marks.get(node.taxid, "")
         is_dark = node.taxid in self._dark_taxids
-        # A collapsed node draws its collapse triangle in the first ~10 units beside the rim: start the strip after it.
-        rim_extra = 10.0 if (node.collapsed and node.children) else 0.0
         node_item = _NodeItem(node, radius, color, self._sample_colors, review_mark=mark,
                               display_mode=self._node_display_mode, ltr_layout=self._ltr_layout,
                               dark_taxon=is_dark, color_by=self._color_by,
-                              badge_cfg=self._badge_cfg, rim_extra=rim_extra)
-        # Space the badge strip takes beside the node, in scene units at the current zoom (labels/counts step aside).
-        _zoom = max(0.05, self._badge_cfg.zoom())
-        _strip_px = self._strip_px_for(node, mark) if node_item._strip is not None else 0.0
-        strip_scene = (_strip_px / _zoom + rim_extra) if _strip_px > 0 else 0.0
+                              badge_cfg=self._badge_cfg)
+        # Where the badges sit around the rim, in scene units at the current zoom (labels/counts step aside).
+        _bx = (self._badge_extents_for(node, mark, radius) if node_item._strip is not None
+               else {"rects": []})
+        _brects = list(_bx["rects"])
+
+        def _reach(side: str, lo: float, hi: float) -> float:
+            """How far (scene units, >= radius) the badges reach from the node centre on ``side``, counting only the
+            badges that overlap the band [lo, hi] on the other axis."""
+            ext = radius
+            for l, t, r, b in _brects:
+                if side in ("left", "right") and not (t < hi and b > lo):
+                    continue
+                if side in ("top", "bottom") and not (l < hi and r > lo):
+                    continue
+                ext = max(ext, {"left": -l, "right": r, "top": -t, "bottom": b}[side])
+            return ext
         node_item.setPos(px, py)
         node_item.setToolTip(self._build_tooltip(node, mark))
         self._scene.addItem(node_item)
@@ -2272,9 +2576,11 @@ class TaxonGraphicsTree(QGraphicsView):
                 cnt_item.setFont(cnt_font)
                 cnt_item.setDefaultTextColor(color.lighter(140))
                 if self._ltr_layout:
-                    cnt_item.setPos(px + radius + 12 + strip_scene, py - cnt_font.pointSizeF() - 2)
+                    _cy = cnt_font.pointSizeF() + 2
+                    cnt_item.setPos(px + _reach("right", -_cy, _cy) + 12, py - cnt_font.pointSizeF() - 2)
                 else:
-                    cnt_item.setPos(px - cnt_font.pointSizeF(), py + radius + 11)
+                    cnt_item.setPos(px - cnt_font.pointSizeF(),
+                                    py + _reach("bottom", -cnt_font.pointSizeF(), cnt_font.pointSizeF() * 3) + 11)
                 cnt_item.setFlag(QGraphicsItem.ItemIsSelectable, False)
                 cnt_item.setAcceptedMouseButtons(Qt.NoButton)
                 cnt_item.setToolTip(f"{n_desc} collapsed taxa — click to expand")
@@ -2287,15 +2593,20 @@ class TaxonGraphicsTree(QGraphicsView):
             lbl_h = fm.height()
             gap = 3  # px gap between node edge and label
             # candidate positions: (scene_x, scene_y, offset_x_from_node, offset_y_from_node)
+            # (every side clears the node's badges, which sit around the rim: see _reach)
+            e_top = _reach("top", -lbl_w / 2, lbl_w / 2)
+            e_bot = _reach("bottom", -lbl_w / 2, lbl_w / 2)
+            e_right = _reach("right", -lbl_h / 2, lbl_h / 2)
+            e_left = _reach("left", -lbl_h / 2, lbl_h / 2)
             candidates = [
-                (px - lbl_w / 2, py - radius - lbl_h - gap,
-                 -lbl_w / 2, -radius - lbl_h - gap),                         # above (primary)
-                (px - lbl_w / 2, py + radius + gap,
-                 -lbl_w / 2, radius + gap),                                   # below
-                (px + radius + _LABEL_OFFSET + strip_scene, py - lbl_h / 2,
-                 radius + _LABEL_OFFSET + strip_scene, -lbl_h / 2),           # right (after the badge strip)
-                (px - radius - lbl_w - _LABEL_OFFSET, py - lbl_h / 2,
-                 -radius - lbl_w - _LABEL_OFFSET, -lbl_h / 2),                # left
+                (px - lbl_w / 2, py - e_top - lbl_h - gap,
+                 -lbl_w / 2, -e_top - lbl_h - gap),                           # above (primary)
+                (px - lbl_w / 2, py + e_bot + gap,
+                 -lbl_w / 2, e_bot + gap),                                    # below
+                (px + e_right + _LABEL_OFFSET, py - lbl_h / 2,
+                 e_right + _LABEL_OFFSET, -lbl_h / 2),                        # right
+                (px - e_left - lbl_w - _LABEL_OFFSET, py - lbl_h / 2,
+                 -e_left - lbl_w - _LABEL_OFFSET, -lbl_h / 2),                # left
             ]
             best_off_x = candidates[0][2]
             best_off_y = candidates[0][3]
@@ -2320,6 +2631,10 @@ class TaxonGraphicsTree(QGraphicsView):
             )
             self._placed_label_rects.append(best_rect)
 
+        # Other nodes' labels / hints avoid this node's badges as well as its own label.
+        for _l, _t, _r, _b in _brects:
+            self._placed_label_rects.append(QRectF(px + _l, py + _t, _r - _l, _b - _t))
+
         # ── Soft-call annotation (LCA-collapsed nodes) ─────────────────────────
         # When a node has most reads in one child sub-clade, show a small italic
         # annotation (e.g. "↳ Mustelidae 36%") below/beside the node.
@@ -2342,10 +2657,13 @@ class TaxonGraphicsTree(QGraphicsView):
                 # Position below the node label area
                 ann_fm = QFontMetrics(ann_font)
                 ann_h = ann_fm.height()
+                _ann_w = ann_fm.horizontalAdvance(ann_text) + 6
                 if self._ltr_layout:
-                    ann_x, ann_y = px + radius + 2, py + radius + 2
+                    ann_x = px + radius + 2
+                    ann_y = py + _reach("bottom", radius + 2, radius + 2 + _ann_w) + 2
                 else:
-                    ann_x, ann_y = px - ann_fm.horizontalAdvance(ann_text) / 2, py + radius + 2
+                    ann_x = px - ann_fm.horizontalAdvance(ann_text) / 2
+                    ann_y = py + _reach("bottom", ann_x - px, ann_x - px + _ann_w) + 2
                 # W55: nodes of a chain sit a few px apart, so their "↳ child NN%" hints stacked on top of each
                 # other (and on the labels).  A hint that would overlap a label / another hint is left out (the
                 # same text is in the node's tooltip); the ones that are drawn are registered so labels avoid them.
@@ -2467,10 +2785,13 @@ class TaxonGraphicsTree(QGraphicsView):
                 tier_label +=f" ({_frac} lines met" + (", provisional scheme" if _sch in ("c5", "c6") else ", legacy scheme") + ")"
             except Exception:
                 pass
+            from .. import user_tier as _ut
+            if _ut.is_user_set(m):      # the user's own T6 mark: say so, and what the computed tier was
+                tier_label = f"Evidence tier {auth_tier} — set by you ({_ut.user_tier_text(m)}); right-click to restore"
             badge_str = f"{_glyph}  {tier_label}" if _glyph else tier_label
             rows.append(_row("Evidence tier", badge_str))
 
-        # Caption card for the badge strip: one row per active non-tier family, with the very glyph the strip draws.
+        # Caption card for the rim badges: one row per active non-tier family, with the very glyph the tree draws.
         _FAM_ROW = {"review": "Your review", "context": "Context", "caveat": "Caveat"}
         for _b in _badges.node_badges(node, review_mark):
             if _b.family == "tier":
@@ -2734,6 +3055,10 @@ class TaxonGraphicsTree(QGraphicsView):
         if hasattr(self, '_shortcuts_overlay') and self._shortcuts_overlay.isVisible():
             self._shortcuts_overlay.reposition(self.viewport().size())
 
+    def _show_user_tier_help(self) -> None:
+        from .explainer_widgets import ExplainerHub
+        ExplainerHub.instance().show("tier.user_t6", near=self)
+
     def _show_review_marks_help(self) -> None:
         from .explainer_widgets import ExplainerHub
         ExplainerHub.instance().show("review.marks", near=self)
@@ -2899,6 +3224,36 @@ class TaxonGraphicsTree(QGraphicsView):
             act_marks_help = QAction("What do review marks mean?", self)    # W41a
             act_marks_help.triggered.connect(self._show_review_marks_help)
             menu.addAction(act_marks_help)
+            menu.addSeparator()
+
+            # User-assigned tier T6 (a reversible override kept in your own marks; the computed tier is never changed)
+            from .. import user_tier as _ut
+            _is_user = _ut.is_user_set(node.data.get("metrics"))
+            _sub_user = any(_ut.is_user_set((_d.get("metrics") if isinstance(_d, dict) else None))
+                            for _d in _iter_subtree_dicts(node.data))
+            _tid = node.taxid
+            act_t6 = QAction("Mark as T6 (user contaminant)", self)
+            act_t6.setToolTip("Set this taxon's evidence tier to T6 yourself. Reversible; the computed tier stays stored.")
+            act_t6.setEnabled(not _is_user)
+            act_t6.triggered.connect(lambda _c=False, t=_tid: self.user_tier_requested.emit(t, True, False))
+            menu.addAction(act_t6)
+            act_t6d = QAction("Mark as T6 (user contaminant): this node and all descendants", self)
+            act_t6d.setToolTip("Set T6 for this taxon and every taxon below it as the tree is now. Reversible.")
+            act_t6d.triggered.connect(lambda _c=False, t=_tid: self.user_tier_requested.emit(t, True, True))
+            menu.addAction(act_t6d)
+            act_rest = QAction("Restore computed tier", self)
+            act_rest.setToolTip("Remove your T6 mark from this taxon and show its computed tier again.")
+            act_rest.setEnabled(_is_user)
+            act_rest.triggered.connect(lambda _c=False, t=_tid: self.user_tier_requested.emit(t, False, False))
+            menu.addAction(act_rest)
+            act_restd = QAction("Restore computed tier: this node and all descendants", self)
+            act_restd.setToolTip("Remove your T6 marks from this taxon and every taxon below it.")
+            act_restd.setEnabled(_sub_user)
+            act_restd.triggered.connect(lambda _c=False, t=_tid: self.user_tier_requested.emit(t, False, True))
+            menu.addAction(act_restd)
+            act_t6help = QAction("What does the T6 mark mean?", self)
+            act_t6help.triggered.connect(self._show_user_tier_help)
+            menu.addAction(act_t6help)
             menu.addSeparator()
 
             # ── Select submenu ────────────────────────────────────────────────

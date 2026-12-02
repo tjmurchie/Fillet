@@ -54,6 +54,7 @@ AREAS: Dict[str, str] = {
     "plausibility": "Plausibility audit",
     "run": "Run dialog",
     "export": "Export",
+    "simulation": "Simulation summary and explorer",
 }
 
 _ID_RE = re.compile(r"^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+$")
@@ -99,10 +100,10 @@ GLOSSARY_ADDITIONS: Dict[str, Tuple[str, Tuple[str, ...], str]] = {
         "A personal label you can put on a taxon in the tree (reviewed, uncertain, rejected, contaminant) to keep track of "
         "your own decisions. It is stored on your computer and does not change any score or the classification."),
     "badge_strip": (
-        "Badge strip", ("node badges", "badges"),
-        "The short row of small icons beside a tree node, in four families: the evidence tier, your own review mark, "
-        "ecological context (regional list, fossil record, flagged) and read caveats (conflicted reads, deconvolved node). "
-        "The strip keeps the same screen size at every zoom and never covers the node; the Legend paints the same icons."),
+        "Node badges", ("badges", "badge ring"),
+        "The small icons around a tree node's rim, in four families placed clockwise from the upper right: the evidence tier, "
+        "your own review mark, ecological context (regional list, fossil record, flagged) and read caveats (conflicted reads, "
+        "deconvolved node). Each keeps the same screen size at every zoom and never covers the node centre; the Legend paints the same icons."),
 }
 
 
@@ -207,7 +208,7 @@ def _ensure_loaded() -> None:
     if _LOADED:
         return
     _LOADED = True
-    from . import explainers_content_a, explainers_content_b  # noqa: F401  (they call register() at import)
+    from . import explainers_content_a, explainers_content_b, explainers_content_c  # noqa: F401  (they call register() at import)
 
 
 def get(explainer_id: str) -> Explainer:

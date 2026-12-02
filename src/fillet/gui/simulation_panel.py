@@ -18,7 +18,9 @@ from qtpy.QtWidgets import (
     QTextEdit,
 )
 from qtpy.QtCore import Qt, QThread, Signal, QSize
-from qtpy.QtGui import QColor
+from qtpy.QtGui import QColor, QPalette
+
+from .explainer_widgets import ExplainerButton
 
 
 class _NumericItem(QTableWidgetItem):
@@ -257,6 +259,7 @@ class SimulationBreakdownPanel(QWidget):
         )
         self._explorer_btn.clicked.connect(self.explorer_requested.emit)
         filter_row.addWidget(self._explorer_btn)
+        filter_row.addWidget(ExplainerButton("sim.per_taxon"))
         lay.addLayout(filter_row)
 
         self._status_lbl = QLabel("")
@@ -441,12 +444,13 @@ class SimulationSummaryPanel(QWidget):
         lbl = QLabel("Simulation Summary")
         lbl.setStyleSheet("font-weight: bold; font-size: 9pt;")
         hdr.addWidget(lbl)
+        hdr.addWidget(ExplainerButton("sim.summary"))
         hdr.addStretch()
         self._explorer_btn = QPushButton("Explorer…")
         self._explorer_btn.setFixedHeight(20)
         self._explorer_btn.setToolTip(
-            "Open the Simulation Explorer -- scorecard figures, per-taxon "
-            "table, and (later) FP forensics, cross-linked to the main tree."
+            "Open the Simulation Explorer: scorecard, per-taxon table, FP explorer, severity bands and "
+            "cross-scenario comparison, linked to the tree."
         )
         self._explorer_btn.clicked.connect(self.explorer_requested.emit)
         hdr.addWidget(self._explorer_btn)
@@ -486,11 +490,15 @@ class SimulationSummaryPanel(QWidget):
         )
         overall_recall, mean_tas, mean_div = agg["overall_recall"], agg["mean_tas"], agg["mean_div"]
 
+        _pal = self._text.palette()
+        _fg = _pal.color(QPalette.Text).name()           # follows the active theme (was a fixed light colour)
+        _dim = _pal.color(QPalette.PlaceholderText).name()      # muted but readable in light and dark themes
+
         def _row(label: str, value: str, tip: str = "") -> str:
             tip_attr = f' title="{_html.escape(tip)}"' if tip else ""
             return (
-                f'<tr><td style="color:#7890a0; padding-right:8px;"{tip_attr}>{label}</td>'
-                f'<td style="color:#e6edf3; text-align:right; font-family:Consolas,monospace;"{tip_attr}>'
+                f'<tr><td style="color:{_dim}; padding-right:8px;"{tip_attr}>{label}</td>'
+                f'<td style="color:{_fg}; text-align:right; font-family:Consolas,monospace;"{tip_attr}>'
                 f'{value}</td></tr>'
             )
 
@@ -523,10 +531,12 @@ class SimulationSummaryPanel(QWidget):
                    "Overall recall, an incorrect call actively lowers TAS -- "
                    "this is the correctness metric.")
             + "</table>"
-            + '<div style="color:#5a7090; font-size:7pt; margin-top:4px;">'
+            + f'<div style="color:{_dim}; font-size:7pt; margin-top:4px;">'
             'Recall = fraction of reads classified at all, not fraction called '
             'correctly (a taxon can score Recall=1.0 while every call is wrong). '
-            'Mean TAS is the correctness metric.</div>'
+            'Mean TAS is the correctness metric.<br>'
+            'On the tree: set Colour tree by to Simulation truth (pie per node) or (dominant outcome) (Legend tab) to colour nodes by '
+            'these outcomes. That colour is separate from the evidence-tier symbols (T1 to T6).</div>'
         )
         if metadata:
             from fillet.simulation import simulation_metadata_to_rows

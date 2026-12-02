@@ -2,16 +2,28 @@
 
 All notable changes to Fillet are documented here.
 
-## [1.1.0] - unreleased
+## [1.1.0] - 2026-12-01
 
 ### Highlights
 
+- **Map privacy.** Finer online map detail is now opt-in: it is OFF by default and nothing is requested until you tick
+  *Enable finer map detail* (Layers panel, or the Map page toolbar); a first-use note on the Map page explains what ticking
+  it sends until you have made a choice, and the choice is remembered. Compute nodes have no internet anyway. Online map requests only ever reveal a vague area. A new Layers-panel setting, *Finest online detail (tile
+  size on the ground)* (10, 20 or 50 km; default 20 km; remembered), caps the zoom of the online elevation tiles by latitude;
+  past it the map keeps zooming on cached or bundled data, enlarged, makes no new request, and says so. Only the tile
+  z/x/y and your IP address are sent, with the generic client string `Fillet-map/1.1`. *Site marker size* (Exact point, 5, 10,
+  20 km default, 50 km; remembered) draws each sample as a translucent disc of that true ground radius, so screenshots and talks
+  do not show exact locations (display only).
 - **Evidence tiers T1 to T6 with new symbols.** Every taxon carries a six-level evidence tier (T1 strongest, T6 flagged
   as likely contaminant), drawn as a distinct shape and colour (gold hexagon, silver pentagon, sky blue square, purple
   diamond, grey triangle, red X) in the GUI, PDF, SVG and figures. A tier is a tally of independent lines of evidence,
   not a probability; see `docs/READING_RESULTS.md`.
-- **Badge families and a Legend.** The taxonomy tree draws a badge strip beside each node in four families: evidence tier,
+- **Badge families and a Legend.** The taxonomy tree draws badges around the rim of each node in four families: evidence tier,
   your review mark, ecological context and read caveats. A Legend explains every badge.
+- **One Fillet Manual.** The pop-up help windows are now a single non-modal Fillet Manual (Help > Fillet Manual, or F1) with a
+  contents list, search, back and forward and links between pages. Every `?` button opens its page; the node badges, tier
+  symbols and simulation-truth colours are shown as the real icons. Help windows always open fully on a visible screen, and
+  long hover tips use a wrapped popup that stays inside the window and the screen.
 - **Redesigned launch wizard.** `fillet wizard` (and File > New analysis) prepares a run step by step, with recommended
   answers for the few decisions that matter most, a clearer Review page, a draft list with Delete draft, and readiness checks
   that match `fillet run --check`.
@@ -27,8 +39,70 @@ All notable changes to Fillet are documented here.
   unchanged, and there is no community command.
 - **Run records.** Every run writes `00_README.txt`, `00_INDEX.tsv`, `00_RUN_INFO.json` and `VERIFY.txt`, and the per-read
   result is `<sample>.FINAL_read_classifications.tsv`; see `docs/OUTPUT_STRUCTURE.md`.
+- **T1 guard (default on).** A species-level taxon that would be tier 1 is capped at tier 2 when its only regional evidence is at
+  genus level (`genus_only_neutral`) or when a same-family sister has at least 20 times its direct reads and a median fragment at
+  least 7 nt longer. Tier only: no read assignment or classification output changes. The reason is stored in the new
+  `tier_guard_reason` column (and in the `.fillet`) and shown as "capped at T2: ..." in the GUI. Keys `c6_t1_guard`,
+  `c6_t1_guard_r02`, `c6_t1_guard_sister_ratio`, `c6_t1_guard_frag_diff_nt` in `[authenticity]`; wizard: Advanced page, "Tier 1 guard"; command line: `--no-t1-guard`.
+  Chosen after the fact on the simulated benchmark (in-sample); on the 14 final libraries it capped 4 of 463 T1 taxa (3 false
+  positives, 1 true positive). Files recorded before this release read as guard off.
+  With the guard off (`--no-t1-guard`) the tiers and the read assignments are identical to the previous build. The output files are
+  not byte-identical: the summary TSV and the `.fillet` gain the `tier_guard_reason` column (empty with the guard off) and the
+  run parameters record the four `c6_t1_guard*` keys.
 
 ### Details
+
+- **Fixed: one tier colour everywhere.** Tree nodes in Evidence tier mode could still be painted with the pre-1.1 tier colours
+  (blue T2, amber T3 ...) when an earlier Colours dialog "OK" had saved them, so a node did not match its tier symbol. Saved
+  copies of the old defaults are now dropped on load (deliberately customised colours are kept). The Analysis charts and the R
+  export script, the exported Authentication plots, the Authentication tab, the Selection summary and the spider chart all take
+  the same T1 to T6 colours as the symbols (`tier_symbols.py`); a test fails if another tier palette appears.
+- **Changed: the spider chart's tier chip moved to the upper right.** The tier symbol, T number and n/N no longer sit in the
+  middle of the chart over the spokes; they are a small chip in the upper right corner of the header, opposite the C and A numbers
+  (hidden when the widget is too narrow for it). Hover and click behave as before.
+- **Fixed: Colour by Damage is now the Damage spoke.** The tree used absolute pooled C to T rates (10% / 5% / 2%, red when nothing
+  was measured), so a node could be orange while its spoke was full green, or red while its spoke read N/A. Nodes now take the
+  spoke's own value (lower 95% bound of the terminal C to T / G to A excess over the interior background) and its five zone
+  colours; damage that cannot be assessed (fewer than 20 terminal observations, UDG-treated library, no alignment strings) is
+  neutral grey, and red is only an assessed excess below the lowest band. The Legend quotes the cut-offs for the open file's
+  alignment mode (whole-read: green from about 5% excess, red below about 1%; local alignment: green from about 1.5%). The
+  spoke label is the excess, not the raw rate (a leading `~` marks an estimate from an older file without stored counts).
+- **Changed: simulation-truth colour modes are named for what they do.** Display, Color by and the Legend's Colour tree by now
+  read "Simulation truth (pie per node)" and "Simulation truth (dominant outcome)" (internal keys and saved settings unchanged),
+  each with a tooltip.
+- **Fixed: path fields no longer select all or copy.** The Open dialog's path lines, the wizard path fields and the Settings
+  paths do not select their text on keyboard focus, nothing copies on click or right-click, and Ctrl+V / Shift+Insert paste the
+  clipboard (never the X selection) at the cursor, replacing only a selection you made. Context-menu Copy / Paste and Ctrl+A stay.
+
+- **Changed: the filter presets follow the six evidence tiers.** The old "Well-supported" preset (and the Select menu's "well-supported (tiers 1-2)")
+  is gone. The toolbar Presets menu, the Selection menu ("Select by evidence tier"), the Filter window ("Quick settings") and the manual share one list:
+  T1 only; T1 to T2; T1 to T3; T1 to T3 with at least 10 reads; any tier with at least 10 reads; any tier with at least 100 reads (minimum direct reads).
+  While the tier / read filter is active, the Top Taxa tab, the Data view and the Analyze view show a "Filter active" note (they still list every taxon; Krona is unchanged).
+
+- **New: Mark a taxon as T6 (user contaminant), reversible.** Right-click a node: Mark as T6 (user contaminant) for the node, or for the node and the taxa
+  below it as the tree is at that moment; Restore computed tier undoes it. The mark is a separate user layer kept with the other marks (per file, saved in project
+  files); the computed tier is never overwritten. The tier shown becomes T6 with a violet dot and a hover line "computed T2, user-set T6"; the tier filter, badges,
+  legend counts, Data view and exports use this effective tier, and the Data view, the Top-taxa CSV and the HTML report also carry the computed tier.
+
+- **Fixed: the splash screens are dead centre on the primary monitor, found by asking the X server for the real monitors; the first windows are centred on the monitor being loaded onto.** Remote-desktop and Xinerama set-ups can show several physical monitors to Qt as ONE wide screen (for example 5760x1080 with an unused strip between two 1920x1080 panels), so every "centre on the screen" landed in the gap. The new `fillet.gui.monitors` reads the real monitors (RandR monitors, then Xinerama; Qt's own list when it already has several screens) and all window placement now uses it. The splash is sized once (38% of the primary monitor), placed once dead-centre, never resized after show, and stays up 4.5 s (`SPLASH_MS`). The terminal-log window opens in the lower-left corner of the primary monitor, clear of the splash. The GUI and
+  wizard splash use the primary monitor (`FILLET_SPLASH_SCREEN=primary|cursor|largest` picks another); the
+  first show of the main and wizard windows is centred on the screen the application loads onto, i.e. the screen under
+  the cursor at launch (primary screen when there is no cursor or it is off every screen); a window restored from saved
+  geometry moves only when it is entirely off all screens. A dialog or tool window the user moved to another monitor stays there when it is shown again;
+  only a window that is entirely off every screen is pulled back.
+
+- **Fixed (review of this release): the Map step, the launch pre-step and exports.**
+  A Ctrl+C or `kill -INT -- -PGID` during the plausibility pre-step of a launch script now stops the whole run (it used to be swallowed and
+  start the full pipeline). A polygon region wider than 180 degrees of longitude, or across the 180 degree line, is refused with a message (draw it in
+  pieces); the region's box always covers the polygon. The shape sent to GBIF is checked against the sample sites: if simplifying it to GBIF's length
+  limit would lose a site, or cannot fit, the bounding box is used for the native tier instead and the wizard says so (old FlyGuide copies without
+  `--geometry` also fall back to the box, with a warning). The per-site "in the realm" check uses the same coastal buffer as the mask.
+  The Analysis > Export evidence heatmap files figure and TSV use the same effective tier as the screen, including your T6 marks (the TSV keeps the computed tier in
+  `tier_stored`). T6 marks are now saved under the file's content identity (file name plus the build's `created_at` stamp), so a rerun that rewrites the same path starts
+  clean and the same file opened through another path keeps its marks; marks saved before are copied across once. Importing a session replaces the T6 set.
+  The sample sheet next to a `.fillet` is accepted only when its library IDs match the open file. The map's online requests have a wall-clock limit (tile 20 s,
+  pack 120 s), are abandoned when the map is hidden or closed, refuse redirects to http, back off per server (a missing tile is not "offline"), and a pack in use is
+  not evicted from the cache. Hover tips of the Map step (dot, place, ecoregion) and of the evidence-tier strip (one tip per symbol) are no longer replaced by their long static text.
 
 - **Changed: the Analysis charts include higher-rank taxa and use the ticked samples.** Charts now include taxa assigned at genus,
   family and higher ranks (previously leaves only, which dropped about 40% of the classified reads on one test file and gave an empty

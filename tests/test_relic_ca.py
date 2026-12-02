@@ -519,10 +519,10 @@ class TestParityAndExports:
     def test_taxon_summary_field_order_and_names(self):
         from fillet.relic_lca import TaxonSummary
         names = [f.name for f in dataclasses.fields(TaxonSummary)]
-        # W11: 8 additive evidence-tier / assembly-coverage fields follow the display_* block
-        assert names[-8:] == ["tier_scheme", "tier_lines_met", "tier_lines_assessable", "tier_lines_detail",
-                              "authenticity_tier_legacy", "coarse_cov_ge1", "coarse_cov_ge3", "coarse_ref_len"]
-        names = names[:-8]
+        # W11 + W210 (tier_guard_reason): 9 additive evidence-tier / assembly-coverage fields follow the display_* block
+        assert names[-9:] == ["tier_scheme", "tier_lines_met", "tier_lines_assessable", "tier_lines_detail",
+                              "authenticity_tier_legacy", "coarse_cov_ge1", "coarse_cov_ge3", "coarse_ref_len", "tier_guard_reason"]
+        names = names[:-9]
         assert names[-7:] == ["eco_checked", "display_relic_C", "display_relic_A", "display_relic_A_basis",
                               "display_relic_A_damage_state", "display_relic_CA", "display_eco_context"]
         comp = [n for n in names if n.startswith("composite_")]
@@ -531,10 +531,10 @@ class TestParityAndExports:
     def test_rows_export_ends_with_display_columns(self):
         from fillet.relic_lca import summaries_to_rows
         keys = list(summaries_to_rows([_summary()])[0].keys())
-        # W11: the 8 additive evidence-tier / assembly-coverage columns come after the display_* block
-        assert keys[-8:] == ["tier_scheme", "tier_lines_met", "tier_lines_assessable", "tier_lines_detail",
-                             "authenticity_tier_legacy", "coarse_cov_ge1", "coarse_cov_ge3", "coarse_ref_len"]
-        keys = keys[:-8]
+        # W11 + W210 (tier_guard_reason): the 9 additive evidence-tier / assembly-coverage columns come after the display_* block
+        assert keys[-9:] == ["tier_scheme", "tier_lines_met", "tier_lines_assessable", "tier_lines_detail",
+                             "authenticity_tier_legacy", "coarse_cov_ge1", "coarse_cov_ge3", "coarse_ref_len", "tier_guard_reason"]
+        keys = keys[:-9]
         assert keys[-6:] == ["display_relic_C", "display_relic_A", "display_relic_A_basis",
                              "display_relic_A_damage_state", "display_relic_CA", "display_eco_context"]
 

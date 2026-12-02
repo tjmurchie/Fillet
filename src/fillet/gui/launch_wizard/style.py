@@ -300,6 +300,34 @@ def pill_qss(tk: Dict[str, Any]) -> str:
     return "\n".join(rules)
 
 
+COMBO_MAX_VISIBLE_ITEMS = 8
+COMBO_SCROLLBAR_WIDTH = 12
+
+
+def combo_popup_qss(tk: Dict[str, Any]) -> str:
+    """Drop-down popups of every QComboBox under the style sheet: a list that really is limited to
+    ``COMBO_MAX_VISIBLE_ITEMS`` rows with a visible, themed vertical scroll bar when there are more items.
+
+    ``combobox-popup: 0`` matters: under the Fusion style the default popup is the 'menu-like' one whose view has
+    its scroll bar switched off (only hover scroll arrows), which hid every item past the visible ones. It also
+    makes ``maxVisibleItems`` effective. The rules are descendant selectors, so they reach combos created later
+    and combos inside item-view delegates / table cells without any per-combo code."""
+    w = COMBO_SCROLLBAR_WIDTH
+    handle = tk["field_border"]
+    return (
+        f"QComboBox {{ combobox-popup: 0; qproperty-maxVisibleItems: {COMBO_MAX_VISIBLE_ITEMS}; }}\n"
+        f"QComboBox QAbstractItemView QScrollBar:vertical {{ background: {tk['alt']}; width: {w}px; margin: 0px; "
+        f"border: none; }}\n"
+        f"QComboBox QAbstractItemView QScrollBar::handle:vertical {{ background: {handle}; min-height: 28px; "
+        f"border-radius: 4px; margin: 1px; }}\n"
+        f"QComboBox QAbstractItemView QScrollBar::handle:vertical:hover {{ background: {tk['accent']}; }}\n"
+        "QComboBox QAbstractItemView QScrollBar::add-line:vertical, "
+        "QComboBox QAbstractItemView QScrollBar::sub-line:vertical { height: 0px; border: none; background: none; }\n"
+        "QComboBox QAbstractItemView QScrollBar::add-page:vertical, "
+        "QComboBox QAbstractItemView QScrollBar::sub-page:vertical { background: none; }"
+    )
+
+
 def build_qss(theme: Optional[str] = None, *, with_images: bool = True) -> str:
     """The complete style sheet of the wizard window for *theme*."""
     tk = tokens(theme)
@@ -331,6 +359,7 @@ QLineEdit:disabled, QComboBox:disabled, QAbstractSpinBox:disabled {{ background:
 QLineEdit:read-only {{ background: {card}; }}
 QComboBox QAbstractItemView {{ background: {field}; color: {body_text}; selection-background-color: {accent};
     selection-color: #ffffff; border: 1px solid {field_border}; }}
+{combo_popup}
 QLabel[role="rowLabel"][changed="true"], QLabel[role="rowLabelKey"][changed="true"] {{ font-weight: 700; }}
 QLabel[role="dim"][status="true"] {{ font-style: italic; }}
 QToolButton#rowHelp {{ background: transparent; color: {dim}; border: 1px solid {field_border}; border-radius: 9px;
@@ -388,7 +417,7 @@ QTableView, QTableWidget {{ gridline-color: {border}; }}
 QTableView::item, QTableWidget::item {{ padding: {xs}px {m}px; }}
 QHeaderView::section {{ padding: {s}px {m}px; font-weight: 600; }}
 """.format(
-        r=r, s=SPACE_S, m=SPACE_M, xs=SPACE_XS, pills=pill_qss(tk),
+        r=r, s=SPACE_S, m=SPACE_M, xs=SPACE_XS, pills=pill_qss(tk), combo_popup=combo_popup_qss(tk),
         **{k: tk[k] for k in ("bg", "font_title", "font_body", "font_small", "text", "dim", "error", "warning", "ok", "key", "link",
                               "databases", "alt", "accent", "border", "panel", "body_text", "warning_bg",
                               "warning_fg", "warning_border", "card", "card_border", "zebra", "field", "field_border",
@@ -424,11 +453,17 @@ TABLE_ROW_HEIGHT = 34
 TABLE_HEADER_HEIGHT = 36
 
 
-def style_table(view: Any, *, row_height: int = TABLE_ROW_HEIGHT, min_section: int = 90) -> None:
+def style_table(view: Any, *, row_height: int = TABLE_ROW_HEIGHT, min_section: int = 90, help_header: bool = False) -> None:
     """The one look of every table in the wizard: roomy rows, padded cells (from the style sheet), a taller header,
-    banded rows and a header that is left-aligned like the text below it. Behaviour is not touched."""
+    banded rows and a header that is left-aligned like the text below it. Behaviour is not touched.
+
+    With *help_header* the header gets a ``?`` help button and an essential/feature cue band per column
+    (see :mod:`widgets.help_header`; the model supplies the text through ``ROLE_HELP`` and ``ROLE_CUE``)."""
     from qtpy.QtCore import Qt
     from qtpy.QtWidgets import QAbstractItemView
+    if help_header:
+        from .widgets.help_header import install_help_header
+        install_help_header(view)
     view.setAlternatingRowColors(True)
     view.verticalHeader().setDefaultSectionSize(row_height)
     view.verticalHeader().setMinimumSectionSize(row_height)
@@ -446,6 +481,62 @@ def fit_columns(view: Any, *, stretch_last: bool = True, padding: int = 28, cap:
     view.resizeColumnsToContents()
     for c in range(header.count()):
         header.resizeSection(c, min(cap, max(header.sectionSize(c) + padding, header.minimumSectionSize())))
+    header.setStretchLastSection(bool(stretch_last))
+
+
+def auto_fit_columns(view: Any, *, cap: int = 360, min_width: int = 70, padding: int = 28, stretch_last: bool = False,
+                     path_cap: int = 420) -> None:
+    """Size every column to the widest of its header (with the help button), its content (first 400 rows) and, for a
+    dropdown column, its longest choice plus room for the arrow - so a choice is never cut off. Columns the user dragged
+    to a width are left alone. *cap* limits ordinary columns, *path_cap* path columns."""
+    from qtpy.QtCore import Qt
+    from qtpy.QtGui import QFontMetrics
+    header = view.horizontalHeader()
+    model = view.model()
+    if model is None:
+        return
+    fm = QFontMetrics(view.font())
+    if getattr(view, "_user_sized", None) is None:
+        view._user_sized = set()
+        view._auto_sizing = False
+
+        def _resized(logical: int, _old: int, _new: int, v: Any = view) -> None:
+            m = v.model()
+            if not v._auto_sizing and m is not None:
+                name = m.headerData(logical, Qt.Orientation.Horizontal, Qt.ItemDataRole.DisplayRole)
+                if name is not None:
+                    v._user_sized.add(str(name))
+        header.sectionResized.connect(_resized)
+    user = view._user_sized
+    view._auto_sizing = True
+    try:
+        n_rows = min(model.rowCount(), 400)
+        for c in range(model.columnCount()):
+            name = model.headerData(c, Qt.Orientation.Horizontal, Qt.ItemDataRole.DisplayRole)
+            if str(name) in user:
+                continue
+            head = fm.horizontalAdvance(str(name or "")) + padding + 28           # 28: the ? button
+            width = head
+            for r in range(n_rows):
+                text = model.data(model.index(r, c), Qt.ItemDataRole.DisplayRole)
+                if text:
+                    width = max(width, fm.horizontalAdvance(str(text)) + padding)
+            choices: Any = ()
+            if hasattr(model, "column_choices"):
+                try:
+                    choices = model.column_choices(c)
+                except Exception:
+                    choices = ()
+            widest = max([fm.horizontalAdvance(str(ch)) for ch in choices] or [0])
+            if choices:
+                width = max(width, widest + padding + 22)                          # 22: the drop-down arrow
+            is_path = hasattr(model, "column_kind") and model.column_kind(c) == "path"
+            limit = path_cap if is_path else cap
+            if choices:
+                limit = max(limit, widest + padding + 22, head)
+            header.resizeSection(c, max(min_width, min(limit, width)))
+    finally:
+        view._auto_sizing = False
     header.setStretchLastSection(bool(stretch_last))
 
 

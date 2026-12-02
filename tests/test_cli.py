@@ -895,6 +895,7 @@ class TestBatchGbifEvidenceFlags:
             "plausible_taxa_extra": list(cfg.plausible_taxa_extra),
             "captive_prone": cfg.captive_prone,
             "captive_prone_path": cfg.captive_prone_path,
+            "gbif_basis_of_record": tuple(cfg.gbif_basis_of_record),
         }
 
     def test_values_parsed(self):
@@ -909,6 +910,7 @@ class TestBatchGbifEvidenceFlags:
             "pollen_distance_factor": 1.0, "pollen_max_tier": "native",
             "plausible_taxa_path": None, "plausible_taxa_extra": [],
             "captive_prone": True, "captive_prone_path": None,
+            "gbif_basis_of_record": ("HUMAN_OBSERVATION", "MACHINE_OBSERVATION"),
         }
 
 

@@ -222,6 +222,15 @@ def _add_evidence_args(p: argparse.ArgumentParser) -> None:
              "specialists, so a single observation is informative.",
     )
     p.add_argument(
+        "--gbif-basis", default="HUMAN_OBSERVATION,MACHINE_OBSERVATION", dest="gbif_basis", metavar="BASIS,...",
+        help="GBIF basisOfRecord values the plausibility query accepts, comma separated (default "
+             "HUMAN_OBSERVATION,MACHINE_OBSERVATION: field and camera observations). Other values: "
+             "OBSERVATION, OCCURRENCE, LIVING_SPECIMEN, PRESERVED_SPECIMEN, FOSSIL_SPECIMEN, "
+             "MATERIAL_SAMPLE, MATERIAL_CITATION, LITERATURE. Specimen records (museum, herbarium, "
+             "zoo) often have imprecise places and make a taxon look plausible where it was only "
+             "collected, so a warning is printed when any is chosen.",
+    )
+    p.add_argument(
         "--pollen-distance-factor", type=float, default=2.5, dest="pollen_distance_factor",
         metavar="F",
         help="Pollen and spore records are wind-dispersed regional evidence: when fossil "
@@ -261,9 +270,24 @@ def _add_evidence_args(p: argparse.ArgumentParser) -> None:
     )
 
 
+def parse_gbif_basis(text: Any) -> Tuple[str, ...]:
+    """The ``--gbif-basis`` value as a tuple of upper-case GBIF basisOfRecord names (ValueError for an unknown one)."""
+    from .wizard import regionmodel
+    if isinstance(text, (list, tuple)):
+        text = ",".join(str(t) for t in text)
+    names = [t.strip().upper().replace(" ", "_") for t in str(text or "").replace("+", ",").split(",") if t.strip()]
+    if not names:
+        return tuple(regionmodel.GBIF_DEFAULT_BASIS)
+    bad = [n for n in names if n not in regionmodel.GBIF_BASES]
+    if bad:
+        raise ValueError("unknown GBIF basis %s; choose from %s" % (", ".join(bad), ", ".join(regionmodel.GBIF_BASES)))
+    return tuple(dict.fromkeys(names))
+
+
 def _evidence_settings_from_args(args: argparse.Namespace) -> Dict[str, Any]:
     """PlausibilityConfig evidence settings from the flags added by _add_evidence_args."""
     return {
+        "gbif_basis_of_record": parse_gbif_basis(getattr(args, "gbif_basis", None)),
         "gbif_palaeo_conflict": getattr(args, "gbif_palaeo_conflict", "neutral"),
         "gbif_support_min_occurrences": getattr(args, "gbif_support_min_occurrences", 3),
         "gbif_support_min_occurrences_groups": _palaeo_geo.parse_group_minimums(
@@ -275,6 +299,27 @@ def _evidence_settings_from_args(args: argparse.Namespace) -> Dict[str, Any]:
         "captive_prone": getattr(args, "captive_prone", True),
         "captive_prone_path": getattr(args, "captive_prone_path", None),
     }
+
+
+def _batch_evidence_settings(args: argparse.Namespace) -> Dict[str, Any]:
+    """Evidence settings for a batch run: the shared ones plus the region of --plausibility-region (key ``region``)."""
+    from .wizard import regionmodel
+    evidence = _evidence_settings_from_args(args)
+    warning = regionmodel.basis_warning(evidence["gbif_basis_of_record"])
+    if warning:
+        print("Warning: --gbif-basis: " + warning, file=sys.stderr)
+    path = getattr(args, "plausibility_region", None)
+    if path:
+        region = regionmodel.region_from_file(path)
+        if region.realm != "both" and region.mask is None:
+            print("Warning: --plausibility-region: the file has realm %r but no land/sea mask (the wizard's Map step writes "
+                  "one), so GBIF is queried over the bounding box%s only." % (
+                      region.realm, " and the polygon" if region.kind == regionmodel.KIND_POLYGON else ""), file=sys.stderr)
+        evidence["region"] = region.backend_dict()
+        note = region.wkt_note()
+        if note:
+            print("Warning: --plausibility-region: " + note, file=sys.stderr)
+    return evidence
 
 
 def _validate_plausibility_inputs(args: argparse.Namespace) -> Optional[str]:
@@ -571,6 +616,18 @@ def add_lca_override_args(p: argparse.ArgumentParser) -> None:
         ),
     )
     g.add_argument(
+        "--no-t1-guard",
+        dest="t1_guard_off",
+        action="store_true",
+        default=False,
+        help=(
+            "Switch off the T1 guard (default on): a species-level row that would be tier 1 is otherwise capped at "
+            "tier 2 when its only regional support is genus-level or a same-family sister has >= 20x its reads and "
+            "longer fragments. Changes only the evidence tier shown, never read assignments. "
+            "Config: [authenticity] c6_t1_guard."
+        ),
+    )
+    g.add_argument(
         "--suppress-unclassified-nodes",
         dest="suppress_unclassified_nodes",
         action="store_true",
@@ -592,6 +649,8 @@ def apply_config_overrides(cfg: Dict, args: argparse.Namespace) -> Dict:
         cfg.setdefault("weights", {})["cross_clade_graduated"] = False
     if getattr(args, "suppress_unclassified_nodes", False):
         cfg.setdefault("summary", {})["suppress_unclassified_nodes"] = True
+    if getattr(args, "t1_guard_off", False):
+        cfg.setdefault("authenticity", {})["c6_t1_guard"] = False
     return cfg
 
 
@@ -639,6 +698,7 @@ def _cli_default_classifier_config() -> Dict:
     for _flag, _section, key, _caster in QUICK_LCA_FLAGS:
         setattr(args, key, _QUICK_LCA_CLI_DEFAULTS.get(key, None))
     args.cross_clade_graduated_off = False
+    args.t1_guard_off = False
     args.suppress_unclassified_nodes = False
 
     cfg = load_config(None)
@@ -3412,6 +3472,15 @@ Example run:
              "across batch runs avoids re-querying GBIF/palaeo for sites already seen before.",
     )
     _add_evidence_args(bt_clf)
+    bt_clf.add_argument(
+        "--plausibility-region", default=None, dest="plausibility_region", metavar="FILE",
+        help="A regions.json written by the launch wizard's Map step. Its (first usable) region REPLACES the "
+             "per-sample 'point plus radius' search box when the per-sample plausibility tables are built: the "
+             "native GBIF tier is queried over the region's polygon (cut by the realm mask when the file has one; "
+             "simplified to GBIF's length limit, with the bounding box used instead if that would lose a sample "
+             "site) and the wider tiers over its bounding box, for every sample that has coordinates. Without it "
+             "each sample keeps its own point and radius.",
+    )
     _add_never_implausible_args(bt_clf)
     bt_clf.add_argument(
         "--fossil-table", dest="fossil_table", default=None, metavar="FILE",
@@ -4388,7 +4457,7 @@ def cmd_classify(args: argparse.Namespace) -> int:
         # here with the run's real alignment mode (summarize_assignments used a best-effort one).
         from .evidence_tier import annotate_evidence_tiers as _annotate_tiers
         _annotate_tiers(summaries, config=cfg, negative_samples=_neg_from_roles(sample_roles),
-                        ctx_by_sample=_ca_ctx_map)
+                        ctx_by_sample=_ca_ctx_map, taxonomy=tax)
     except Exception as _ca_exc:  # display-only: never fail a run over it
         print(f"[Fillet] WARNING: RELIC C/A display scores / evidence tiers not computed: {_ca_exc}")
 
@@ -5161,6 +5230,7 @@ def cmd_batch(args: argparse.Namespace) -> int:
             **{key: getattr(args, key, None) for _f, _s, key, _c in QUICK_LCA_FLAGS},
             "suppress_unclassified_nodes": getattr(args, "suppress_unclassified_nodes", False),
             "cross_clade_graduated_off": getattr(args, "cross_clade_graduated_off", False),
+            "t1_guard_off": getattr(args, "t1_guard_off", False),
         },
         kraken_db=getattr(args, "kraken_db", None),
         screener=args.screener,
@@ -5207,7 +5277,7 @@ def cmd_batch(args: argparse.Namespace) -> int:
         eco_cache_dir=getattr(args, "eco_cache_dir", None),
         never_implausible=getattr(args, "never_implausible", True),
         never_implausible_path=getattr(args, "never_implausible_path", None),
-        evidence_settings=_evidence_settings_from_args(args),
+        evidence_settings=_batch_evidence_settings(args),
         config=getattr(args, "config", None),
         ref_mode=getattr(args, "ref_mode", "organelles-prokaryotes"),
         organelle_cap_override=getattr(args, "organelle_cap_override", None),
@@ -5453,6 +5523,7 @@ def cmd_metagenome(args: argparse.Namespace) -> int:
             **{key: getattr(args, key, None) for _f, _s, key, _c in QUICK_LCA_FLAGS},
             "suppress_unclassified_nodes": getattr(args, "suppress_unclassified_nodes", False),
             "cross_clade_graduated_off": getattr(args, "cross_clade_graduated_off", False),
+            "t1_guard_off": getattr(args, "t1_guard_off", False),
         },
         mode=getattr(args, "mode", "auto"),
         uniqueness_index=getattr(args, "uniqueness_index", None),
@@ -5550,6 +5621,7 @@ def cmd_workflow(args: argparse.Namespace) -> int:
         mode=getattr(args, "mode", "auto"),
         suppress_unclassified_nodes=getattr(args, "suppress_unclassified_nodes", False),
         cross_clade_graduated_off=getattr(args, "cross_clade_graduated_off", False),
+        t1_guard_off=getattr(args, "t1_guard_off", False),
         last_db_prefix=getattr(args, "last_db_prefix", None),
         blast_db_dir=getattr(args, "blast_db_dir", None),
     )
@@ -5781,6 +5853,7 @@ def cmd_batch_metagenome(args: argparse.Namespace) -> int:
         **{key: getattr(args, key, None) for _f, _s, key, _c in QUICK_LCA_FLAGS},
         "suppress_unclassified_nodes": getattr(args, "suppress_unclassified_nodes", False),
         "cross_clade_graduated_off": getattr(args, "cross_clade_graduated_off", False),
+        "t1_guard_off": getattr(args, "t1_guard_off", False),
     }
     for _od in {s["outdir"] for s in samples if s.get("outdir")}:
         _readme_start(_od, args)  # crash-safe: a killed run still has 00_README.txt

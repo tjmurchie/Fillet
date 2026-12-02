@@ -296,16 +296,19 @@ class TestHitTesting:
             x, y = _spoke_xy(cx, cy, R + _RING_GAP + _RING_W / 2, i)
             assert w.hit_test(QPointF(x, y)) == _SPOKE_GROUP[n]
 
-    def test_header_zones_and_centre_badge(self):
+    def test_header_zones_and_tier_chip_upper_right(self):
         w = make_widget()
         hl = w._header_layout(float(w.width()))
         assert w.hit_test(hl["rect_c"].center()) == "C"
         assert w.hit_test(hl["rect_a"].center()) == "A"
         assert hl["eco"] is not None
         assert w.hit_test(hl["eco"][2].center()) == "eco"
-        cx, cy, _R = w._geometry(w.width(), w.height())
-        assert w.hit_test(QPointF(cx, cy)) == "tier"
+        chip = w._tier_chip_rect(float(w.width()))
+        assert chip is not None
+        assert w.hit_test(chip.center()) == "tier"
+        assert w.hit_test(QPointF(*w._geometry(w.width(), w.height())[:2])) != "tier"   # the centre is spokes only
         assert w.hit_test(QPointF(w.width() - 2, w.height() - 2)) is None
+        cx = w.width() / 2.0
         assert w.hit_test(QPointF(cx, 2)) is None or w.hit_test(QPointF(cx, 2)) in ("C", "A", "eco")
 
     def test_empty_widget_has_no_hits(self):
@@ -444,15 +447,17 @@ class TestTierWording:
         from fillet.gui.main_window import FilletMainWindow
         win = FilletMainWindow()
         try:
-            texts = [a.text() for a in win._sel_menu.actions()]
-            assert any("well-suppor" in t and "evidence tiers 1" in t for t in texts), texts
-            assert not any("Authentic" in t for t in texts)
-            for key in ("authenticated", "well_supported", "Authenticated taxa", "well-supported"):
-                win._support_combo.setCurrentIndex(0)
+            texts = [a.text() for a in win._sel_menu.actions()] + [a.text() for a in win._sel_tier_menu.actions()]
+            assert any("evidence" in t and "tier" in t for t in texts), texts
+            assert not any("Authentic" in t or "well-suppor" in t.lower() for t in texts)
+            for key, want in (("t1", 1), ("t1_t2", 2), ("t1_t3", 3)):
+                win._set_evidence_filter(max_tier=6, min_reads=0)
                 assert win.apply_preset(key), key
-                assert win._support_combo.currentData() == "confident", key
+                assert win.evidence_filter()[0] == want, key
+            for old in ("authenticated", "well_supported", "well-supported"):
+                assert win.apply_preset(old) is False, old       # the old Well-supported preset no longer exists
             assert win.apply_preset("nonexistent") is False
-            assert win.apply_preset("flagged") and win._support_combo.currentData() == "flagged"
+            assert win.apply_preset("flagged") and win._support_key == "flagged"
         finally:
             win.close()
             win.deleteLater()

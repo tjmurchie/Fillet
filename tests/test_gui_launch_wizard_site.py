@@ -84,14 +84,14 @@ def make_window():
 def test_site_page_is_in_the_page_list_after_prepare_dbs():
     keys = [spec[1] for spec in PAGE_SPECS]
     assert keys.index("site") == keys.index("prepare_dbs") + 1
-    assert sorted(PAGE_ORDER) == list(range(14)) and KEY_TO_ID["site"] == 6
+    assert sorted(PAGE_ORDER) == list(range(15)) and KEY_TO_ID["site"] == 6
     assert dict((spec[1], spec[5]) for spec in PAGE_SPECS)["site"] == ("prepare-site",)
 
 
 @pytest.mark.parametrize("workflow, expected", [
     ("prepare-site", ["tutorial", "welcome", "mode", "site", "review", "launch"]),
     ("prepare-databases", ["tutorial", "welcome", "mode", "prepare_dbs", "review", "launch"]),
-    ("batch", ["tutorial", "welcome", "mode", "databases", "samples", "fossil", "plausibility", "key-decisions", "advanced",
+    ("batch", ["tutorial", "welcome", "mode", "databases", "samples", "map", "fossil", "plausibility", "key-decisions", "advanced",
                "compute", "review", "launch"]),
 ])
 def test_page_order_per_workflow(make_window, workflow, expected):

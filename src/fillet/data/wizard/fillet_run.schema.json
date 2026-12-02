@@ -306,6 +306,22 @@
               "description": "The ratio above the starting stack excess score at which the stacking severity reaches 1.",
               "type": "integer"
             },
+            "c6_t1_guard": {
+              "description": "Caps a tier 1 species at tier 2 when its only regional evidence is genus-level, or a same-family sister has 20 times its reads and longer fragments.",
+              "type": "boolean"
+            },
+            "c6_t1_guard_frag_diff_nt": {
+              "description": "Part of the tier 1 guard: how many nucleotides shorter the taxon's median fragment must be than the abundant sister's.",
+              "type": "integer"
+            },
+            "c6_t1_guard_r02": {
+              "description": "Part of the tier 1 guard: caps a tier 1 species whose regional or fossil record exists only at genus level (plausibility category genus_only_neutral).",
+              "type": "boolean"
+            },
+            "c6_t1_guard_sister_ratio": {
+              "description": "Part of the tier 1 guard: how many times more direct reads a same-family sister must have before the shorter-fragment test applies; 0 turns this part off.",
+              "type": "integer"
+            },
             "c6_t2_min_coverage": {
               "description": "Tier 2 tolerates one unmet line only if it is Coverage and the Coverage value is still at least this.",
               "type": "number"
@@ -1345,6 +1361,10 @@
           "description": "Remove NCBI taxonomy bucket nodes from output: 'X (in: Y)', 'uncultured X', 'environmental samples', 'unclassified sequences'. These are never informative target taxa.",
           "type": "boolean"
         },
+        "t1-guard": {
+          "description": "Switches the tier 1 guard off for one run; the same setting as the Tier 1 guard option on this page.",
+          "type": "boolean"
+        },
         "taxon-damage-weight": {
           "description": "Weight applied to the per-taxon damage-likelihood-ratio term during scoring (library default: 0.0 = disabled).",
           "type": "number"
@@ -1494,6 +1514,10 @@
           "description": "A table of fossil occurrences applied to every sample in the batch; matched taxa gain fossil support.",
           "type": "string"
         },
+        "gbif-basis": {
+          "description": "Which kinds of GBIF record count as evidence that a taxon lives near the site.",
+          "type": "string"
+        },
         "gbif-min-observations": {
           "description": "Observations a GBIF species needs inside the native or nearby window to be supported there, or to neutralise a far-fossil verdict (default 3); with fewer it falls back to the next qualifying wider tier or gets a neutral row. Single records of strays, escapes and zoo animals th...",
           "type": "integer"
@@ -1529,6 +1553,10 @@
         "per-sample-plausibility": {
           "description": "Builds an ecological plausibility table for each library that has latitude and longitude, and weights taxa by how likely they are at that place and time. It needs FlyGuide and a network connection when the run starts. The curated regional tables are the recommended route: they...",
           "type": "boolean"
+        },
+        "plausibility-region": {
+          "description": "A regions.json drawn on the wizard's Map step; its region replaces each sample's point plus radius as the GBIF search area.",
+          "type": "string"
         },
         "plausible-taxa": {
           "description": "Your own list of taxa that are plausible at the site; listed taxa and their descendants get full support.",
@@ -1770,6 +1798,10 @@
         },
         "flyguide-dir": {
           "description": "Where the FlyGuide tool is installed. It is looked for in the usual places when this is empty.",
+          "type": "string"
+        },
+        "gbif-basis": {
+          "description": "Which kinds of GBIF record count as evidence that a taxon lives near the site.",
           "type": "string"
         },
         "gbif-min-observations": {

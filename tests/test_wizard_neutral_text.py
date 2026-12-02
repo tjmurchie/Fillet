@@ -97,7 +97,7 @@ def _all_strings():
 def test_the_text_sources_exist_and_are_not_trivial():
     strings = _all_strings()
     assert len(strings) > 800
-    assert len(list(PAGES.glob("*.md"))) == 15
+    assert len(list(PAGES.glob("*.md"))) == 16
 
 
 @pytest.mark.parametrize("pattern,what", FORBIDDEN, ids=[w for _p, w in FORBIDDEN])

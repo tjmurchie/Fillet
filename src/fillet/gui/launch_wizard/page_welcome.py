@@ -161,8 +161,9 @@ class WelcomePage(WizardPageBase):
         fg_detail.setTextFormat(Qt.TextFormat.PlainText)
         fg_detail.setWordWrap(True)
         fg_detail.setProperty("role", "dim")
-        fg_detail.setToolTip(FLYGUIDE_TIP)
-        fg_name.setToolTip(FLYGUIDE_TIP)
+        from ..explainer_widgets import set_short_tip
+        set_short_tip(fg_detail, "flyguide")
+        set_short_tip(fg_name, "flyguide")
         grid.addWidget(fg_glyph, fg_row, 0)
         grid.addWidget(fg_name, fg_row, 1)
         grid.addWidget(fg_detail, fg_row, 2)

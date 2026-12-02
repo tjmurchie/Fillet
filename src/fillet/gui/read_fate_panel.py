@@ -171,11 +171,8 @@ class ReadFatePanel(QWidget):
 
         self._ledger_btn = QPushButton("Open Ledger…")
         self._ledger_btn.setFixedWidth(100)
-        self._ledger_btn.setToolTip(
-            "Per-read drill-down into this sample's read ledger: one line per read saying what "
-            "happened to it. Build one first with the --read-ledger option of the metagenome or batch "
-            "command, or with `fillet read-fate --rebuild-ledger` for a run that has already finished."
-        )
+        from .explainer_widgets import set_short_tip
+        set_short_tip(self._ledger_btn, "readfate_ledger")
         self._ledger_btn.clicked.connect(self._open_ledger)
         filter_row.addWidget(self._ledger_btn)
 

@@ -182,7 +182,7 @@ def test_every_catalogue_manual_topic_exists():
 def test_every_wizard_page_has_an_intro():
     window = (REPO_ROOT / "src" / "fillet" / "gui" / "launch_wizard" / "window.py").read_text(encoding="utf-8")
     keys = re.findall(r'^\s*\(\d+, "([a-z_-]+)"', window, flags=re.M)
-    assert len(keys) == 14
+    assert len(keys) == 15
     assert keys[0] == "tutorial"
     for key in keys:
         assert helpcore.page_markdown(key) is not None, key

@@ -38,7 +38,7 @@ def icon_border_px(size: int) -> int:
     """Outline width in pixels for an icon of *size* pixels: 1 up to 32 px, 2 from 48 px."""
     return 1 if int(size) <= 32 else 2
 
-SPLASH_MS = 1500
+SPLASH_MS = 4500            # how long the start-up picture stays up (GUI and wizard splash; the one place to change it)
 SPLASH_SCREEN_FRACTION = 0.38
 ENV_AUTOCLOSE = "FILLET_WIZARD_AUTOCLOSE_MS"
 ENV_NO_SPLASH = "FILLET_WIZARD_NO_SPLASH"

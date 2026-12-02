@@ -14,6 +14,27 @@ os.environ.setdefault(
 )
 
 
+def make_app_style(base):
+    """Application style proxy: fast tooltips, and drop-down lists that look like lists.
+
+    Fusion's default combo popup is the menu-like one (no scroll bar, only hover arrows), which hid every option
+    past the visible ones. Reporting ``SH_ComboBox_Popup`` as False gives a normal list popup that honours
+    ``maxVisibleItems`` and shows a vertical scroll bar when there are more items than fit."""
+    from qtpy.QtWidgets import QProxyStyle, QStyle
+
+    class _FastTooltipStyle(QProxyStyle):
+        def styleHint(self, hint, option=None, widget=None, returnData=None):
+            if hint == QStyle.SH_ToolTip_WakeUpDelay:
+                return 150
+            if hint == QStyle.SH_ToolTip_FallAsleepDelay:
+                return 0
+            if hint == QStyle.SH_ComboBox_Popup:
+                return 0
+            return super().styleHint(hint, option, widget, returnData)
+
+    return _FastTooltipStyle(base)
+
+
 def main(db_path: str | None = None) -> int:
     try:
         from qtpy.QtWidgets import QApplication
@@ -69,15 +90,7 @@ def main(db_path: str | None = None) -> int:
     # Shorten tooltip wake-up delay: Fusion's default is ~700 ms; wrap with a
     # proxy that returns 150 ms.  Must be set AFTER setStyle("Fusion") so the
     # proxy's base is the Fusion style, not the platform default.
-    class _FastTooltipStyle(QProxyStyle):
-        def styleHint(self, hint, option=None, widget=None, returnData=None):
-            if hint == QStyle.SH_ToolTip_WakeUpDelay:
-                return 150
-            if hint == QStyle.SH_ToolTip_FallAsleepDelay:
-                return 0
-            return super().styleHint(hint, option, widget, returnData)
-
-    app.setStyle(_FastTooltipStyle(app.style()))
+    app.setStyle(make_app_style(app.style()))
 
     # Apply saved theme + tree style before creating the window
     settings = QSettings("TackleBox", "Fillet")
@@ -108,29 +121,17 @@ def main(db_path: str | None = None) -> int:
     from qtpy.QtWidgets import QLabel as _QLabel
 
     # ── Screen selection ─────────────────────────────────────────────────────
-    # True multi-monitor (XRandR): app.screens() has one entry per physical
-    # monitor and app.primaryScreen() is authoritative.
-    # Xinerama / TwinView: Qt sees one giant virtual screen spanning all panels
-    # (e.g. 5760×1080 for 3×1920).  We detect this by aspect ratio (width >
-    # height × 2.5) and fall back to cursor-based centering so the splash lands
-    # on whichever panel the user is actually looking at.
-    _screens = app.screens()
-    _use_cursor_center = False
-    if len(_screens) > 1:
-        # XRandR: separate screen objects → trust primaryScreen()
-        _target_screen = app.primaryScreen() or _screens[0]
-    else:
-        _target_screen = _screens[0] if _screens else app.primaryScreen()
-        _scg = _target_screen.geometry() if _target_screen else None
-        if _scg and _scg.width() > _scg.height() * 2.5:
-            _use_cursor_center = True  # Xinerama virtual screen → cursor fallback
-
-    _sg = _target_screen.geometry() if _target_screen else None
-    _screen_h = _sg.height() if _sg else 900
-    _screen_w = _sg.width() if _sg else 1600
-    # 38% of the primary screen in logical pixels (geometry is already logical)
-    _max_h = max(200, int(_screen_h * 0.38))
-    _max_w = max(320, int(_screen_w * 0.38))
+    # Placement lives in placement.py on top of fillet.gui.monitors (the real monitors, read from the X server): the
+    # splash goes dead-centre on the PRIMARY monitor (FILLET_SPLASH_SCREEN=primary|cursor|largest), also for remote/VNC/
+    # X-forwarded displays and mixed-resolution multi-monitor set-ups.
+    from . import placement as _placement
+    # The REAL monitors come from fillet.gui.monitors (the X server's layout), not Qt's screen list: on a remote or
+    # Xinerama display Qt shows ONE wide screen (e.g. 5760x1080) whose centre lies in the unused gap between the panels.
+    # The box is 38% of the primary MONITOR rectangle, computed here once, before the splash is created, and never
+    # changed afterwards.
+    _box = _placement.splash_box()
+    _max_h = _box.height()
+    _max_w = _box.width()
 
     # ── Load / generate splash pixmap ────────────────────────────────────────
     splash_path = Path(__file__).parent / "resources" / "fillet_app_splash-vertical_simple-web.png.png"
@@ -177,27 +178,10 @@ def main(db_path: str | None = None) -> int:
     splash.setFixedSize(splash_pm.size())
 
     # Set position BEFORE show() so the WM never sees a default coordinate.
-    if _sg is not None:
-        if _use_cursor_center:
-            try:
-                from qtpy.QtGui import QCursor as _QCur
-                _cx = _QCur.pos().x()
-                _cy = _QCur.pos().y()
-            except Exception:
-                _cx = _sg.x() + _sg.width()  // 2
-                _cy = _sg.y() + _sg.height() // 2
-        else:
-            # Geometric center of primary screen
-            _cx = _sg.x() + _sg.width()  // 2
-            _cy = _sg.y() + _sg.height() // 2
-        _sx = _cx - splash_pm.width()  // 2
-        _sy = _cy - splash_pm.height() // 2
-        # clamp so splash doesn't straddle screen edges
-        _sx = max(_sg.x(), min(_sx, _sg.x() + _sg.width()  - splash_pm.width()))
-        _sy = max(_sg.y(), min(_sy, _sg.y() + _sg.height() - splash_pm.height()))
-        splash.move(_sx, _sy)
+    _placement.place_splash(splash)
 
     splash.show()
+    _placement.keep_splash_centred(splash)      # final size known now: re-centre, then again after the first event-loop pass
     app.processEvents()
 
     window = FilletMainWindow()
@@ -205,17 +189,28 @@ def main(db_path: str | None = None) -> int:
     def _finish_splash():
         splash.close()
         splash.deleteLater()
+
+    def _open_requested_db():
         if db_path and Path(db_path).exists():
             window.open_db(db_path)
         # Do NOT auto-reopen the last DB — let the user choose via File → Open
 
-    QTimer.singleShot(2800, _finish_splash)
+    QTimer.singleShot(min(2800, _placement.SPLASH_DISPLAY_MS), _open_requested_db)   # DB load timing unchanged
+    QTimer.singleShot(_placement.SPLASH_DISPLAY_MS, _finish_splash)
     window.show()
-    # Open terminal log window alongside main GUI (MEGAN-style dual-window)
+    # Open terminal log window alongside main GUI (MEGAN-style dual-window), placed deliberately: lower-left corner of
+    # the primary monitor, away from the splash centre (placed in its showEvent via placement.place_log_window)
     window.log_window.show()
     # Emit startup banner now that both windows are visible
     window._post_init_log(str(session_log_path))
-    return app.exec()
+    rc = app.exec()
+    # Deterministic teardown (see teardown.py): stop timers/threads/pools, close DBs, delete the windows and the splash
+    # while the QApplication still exists, so nothing is destroyed in arbitrary order at interpreter exit.
+    from . import teardown as _teardown
+    rc = _teardown.finish(app, [window, splash], rc, [_sigint_timer], settings)
+    del window, splash, _sigint_timer
+    app.processEvents()
+    return rc
 
 
 def _make_splash(logo_path=None, max_w: int = 720, max_h: int = 400) -> "QPixmap":

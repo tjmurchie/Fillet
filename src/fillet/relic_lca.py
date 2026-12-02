@@ -1169,6 +1169,9 @@ class TaxonSummary:
     coarse_cov_ge1: float = -1.0
     coarse_cov_ge3: float = -1.0
     coarse_ref_len: int = 0
+    # T1 guard (W210; display only; appended LAST): '' = the guard did not fire; otherwise the reason this species-rank row was
+    # capped from T1 to T2 (evidence_tier.apply_t1_guard). Reads, calls and every other output are unaffected.
+    tier_guard_reason: str = ""
 
 
 def clamp(x: float, lo: float = 0.0, hi: float = 1.0) -> float:
@@ -8138,7 +8141,7 @@ def summarize_assignments(
     if _tier_scheme(config) != "legacy":
         _annotate_tiers(_final_rows, config=config, negative_samples=negative_samples,
                         sample_udg_treatment=sample_udg_treatment,
-                        regional_provided=bool(regional_taxa))
+                        regional_provided=bool(regional_taxa), taxonomy=taxonomy)
     return _final_rows
 
 

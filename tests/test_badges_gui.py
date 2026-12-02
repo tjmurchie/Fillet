@@ -91,26 +91,39 @@ class TestStripItem:
 
 # ---------------------------------------------------------------------------------------------- placement
 class TestNoOverlap:
-    def test_strip_sits_right_of_the_rim_with_a_gap(self):
+    def test_strip_is_centred_on_the_node_and_badges_sit_on_the_rim(self):
+        """the strip item's origin is the node centre; the tier symbol is anchored on the rim at the upper right."""
+        import math
         v = _view()
+        v.set_badge_detail("all")
         for tid in ("10", "11", "12"):
             it = v._node_items[tid]
             s = it._strip
-            assert s.pos().x() == pytest.approx(it._radius)               # starts at the rim ...
-            assert s.boundingRect().left() == 0.0
-            assert s.shape().boundingRect().left() >= bd.RIM_GAP - 1e-6    # ... plus a screen-pixel gap
+            assert s.pos().x() == 0.0 and s.pos().y() == 0.0
+            cs = s.centres()
+            tier = [(b, cx, cy) for b, cx, cy in cs if b.family == "tier"][0]
+            ang = math.degrees(math.atan2(tier[2], tier[1]))
+            assert ang == pytest.approx(bd.SLOT_ANGLES["tier"])                 # upper right (screen angle -45)
+            d = math.hypot(tier[1], tier[2])
+            assert d == pytest.approx(bd.rim_distance(s.rim_px(), 12.0, s._n_total()))
+            assert d >= s.rim_px() - 1e-6                                       # never inside the rim
 
-    def test_collapsed_node_strip_starts_after_the_collapse_triangle(self):
+    def test_collapsed_node_badges_do_not_cover_the_collapse_triangle(self):
+        """the triangle sits on the east (left-to-right) or south side; badges use the diagonals."""
+        import math
         d = _fixture_tree()
         v = _view(d)
         node = v._node_items["33208"].layout_node
         node.collapsed = True
         v._relayout()
         it = v._node_items["33208"]
-        assert it._strip.pos().x() >= it._radius + 10.0
+        for b, cx, cy in it._strip.centres():
+            assert abs(math.degrees(math.atan2(cy, cx))) % 90.0 == pytest.approx(45.0)
 
-    def test_no_badge_pixels_inside_the_node_disc(self):
-        """Caveat amber exists nowhere else: every amber pixel lies right of the node rim at several zooms."""
+    def test_no_badge_pixels_near_the_node_centre(self):
+        """Caveat amber exists nowhere else: at several zooms the caveat badge (upper left of the node) is rendered, and
+        no amber pixel lies at the node centre."""
+        import math
         for z in (0.6, 1.0, 2.0):
             v = _view()
             v.set_badge_detail("all")
@@ -120,10 +133,14 @@ class TestNoOverlap:
             QApplication.processEvents()
             it = v._node_items["12"]
             c = v.mapFromScene(it.scenePos())
+            R = it._radius * z + 16
             img = v.viewport().grab().toImage()
-            xs = [x for y in range(img.height()) for x in range(img.width()) if _is_amber(img.pixelColor(x, y))]
-            assert xs, f"no caveat badge pixels at zoom {z}"
-            assert min(xs) >= c.x() + it._radius * z - 1, (z, min(xs), c.x())
+            pts = [(x, y) for y in range(max(0, int(c.y() - R)), min(img.height(), int(c.y() + R)))
+                   for x in range(max(0, int(c.x() - R)), min(img.width(), int(c.x() + R)))
+                   if _is_amber(img.pixelColor(x, y))]
+            assert pts, f"no caveat badge pixels at zoom {z}"
+            assert all(math.hypot(x - c.x(), y - c.y()) > 0.25 * it._radius * z for x, y in pts), z
+            assert sum(x for x, _ in pts) / len(pts) < c.x() and sum(y for _, y in pts) / len(pts) < c.y()   # upper left
 
 
 def _is_amber(c: QColor) -> bool:
@@ -135,8 +152,10 @@ def _amber_bbox(v, it):
     """bbox (w, h) in view pixels of the amber badge pixels on the row of node ``it`` (other nodes carry amber too)."""
     img = v.viewport().grab().toImage()
     c = v.mapFromScene(it.scenePos())
-    pts = [(x, y) for y in range(max(0, c.y() - 9), min(img.height(), c.y() + 10)) for x in range(img.width())
-           if x > c.x() and _is_amber(img.pixelColor(x, y))]
+    R = int(it._radius * v.transform().m11() + 14)
+    pts = [(x, y) for y in range(max(0, c.y() - R), min(img.height(), c.y() + R + 1))
+           for x in range(max(0, c.x() - R), min(img.width(), c.x() + R + 1))
+           if _is_amber(img.pixelColor(x, y))]
     xs, ys = [p[0] for p in pts], [p[1] for p in pts]
     return (max(xs) - min(xs) + 1, max(ys) - min(ys) + 1) if pts else (0, 0)
 
@@ -263,15 +282,31 @@ class TestLevelOfDetail:
         v.set_badge_families(set())
         assert _strip(v, "10").shown() == []
 
-    def test_label_steps_aside_for_the_strip(self):
-        """the 'right of node' label position is shifted by the strip width (labels never sit under badges)."""
+    def test_label_steps_aside_for_the_badges(self):
+        """labels / hints measure how far the node's badges reach around the rim (never sit under a badge)."""
         v = _view()
-        assert v._strip_px_for(v._node_items["11"].layout_node, "") > v._strip_px_for(v._node_items["1"].layout_node, "") > 0
+        v.resetTransform()
+        v._relayout()                                                   # labels are laid out for the current zoom
+        QApplication.processEvents()
+        n = v._node_items["11"]
+        ext = v._badge_extents_for(n.layout_node, "", n._radius)
+        assert len(ext["rects"]) == 2                                   # tier + flagged context
+        assert ext["top"] > 0 and ext["right"] > 0 and ext["bottom"] > 0 and ext["left"] > 0
+        assert v._badge_extents_for(n.layout_node, "rejected", n._radius)["rects"].__len__() == 3
+        # a label is not drawn over any badge rectangle of its own node
+        lbl = n._label_item
+        if lbl is not None:
+            from qtpy.QtCore import QRectF
+            from qtpy.QtGui import QFontMetrics
+            fm = QFontMetrics(v._label_font)       # the layout reserves text width + 6 by text height (not the item padding)
+            lr = QRectF(lbl.pos().x(), lbl.pos().y(), fm.horizontalAdvance(lbl.toPlainText()) + 6, fm.height())
+            for l, t, r, b in ext["rects"]:
+                assert not lr.intersects(QRectF(l + 1, t + 1, r - l - 2, b - t - 2))
 
 
 # ---------------------------------------------------------------------------------------------- click / hover
 class TestInteraction:
-    def test_strip_owner_found_from_a_view_position_on_the_strip(self):
+    def test_strip_owner_found_from_a_view_position_on_a_badge(self):
         v = _view()
         v.set_badge_detail("all")
         it = v._node_items["11"]
@@ -279,8 +314,18 @@ class TestInteraction:
         QApplication.processEvents()
         c = v.mapFromScene(it.scenePos())
         from qtpy.QtCore import QPoint
-        pt = QPoint(int(c.x() + it._radius * v.transform().m11() + bd.RIM_GAP + 6), int(c.y()))
-        assert v._strip_owner_at(pt) is it
+        for b, cx, cy in it._strip.centres():            # every badge, wherever it sits on the rim, finds its node
+            pt = QPoint(int(round(c.x() + cx)), int(round(c.y() + cy)))
+            assert v._strip_owner_at(pt) is it, b.key
+
+    def test_badge_shape_hit_test_is_per_badge_circles(self):
+        v = _view()
+        v.set_badge_detail("all")
+        s = v._node_items["11"]._strip
+        from qtpy.QtCore import QPointF
+        (b0, x0, y0), (b1, x1, y1) = s.centres()
+        assert s.shape().contains(QPointF(x0, y0)) and s.shape().contains(QPointF(x1, y1))
+        assert not s.shape().contains(QPointF(0.0, 0.0))                 # the node centre is not a badge hit
 
     def test_tooltip_is_a_caption_card_with_one_row_per_non_tier_badge(self):
         v = _view()
@@ -408,11 +453,11 @@ class TestLegendFollowsTheFile:
         panel.set_color_mode("damage")
         panel.set_badge_counts(v.badge_state_counts())
         present = {f"badge:{f}/{s}" for (f, s) in v.badge_state_counts()}
-        assert set(panel._img_names) == present
+        assert {n for n in panel._img_names if n.startswith("badge:")} == present
         txt = panel._text.toPlainText()
         assert "Fossil / palaeo" not in txt and "Contaminant" not in txt          # absent in this file
         panel.set_show_all_entries(True)
-        assert len(panel._img_names) == sum(len(bd.STATES[f]) for f in bd.FAMILIES)
+        assert len([n for n in panel._img_names if n.startswith("badge:")]) == sum(len(bd.STATES[f]) for f in bd.FAMILIES)
 
     def test_main_window_feeds_legend_counts_after_review_mark_change(self, win):
         win._tree_data = _fixture_tree()

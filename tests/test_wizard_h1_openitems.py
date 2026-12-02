@@ -277,7 +277,7 @@ def test_resolve_built_kraken_takes_only_the_expected_folder(tmp_path):
         d = parent / name
         d.mkdir(parents=True)
         (d / "fillet_manifest.json").write_text("{}")
-    os.utime(parent / "old_NT2026-01-01" / "fillet_manifest.json", (_epoch("2026-12-01"), _epoch("2026-12-01")))   # the newest by mtime
+    os.utime(parent / "old_NT2026-01-01" / "fillet_manifest.json", (_epoch("2099-01-01"), _epoch("2099-01-01")))   # the newest by mtime
     assert completion.resolve_built("kraken", str(parent)).endswith("old_NT2026-01-01")                       # no name: the newest child
     assert completion.resolve_built("kraken", str(parent), "new_NT2026-07-20").endswith("new_NT2026-07-20")
     assert completion.resolve_built("kraken", str(parent), "missing_NT") == ""

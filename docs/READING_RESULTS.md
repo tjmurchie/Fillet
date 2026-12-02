@@ -44,6 +44,11 @@ never gives T1.
 - In the simulated benchmark, T1 held about a third of the taxa and half of the direct reads, with one false positive in 361
   T1 taxa (a sister-species call). Lower tiers are not false-positive-free either.
 - The thresholds were calibrated on simulated libraries and are provisional until validated on real data.
+- The T1 guard (on by default) caps a species-level T1 at T2 ("capped at T2: ...") when the regional table has only genus-level
+  evidence for it, or when a much more abundant same-family sister (20 times the reads) has clearly longer fragments (7 nt or more),
+  the signature of a rare relative standing in for an abundant one. It changes the tier only, never the reads. It was chosen after the
+  fact on the simulated benchmark; the benchmark numbers above are without it. Turn it off with `c6_t1_guard = false` or on the
+  wizard's Advanced page.
 
 Files made by older versions keep the scheme they were made with (`c5` or `legacy`); the GUI quotes each file's own scheme.
 Benchmark precision tables and the older schemes are in the manual (section 9.3 and its appendices).
@@ -51,10 +56,10 @@ Benchmark precision tables and the older schemes are in the manual (section 9.3 
 A separate three-level `confidence_tier` (HIGH, MEDIUM, LOW) summarises the raw read evidence (read count, stacking,
 window breadth). It is independent of T1 to T6.
 
-## 3. Badges beside each node
+## 3. Badges around each node
 
-The tree draws a short badge strip beside each node, never on top of it, at a fixed screen size. There are four families,
-in this order:
+The tree draws small badges around the rim of each node, never over its centre, at a fixed screen size. There are four
+families, placed clockwise from the upper right (tier, review, context, caveat):
 
 | Family | Badge | Meaning |
 |---|---|---|

@@ -48,7 +48,7 @@ def _legacy_tier_text() -> List[str]:
     d = TIER_DEFAULTS
     return [
         "Fillet also keeps an older, coarser summary of the evidence for each taxon, the {{evidence_tier|evidence tier}} "
-        "(T0 to T5, shown as a small T-number in the middle of the chart, with 'n/7' beside it). It counts up to seven "
+        "(T0 to T5, shown as a small T-number chip in the upper right corner of the chart, with 'n/7' under it). It counts up to seven "
         "yes/no evidence lines:",
         f"1. A damage proxy: the taxon's average read-level damage score is at least {d['damage_tier2']:g}.",
         f"2. Breadth: reads cover at least {d['min_breadth'] * 100:g}% of the taxon's best reference genome.",
@@ -96,7 +96,7 @@ def _c5_tier_text(thresholds: Optional[dict] = None) -> List[str]:
     d0 = TIER_DEFAULTS
     return [
         "Fillet also keeps a simpler summary of the evidence for each taxon, the {{evidence_tier|evidence tier}} "
-        "(T0 to T5, shown as a small T-number in the middle of the chart, with 'n/N' beside it: n evidence lines met out of "
+        "(T0 to T5, shown as a small T-number chip in the upper right corner of the chart, with 'n/N' under it: n evidence lines met out of "
         "the N lines that could be assessed for this taxon). The tier is for display and for choosing which taxa get plots; "
         "it never changes which reads or taxa are called. It was calibrated on simulated benchmark data, so treat it as "
         "provisional until it has been checked on real data with blank controls, UDG-treated libraries and sediment.",
@@ -148,7 +148,7 @@ def _c6_tier_text(thresholds: Optional[dict] = None) -> List[str]:
     d0 = TIER_DEFAULTS
     return [
         "Fillet also keeps a simpler summary of the evidence for each taxon, the {{evidence_tier|evidence tier}} "
-        "(T1 to T6, shown as a small T-number in the middle of the chart under a shape: gold hexagon for T1, pentagon T2, "
+        "(T1 to T6, shown as a small T-number chip in the upper right corner of the chart beside a shape: gold hexagon for T1, pentagon T2, "
         "square T3, diamond T4, triangle T5 and a red X for T6, with 'n/N' beside it: n evidence lines met out of "
         "the N lines that could be assessed for this taxon). T1 is the strongest overall support (every assessable line met, including the taxon's own damage where it can be judged) and T6 "
         "means flagged. The tier is for display and for choosing which taxa get plots; it never changes which reads or taxa "
@@ -331,7 +331,7 @@ def _chart() -> List[Block]:
          "of living species from {{gbif|GBIF}}, plus fossil and palaeo records) supports this taxon in the sampled place and "
          "period. It is context: it never changes C or A. 'Not checked' and 'no record' are not evidence against the taxon."),
         ("spoke", "tier",
-         "The small T-number in the middle of the chart is the evidence tier: a separate yes/no tally of the evidence lines "
+         "The small T-number chip in the upper right corner of the chart is the evidence tier: a separate yes/no tally of the evidence lines "
          "(one per spoke plus ecological plausibility), explained in Part 3."),
     ]
 

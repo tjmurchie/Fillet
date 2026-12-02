@@ -21,10 +21,14 @@ from qtpy.QtGui import QBrush, QColor
 from qtpy.QtWidgets import (QApplication, QComboBox, QFileDialog, QHBoxLayout, QLineEdit, QMenu, QStyledItemDelegate,
                             QTableView, QToolButton, QWidget)
 
-from fillet.wizard import metahelp, sheetedit, sheetops
+from fillet.wizard import columninfo, metahelp, sheetedit, sheetops
 from fillet.wizard.emit import Sheet
 
 from ..style import GLYPH_ERROR, GLYPH_OK, GLYPH_WARNING, style_table
+from .help_header import ROLE_CUE, ROLE_HELP
+
+#: sheet-column numbers from here up are "ghost" catalogue columns: not in the sheet until something is typed in them
+GHOST_BASE = 1_000_000
 
 def _rv(enum_value: Any) -> int:
     """Integer value of a Qt enum member (PyQt6 enums are not ints)."""
@@ -96,6 +100,9 @@ class SheetModel(QAbstractTableModel):
         self._set = "All"
         self._visible: List[int] = []
         self.mark_plausibility = False           # header text carries a diamond on columns the plausibility step reads
+        self.catalogue = False                   # also show catalogue columns that are not in the sheet yet (ghost columns)
+        self._ghosts: List[str] = []
+        self.header_help = True                  # answer the header help/cue roles
         if fresh:
             self._set_baseline()
         self._rebuild_visible()
@@ -150,10 +157,12 @@ class SheetModel(QAbstractTableModel):
 
     # ------------------------------------------------------------------ peers
 
-    def make_peer(self, column_set: str = "All", parent: Optional[QWidget] = None) -> "SheetModel":
-        """A second model over the same sheet (own column set; edits, undo and problems are shared)."""
+    def make_peer(self, column_set: str = "All", parent: Optional[QWidget] = None, *, catalogue: bool = False) -> "SheetModel":
+        """A second model over the same sheet (own column set; edits, undo and problems are shared). With *catalogue* it
+        also lists the catalogue columns the sheet does not have yet as ghost columns (added on first use)."""
         peer = SheetModel(parent=parent, _core=self._core)
         peer._set = column_set
+        peer.catalogue = catalogue
         peer._rebuild_visible()
         return peer
 
@@ -261,6 +270,32 @@ class SheetModel(QAbstractTableModel):
 
     def _rebuild_visible(self) -> None:
         self._visible = sheetops.visible_columns(self._sheet, self._set)
+        self._ghosts = []
+        if self.catalogue and self._set == "All":
+            have = {sheetops.canonical(c) for c in self._sheet.columns}
+            self._ghosts = [n for n in columninfo.catalogue_columns() if n not in have]
+            self._visible = self._visible + [GHOST_BASE + k for k in range(len(self._ghosts))]
+
+    def is_ghost_column(self, col: int) -> bool:
+        return 0 <= col < len(self._visible) and self._visible[col] >= GHOST_BASE
+
+    def ghost_names(self) -> List[str]:
+        return list(self._ghosts)
+
+    def _name_of(self, sheet_col: int) -> str:
+        return self._ghosts[sheet_col - GHOST_BASE] if sheet_col >= GHOST_BASE else self._sheet.columns[sheet_col]
+
+    def _materialise(self, sheet_col: int) -> int:
+        """Real sheet column for *sheet_col*; a ghost column is added to the sheet now (first use)."""
+        if sheet_col < GHOST_BASE:
+            return sheet_col
+        return self.add_column(self._ghosts[sheet_col - GHOST_BASE])
+
+    def _resolve(self, sheet_cols: Sequence[int]) -> List[int]:
+        """Real sheet columns for a list that may hold ghosts. Names are read first because adding a column renumbers
+        the ghosts; real columns keep their numbers (a new column goes to the end)."""
+        named = [(c, self._ghosts[c - GHOST_BASE] if c >= GHOST_BASE else None) for c in sheet_cols]
+        return [c if name is None else self.add_column(name) for c, name in named]
 
     def refresh_columns(self) -> None:
         """Re-read the sheet's columns (after a column was added) keeping the column set."""
@@ -272,7 +307,7 @@ class SheetModel(QAbstractTableModel):
         return list(self._visible)
 
     def column_name(self, col: int) -> str:
-        return self._sheet.columns[self._visible[col]]
+        return self._name_of(self._visible[col])
 
     def sheet_column(self, col: int) -> int:
         return self._visible[col]
@@ -295,6 +330,8 @@ class SheetModel(QAbstractTableModel):
         return 0 if parent.isValid() else len(self._visible)
 
     def _text(self, row: int, sheet_col: int) -> str:
+        if sheet_col >= GHOST_BASE:
+            return ""
         values = self._sheet.rows[row]
         return values[sheet_col] if sheet_col < len(values) else ""
 
@@ -305,7 +342,8 @@ class SheetModel(QAbstractTableModel):
         row, col = index.row(), index.column()
         sheet_col = self._visible[col]
         text = self._text(row, sheet_col)
-        kind = sheetops.column_kind(self._sheet.columns[sheet_col])
+        cname = self._name_of(sheet_col)
+        kind = sheetops.column_kind(cname)
         if role == R_DISPLAY:
             if kind == "bool":
                 return ""
@@ -316,7 +354,7 @@ class SheetModel(QAbstractTableModel):
         if role == R_EDIT or role == ROLE_RAW:
             return text
         if role == R_CHECK and kind == "bool":
-            checked = _is_checked(text, sheetops.canonical(self._sheet.columns[sheet_col]))
+            checked = _is_checked(text, sheetops.canonical(cname))
             return Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked
         if role == R_TOOLTIP:
             issue = self._issue_at(row, sheet_col)
@@ -335,7 +373,7 @@ class SheetModel(QAbstractTableModel):
         if role == ROLE_COLUMN_KIND:
             return kind
         if role == ROLE_CHOICES:
-            return list(sheetops.column_choices(sheetops.canonical(self._sheet.columns[sheet_col])))
+            return list(sheetops.column_choices(sheetops.canonical(cname)))
         return None
 
     def setData(self, index: QModelIndex, value: Any, role: Any = R_EDIT) -> bool:  # noqa: N802
@@ -349,6 +387,10 @@ class SheetModel(QAbstractTableModel):
             new = "" if value is None else str(value)
         else:
             return False
+        if sheet_col >= GHOST_BASE:
+            if not new.strip():
+                return True                         # typing nothing in a ghost column does not add it
+            sheet_col = self._materialise(sheet_col)
         self._undo.push(self._sheet)
         if sheetops.set_cell(self._sheet, row, sheet_col, new):
             self.dataChanged.emit(index, index)
@@ -365,16 +407,36 @@ class SheetModel(QAbstractTableModel):
             return base | Qt.ItemFlag.ItemIsUserCheckable
         return base | Qt.ItemFlag.ItemIsEditable
 
+    def column_cue(self, section: int) -> str:
+        """Header cue of a visible column: essential / feature / ghost / '' (see :mod:`help_header`)."""
+        if not (0 <= section < len(self._visible)):
+            return ""
+        name = self._name_of(self._visible[section])
+        if self._visible[section] >= GHOST_BASE:
+            return "ghost"
+        if columninfo.is_essential(name):
+            return "essential"
+        if columninfo.is_feature_enabling(name):
+            return "feature"
+        return ""
+
     def headerData(self, section: int, orientation: Any, role: Any = R_DISPLAY) -> Any:  # noqa: N802
         role = _rv(role)
         if orientation == Qt.Orientation.Horizontal:
             if section >= len(self._visible):
                 return None
-            name = self._sheet.columns[self._visible[section]]
+            name = self._name_of(self._visible[section])
+            ghost = self._visible[section] >= GHOST_BASE
             if role == R_DISPLAY:
                 return metahelp.mark(name) if self.mark_plausibility else name
             if role == R_TOOLTIP:
-                return metahelp.tooltip_text(name)
+                extra = ("\nEssential: needed for the run." if columninfo.is_essential(name) else
+                         "\nEnables: %s" % columninfo.enables_text(name) if columninfo.is_feature_enabling(name) else "")
+                return metahelp.tooltip_text(name) + extra + ("\nNot in your sheet yet: it is added when you type a value here." if ghost else "")
+            if role == ROLE_HELP and self.header_help:
+                return columninfo.help_markdown(name)
+            if role == ROLE_CUE and self.header_help:
+                return self.column_cue(section)
             return None
         if role == R_DISPLAY:
             issue = self._row_issues.get(section)
@@ -396,6 +458,8 @@ class SheetModel(QAbstractTableModel):
 
     def _issue_at(self, row: int, sheet_col: int) -> Optional[Tuple[str, List[str]]]:
         """Problem of a cell: the validator's and the immediate checks' texts together (errors win), else the row's problem for the library cell."""
+        if sheet_col >= GHOST_BASE:
+            return None
         checked = self._cell_issues.get((row, sheet_col))
         local = self._local.get((row, sheet_col))
         if checked is None and local is None:
@@ -469,6 +533,13 @@ class SheetModel(QAbstractTableModel):
     def fill_column(self, sheet_col: int, value: str, rows: Optional[Sequence[int]] = None) -> int:
         return int(self._mutate(lambda s: sheetops.fill_column(s, sheet_col, value, rows), structural=False) or 0)
 
+    def set_coordinates(self, assignments: Dict[int, Optional[Tuple[float, float]]]) -> int:
+        """Write ``{sheet row: (lat, lon)}`` into the latitude/longitude cells as one undoable edit (``None`` empties the
+        row's pair). The columns are added when the sheet has none. Returns the number of cells changed."""
+        from fillet.wizard import mapmodel
+        structural = not mapmodel.sheet_has_coordinate_columns(self._sheet)
+        return int(self._mutate(lambda s: mapmodel.set_coordinates(s, assignments), structural=structural) or 0)
+
     def add_column(self, name: str) -> int:
         found: List[int] = []
 
@@ -486,7 +557,7 @@ class SheetModel(QAbstractTableModel):
     # ------------------------------------------------------------------ spreadsheet editing (visible-column coordinates)
 
     def _cols(self, vcols: Sequence[int]) -> List[int]:
-        return [self._visible[c] for c in sorted({c for c in vcols if 0 <= c < len(self._visible)})]
+        return self._resolve([self._visible[c] for c in sorted({c for c in vcols if 0 <= c < len(self._visible)})])
 
     def can_undo(self) -> bool:
         return self._undo.can_undo()
@@ -554,6 +625,9 @@ class SheetModel(QAbstractTableModel):
         cols = [self._visible[c] for c in range(max(0, vcol), len(self._visible))]
         if self._set != "All":                      # a focused column set does not grow: extra columns are left out
             grid = [list(line[:len(cols)]) for line in grid]
+        if any(c >= GHOST_BASE for c in cols):      # only ghost columns the pasted block reaches are added to the sheet
+            width = max(len(line) for line in grid)
+            cols = self._resolve(cols[:width]) if width <= len(cols) else self._resolve(cols)
         outcome: List[Any] = []
 
         def run(sheet: Sheet) -> int:
@@ -582,6 +656,8 @@ class SheetModel(QAbstractTableModel):
         left = None
         if len(cols) == 1 and cols[0] in self._visible and self._visible.index(cols[0]) > 0:
             left = self._visible[self._visible.index(cols[0]) - 1]
+            if left >= GHOST_BASE:
+                left = None
         return int(self._mutate(lambda s: sheetedit.fill_right(s, rows, cols, left), structural=False) or 0)
 
     def fill_series(self, rows: Sequence[int], vcols: Sequence[int]) -> int:
@@ -594,6 +670,8 @@ class SheetModel(QAbstractTableModel):
     def insert_column(self, vat: int, name: Optional[str] = None) -> int:
         """Insert an empty column before visible column *vat* (at the end when out of range); the column set shows it."""
         at = self._visible[vat] if 0 <= vat < len(self._visible) else len(self._sheet.columns)
+        if at >= GHOST_BASE:
+            at = len(self._sheet.columns)
         made: List[int] = []
 
         def run(sheet: Sheet) -> bool:
@@ -611,17 +689,22 @@ class SheetModel(QAbstractTableModel):
         if not (0 <= vcol < len(self._visible)):
             return False
         col = self._visible[vcol]
+        if col >= GHOST_BASE:
+            return False
         return bool(self._mutate(lambda s: sheetedit.rename_column(s, col, name)))
 
     def sort_by(self, vcol: int, descending: bool = False) -> bool:
         if not (0 <= vcol < len(self._visible)):
             return False
         col = self._visible[vcol]
+        if col >= GHOST_BASE:
+            return False
         return bool(self._mutate(lambda s: sheetedit.sort_rows(s, col, descending)))
 
     def find(self, query: str, *, case: bool = False, whole: bool = False, regex: bool = False) -> List[Tuple[int, int]]:
         """Matching cells as (row, visible column), in reading order (hidden columns are not searched)."""
-        hits = sheetedit.find_cells(self._sheet, query, case=case, whole=whole, regex=regex, cols=self._visible)
+        hits = sheetedit.find_cells(self._sheet, query, case=case, whole=whole, regex=regex,
+                                 cols=[c for c in self._visible if c < GHOST_BASE])
         out = []
         for r, c in hits:
             vis = self.visible_index_of(c)
@@ -632,7 +715,8 @@ class SheetModel(QAbstractTableModel):
     def replace(self, query: str, replacement: str, cells: Optional[Sequence[Tuple[int, int]]] = None, *,
                 case: bool = False, whole: bool = False, regex: bool = False) -> int:
         """Replace in the given (row, visible column) cells, or in every matching cell when *cells* is None."""
-        sheet_cells = None if cells is None else [(r, self._visible[v]) for r, v in cells if 0 <= v < len(self._visible)]
+        sheet_cells = None if cells is None else [(r, self._visible[v]) for r, v in cells
+                                                  if 0 <= v < len(self._visible) and self._visible[v] < GHOST_BASE]
         if sheet_cells is None:
             sheet_cells = [(r, self._visible[v]) for r, v in self.find(query, case=case, whole=whole, regex=regex)]
         return int(self._mutate(lambda s: sheetedit.replace_cells(s, query, replacement, case=case, whole=whole,
@@ -962,8 +1046,10 @@ def make_table_view(model: SheetModel, parent: Optional[QWidget] = None) -> QTab
     view.setAlternatingRowColors(True)
     view.setWordWrap(False)
     view.setTextElideMode(Qt.TextElideMode.ElideMiddle)
-    style_table(view, min_section=60)
+    style_table(view, min_section=60, help_header=True)
     view.horizontalHeader().setStretchLastSection(False)
     view.horizontalHeader().setDefaultSectionSize(150)
     view.setAccessibleName("Batch sheet table")
+    from ..style import auto_fit_columns
+    auto_fit_columns(view)
     return view

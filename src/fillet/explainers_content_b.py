@@ -43,6 +43,11 @@ register(Explainer(
         "- Sqrt (square root): balanced for typical ancient-DNA data.",
         "- Linear: emphasises the dominant taxa.",
         "- Log: evens out very large differences, so small taxa stay visible next to huge ones.",
+        "## Node size key in the Legend",
+        "The Legend has a Node size key: it shows four or five example nodes with their read counts at the real on-screen size, a Size "
+        "slider (25 to 300 percent, 100 percent is the standard size) and a Scaling selector (Linear / Square root / Log). The Scaling "
+        "selector and the Display panel's Node scale combo are the same setting. The defaults (100 percent, Square root) reproduce the "
+        "previous node sizes exactly.",
     ),
     related=("tree.node", "details.reads", "display.labels"),
     source=(f"{_MAIN}:5234-5278",),
@@ -93,21 +98,22 @@ register(Explainer(
            "Neither one is an authenticity verdict."),
     learn_more=(
         "## Presets menu",
-        "- Well-supported: at least 10 reads, mean damage at least 0.05, and Min. support set to Confident. It filters on those numbers, "
-        "not on the evidence tier.",
+        "- The tier presets follow the six evidence tiers: T1 very high confidence, T2 high confidence, T3 supported, T4 tentative, T5 weak support, T6 flagged (Blank-associated). "
+        "They are named with the tier symbols: T1 only; T1 to T2; T1 to T3; T1 to T3 with at least 10 reads; any tier with at least 10 reads; any tier with at least 100 reads. "
+        "They set the minimum evidence tier and the minimum number of direct reads of the {{#toolbar.evidence_filter|Evidence filter}} and clear the other filters. A taxon you marked T6 yourself counts as T6. They are filters on view, not authenticity verdicts.",
         "- Damaged only: mean damage at least 0.10, with the other filters cleared.",
         "- Flagged only: shows taxa that carry a quality flag.",
         "- Reset all filters: back to showing everything at family level.",
         "## Select menu",
-        "- Select well-supported (evidence tiers 1 and 2): highlights taxa whose evidence tier is 1 or 2. See {{#tier.evidence|Evidence tier}}. "
+        "- Select by evidence tier: the same six entries as the tier presets, but they highlight the matching taxa (using each taxon's effective tier) instead of hiding the others. See {{#tier.evidence|Evidence tier}}. "
         "It is a tally, not an authenticity verdict.",
         "- Select top N by reads, by rank, by read or posterior threshold, damaged taxa, or the subtree of a taxon; you can save a selection "
         "under a name and load it later.",
         "Selected taxa can be exported or extracted; see the right-click menu of a node.",
-        "See also {{#toolbar.min_support|Min. support}}, which presets set for you.",
+        "See also {{#toolbar.evidence_filter|Evidence filter}}, which presets set for you.",
     ),
-    limits="The preset numbers (10 reads, 0.05, 0.10) are conventional starting points chosen by hand, not calibrated on a benchmark (and the damage figure was set when the damage score scale was about four times lower); they filter on numbers and say nothing about authenticity by themselves.",
-    related=("toolbar.min_support", "tier.evidence", "review.marks"),
+    limits="The preset read counts (10, 100) and the damage figure (0.10) are conventional starting points chosen by hand, not calibrated on a benchmark; they filter on numbers and say nothing about authenticity by themselves.",
+    related=("toolbar.evidence_filter", "tier.evidence", "review.marks"),
     source=(f"{_MAIN}:7044-7055", f"{_MAIN}:9618-9655", f"{_MAIN}:6577-6585", f"{_MAIN}:9950-9961"),
 ))
 
@@ -118,11 +124,12 @@ register(Explainer(
     short=("Right-click a node and choose Mark as to tag it: reviewed, uncertain, rejected or contaminant. The tag is a note to yourself, "
            "drawn as a small badge on the tree and shown in the table. It does not change the classification or the evidence tier."),
     learn_more=(
-        "- The mark is drawn as a small rounded tag in the badge strip beside the node: a green check, a grey question mark, a red "
+        "- The mark is drawn as a small rounded tag on the lower right rim of the node: a green check, a grey question mark, a red "
         "cross, or a violet open C. See {{#tree.badges|Node badges}}; the Legend lists them with the number of marks in the open file.",
         "- Marks are remembered on this computer for this file, and are included when you save a Fillet project file, so you can reopen "
         "the file later with your marks.",
         "- To remove one, right-click the node and choose Clear mark.",
+        "- To change the tier itself, use Mark as T6 (user contaminant) in the same menu; see {{#tier.user_t6|Mark as T6}}.",
         "- A contaminant mark in the viewer does not feed back into the classifier. A contaminants file given when a run is made is a "
         "separate thing: it flags the listed taxa in all outputs, and they receive the flagged tier (tier 6).",
         "See {{review_mark|Review mark}}.",
@@ -130,6 +137,28 @@ register(Explainer(
     limits="Marks live in your local settings and the project file, not inside the results file itself, so they do not travel with it alone.",
     related=("tree.badges", "selection.presets", "tier.evidence"),
     source=(f"{_TREE}:1362-1373", f"{_TREE}:2792-2815", f"{_MAIN}:9659-9680", f"{_MAIN}:9058-9088"),
+))
+
+register(Explainer(
+    id="tier.user_t6", area="selection", level="medium",
+    title="Mark a taxon as T6 (user contaminant)",
+    tooltip="Your own, reversible T6 for a taxon you judge to be contamination; the computed tier stays stored.",
+    short=("Right-click a node and choose Mark as T6 (user contaminant) to set its evidence tier to T6 yourself, for that node or for "
+           "that node and every taxon below it. The computed tier is never overwritten: Restore computed tier takes your mark away."),
+    learn_more=(
+        "- A taxon you set shows tier T6 (the flagged, Blank-associated symbol) with a small violet dot on the badge. Its hover card says "
+        "'computed T2, user-set T6' (or whatever the computed tier was).",
+        "- The tier filter, the badges and the Legend counts, the Top Taxa and Data views and the exports all use this effective tier. "
+        "The Data view and the CSV export carry both the effective and the computed tier, so nothing is lost.",
+        "- 'This node and all descendants' marks the taxa below the node as the tree is at that moment; taxa that appear later are not "
+        "added. Restore computed tier (this node, or node and descendants) removes the mark again.",
+        "- The mark is stored with your other marks on this computer, per file, and is saved in a Fillet project file. It never changes "
+        "the classification, the reads or any score, and it is not written into the results file.",
+        "- It is separate from the Contaminant review mark (the violet C), which is only a note; a T6 mark changes the tier shown.",
+    ),
+    limits="Your T6 mark is your judgement, not a computed result. It does not travel inside the .fillet file, so a colleague opening the file does not see it unless you share the project file.",
+    related=("review.marks", "tier.evidence", "toolbar.evidence_filter"),
+    source=(f"{_TREE}:3145-3180", f"{_MAIN}:9230-9290", "src/fillet/user_tier.py:1-40"),
 ))
 
 register(Explainer(
@@ -168,7 +197,7 @@ register(Explainer(
         "- Reads: the clade read count (the taxon and everything below it). See {{#details.reads|Direct, clade and weighted reads}}.",
         "- T: the {{#tier.legend|evidence tier badge}}. The sub-rows under a species show assembly readiness A to D instead, which is a "
         "different scale: see {{#assembly.readiness|Assembly readiness}}.",
-        "- Search filters by name. This tab does not use the Min. support filter.",
+        "- Search filters by name. This tab does not use the evidence-tier filter.",
     ),
     related=("tier.legend", "assembly.readiness", "details.reads"),
     source=(f"{_TOP}:33-74", f"{_TOP}:76-86", f"{_TOP}:338-365", f"{_TOP}:423-447"),
@@ -643,7 +672,7 @@ register(Explainer(
         "- Suppressed: whether the taxon was finally removed from the output by a later hard filter, for example a minimum composite "
         "evidence score.",
         "## Where else it shows",
-        "A hollow orange ring with an exclamation mark in the badge strip of a tree node points here: see {{#tree.badges|Node badges}}. "
+        "A hollow orange ring with an exclamation mark on the rim of a tree node (lower left) points here: see {{#tree.badges|Node badges}}. "
         "A teal disc means regional or fossil support instead.",
         "The strip at the top gives the totals: Flagged, Suppressed and Surviving.",
     ),

@@ -148,15 +148,31 @@ def _current_defaults() -> Dict[str, str]:
     return out
 
 
+# The pre-1.1 per-tier node colours (green/blue/amber/orange/slate/red). Every "OK" in the Colours dialog used to
+# persist ALL colours, so an upgraded install silently kept painting tree nodes with these while the legend and
+# badges moved to the unified T1-T6 symbol palette (tier_symbols.py). A saved value equal to one of these is stale
+# and is dropped on load (a deliberately customised colour is kept).
+_LEGACY_TIER_COLOURS: Dict[str, str] = {
+    "tier_1": "#50b840", "tier_2": "#3498e0", "tier_3": "#c8a010", "tier_4": "#e08028",
+    "tier_5": "#7890a0", "tier_0": "#e03838", "tier_6": "#e03838",
+}
+
+
 def _load_saved() -> Dict[str, str]:
     """Load persisted custom colours from QSettings (keys under 'colours/')."""
     s = QSettings("TackleBox", "Fillet")
     saved: Dict[str, str] = {}
     s.beginGroup("colours")
+    stale: List[str] = []
     for k in s.childKeys():
         v = s.value(k)
         if isinstance(v, str) and v.startswith("#"):
+            if k in _LEGACY_TIER_COLOURS and v.lower() == _LEGACY_TIER_COLOURS[k]:
+                stale.append(k)     # a pre-unification default that an earlier Colours > OK persisted
+                continue
             saved[k] = v
+    for k in stale:
+        s.remove(k)                 # migrate: the tier symbol palette (tier_symbols.py) is the default again
     s.endGroup()
     return saved
 

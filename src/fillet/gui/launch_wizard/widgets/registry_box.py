@@ -25,7 +25,14 @@ from ..style import GLYPH_WARNING, SPACE_S, TABLE_HEADER_HEIGHT, TABLE_ROW_HEIGH
 from ..workers import TaskRunner
 
 COLUMNS = ("Kind", "Id", "Snapshot date", "Folder", "State")
-CENTERED_COLUMNS = (0, 2, 4)        # Kind, Snapshot date, State: short values read better centred; Id and Folder stay left
+COLUMN_HELP = {
+    "Kind": "Which database this is: NCBI nt (BLAST), the taxonomy snapshot, or the KrakenUniq screening database.",
+    "Id": "The build id that names the snapshot. Pick the one a run should use on the Databases step.",
+    "Snapshot date": "The date of the NCBI snapshot the database was built from. Use the same date across databases of one run.",
+    "Folder": "Where the database lives on disk. Fillet never changes these files when you forget an entry.",
+    "State": "Whether Fillet has checked that the files are present and complete.",
+}
+CENTERED_COLUMNS = (0, 2, 4)       # Kind, Snapshot date, State: short values read better centred; Id and Folder stay left
 FOUND_STATE = "found (not checked)"
 _HOW_TEXT = {"built_by_fillet": "built by Fillet", "registered_manually": "registered", "discovered": "discovered"}
 
@@ -73,7 +80,12 @@ class RegistryBox(QGroupBox):
         self.table.setTextElideMode(Qt.TextElideMode.ElideMiddle)
         self.table.setWordWrap(False)
         self.table.verticalHeader().setVisible(False)
-        style_table(self.table)
+        style_table(self.table, help_header=True)
+        from .help_header import ROLE_HELP
+        for c, name in enumerate(COLUMNS):
+            head = self.table.horizontalHeaderItem(c)
+            if head is not None:
+                head.setData(ROLE_HELP, "**%s**\n\n%s" % (name, COLUMN_HELP[name]))
         for c in CENTERED_COLUMNS:
             head = self.table.horizontalHeaderItem(c)
             if head is not None:

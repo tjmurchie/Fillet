@@ -120,6 +120,9 @@ def test_one_live_session_through_every_page_then_save_reopen_and_check(tmp_path
                 break
         assert samples.model().rowCount() == 3
         click(NEXT)
+        # Map (batch only): look, change nothing
+        assert win.currentId() == KEY_TO_ID["map"]
+        click(NEXT)
         # Fossil (optional, left empty), Plausibility, Key decisions: look, change nothing
         assert win.currentId() == KEY_TO_ID["fossil"]
         click(NEXT)

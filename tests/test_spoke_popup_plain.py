@@ -364,7 +364,7 @@ class TestZoomAndSizing:
             x, y = _spoke_xy(cx, cy, R + _RING_GAP + _RING_W / 2, i)
             if 44 < y < w.height() and 0 <= x <= w.width():
                 assert w.hit_test(QPointF(x, y)) == _SPOKE_GROUP[n], (zoom, n)
-        assert w.hit_test(QPointF(cx, cy)) == "tier"
+        assert w.hit_test(w._tier_chip_rect(float(w.width())).center()) == "tier"   # chip upper right; the centre is spokes only
 
     def test_click_popup_works_when_zoomed(self):
         from fillet.gui.spider_widget import _spoke_xy

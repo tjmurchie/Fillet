@@ -50,14 +50,13 @@ def make_splash(app: Any = None, environ: Any = None) -> Optional[WizardSplash]:
         return None
     try:
         app = app or QApplication.instance()
-        screen = app.primaryScreen() if app is not None else None
-        geometry = screen.geometry() if screen is not None else None
-        height = max(200, int(geometry.height() * assets.SPLASH_SCREEN_FRACTION)) if geometry is not None else 340
-        width = max(320, int(geometry.width() * assets.SPLASH_SCREEN_FRACTION)) if geometry is not None else 540
-        pixmap = assets.scaled_box(assets.splash_path(), width, height)
+        from fillet.gui import placement
+        box = placement.splash_box()        # 38% of the PRIMARY MONITOR rectangle (not the wide virtual screen)
+        pixmap = assets.scaled_box(assets.splash_path(), box.width(), box.height())
         if pixmap is None:
             return None
         splash = WizardSplash(pixmap)
+        placement.place_splash(splash)      # dead-centre on the primary monitor; size is never changed afterwards
         from qtpy.QtGui import QColor, QFont
         from .widgets.stepper import version_text
         font = QFont(splash.font())
@@ -84,9 +83,21 @@ def launch(profile_path: Optional[str] = None, resume: Any = None) -> int:
         icon = assets.window_icon()
         if icon is not None:
             app.setWindowIcon(icon)
+    try:        # W191: app-wide tooltip popup (wrapped, kept on screen) + on-screen guard for the wizard's dialogs
+        from fillet.gui.placement import install_window_guard
+        from fillet.gui.tooltip_manager import install_tooltip_manager
+        install_tooltip_manager(app)
+        install_window_guard(app)
+    except Exception:       # noqa: BLE001 - never stop the wizard for a tooltip problem
+        pass
     splash = make_splash(app)
     if splash is not None:
         splash.show()
+        try:
+            from fillet.gui import placement as _pl
+            _pl.keep_splash_centred(splash)       # final size known now: re-centre, then again after the first event-loop pass
+        except Exception:       # noqa: BLE001
+            pass
         app.processEvents()
     theme = style.current_theme_name()
     try:
@@ -116,6 +127,10 @@ def launch(profile_path: Optional[str] = None, resume: Any = None) -> int:
         QTimer.singleShot(delay, window.close_forced)
     if owns_app:
         app.exec()
+        from fillet.gui import teardown as _teardown       # same deterministic order as the main GUI (see teardown.py)
+        _teardown.finish(app, [window, splash], 0)
+        del window, splash
+        app.processEvents()
     else:
         window.exec()
     return 0
