@@ -182,9 +182,11 @@ class TestScoreBadgeUsesFullSubjectSetNotJustTop10:
 
     def _build_cov(self):
         good = [_make_subject(f"good{i}", n_reads=5, breadth_frac=1.0) for i in range(10)]
-        bad = [_make_subject(f"bad{i}", n_reads=1, breadth_frac=0.01) for i in range(5)]
+        # (2026-12-04: references are weighted by their reads, so the poorly covered ones carry 4 reads each here --
+        # still fewer than the good ones' 5, so they only appear in the untruncated all_subjects set)
+        bad = [_make_subject(f"bad{i}", n_reads=4, breadth_frac=0.01) for i in range(5)]
         all_subs = sorted(good + bad, key=lambda x: len(x["intervals"]), reverse=True)
-        return {"subjects": all_subs[:10], "all_subjects": all_subs, "total_reads": 55}
+        return {"subjects": all_subs[:10], "all_subjects": all_subs, "total_reads": 70}
 
     def test_score_reflects_all_subjects_not_just_top_10(self):
         from fillet.gui.coverage_panel import CoveragePanel

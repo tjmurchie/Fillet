@@ -598,7 +598,7 @@ def _page(names, ctxs=None, slen=16569, acc="NC_012920.1|taxid:9606-mitochondrio
                "base_breadth_pct": 25.0, "mean_base_depth": 0.3, "max_gap_pct": 17.0}
         data = {"ct_5p": [0.1] * 25, "ga_3p": [0.1] * 25, "lengths": [40, 50, 60], "coverage": cov,
                 "ctx": (ctxs[i] if ctxs else _ctx(has_negative_control=True, regional_provided=True, **DAMAGED_LIB)),
-                "assembly_note": "Tier A assembly candidate — recommended reference: " + acc}
+                "assembly_note": "Coverage class A assembly candidate — recommended reference: " + acc}
         rows.append((s, data))
     return render_damage_fld_page(rows, "t")
 

@@ -127,7 +127,7 @@ class TestSelectTopTaxaSpeciesOnly:
 
 class TestSelectTopTaxaAssemblyCandidates:
     """select_top_taxa(taxonomy=...) tops up the read-count selection with any
-    Tier A/B assembly-readiness candidate, even outside the top-N/max_tier cut
+    coverage class A/B assembly-readiness candidate, even outside the top-N/max_tier cut
     (see assembly_readiness.assess_candidates_from_summaries())."""
 
     def _taxonomy(self):
@@ -141,7 +141,7 @@ class TestSelectTopTaxaAssemblyCandidates:
 
     def test_low_read_but_assembly_viable_taxon_is_added(self):
         # "10" is excluded from the top-N-by-reads/max_tier pass (tier 5, below
-        # max_tier=3) but has enough reads/windows/stk to be a Tier A/B mito
+        # max_tier=3) but has enough reads/windows/stk to be a class A/B mito
         # assembly candidate, and must still be topped up into the selection.
         top_read_taxon = TaxonSummary(
             taxid="9", name="Bison bison", rank="species", sample_id="s1",
@@ -157,7 +157,7 @@ class TestSelectTopTaxaAssemblyCandidates:
         without_taxonomy = select_top_taxa(summaries, top_n=1, max_tier=3)
         assert [s.taxid for s in without_taxonomy] == ["9"]
 
-        # Tier A now means >=80% of the primary reference covered at >=3x: tile a 16.5 kb
+        # Coverage class A now means >=80% of the primary reference covered at >=3x: tile a 16.5 kb
         # mitogenome with 300 bp reads every 50 bp (~6x everywhere).
         assignments = [
             _ra("10", read_id=f"r{i}", read_len=300, best_subject_id="ACC10",
@@ -566,7 +566,7 @@ class TestAssemblyNoteForCandidate:
 
     def test_never_prints_tier_text_or_recommended_reference(self):
         note = _assembly_note_for_candidate(_candidate(tier="A", primary_accession="NC_012345.1"))
-        assert "Tier A" not in note and "recommended reference" not in note
+        assert "Coverage class A" not in note and "recommended reference" not in note
 
     def test_competitive_flag_only_for_a_b(self):
         group = CompetitiveGroup(

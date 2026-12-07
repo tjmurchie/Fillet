@@ -430,16 +430,15 @@ def test_reported_tier_one_share_is_the_measured_number_not_the_old_claim():
         text = (root / rel).read_text(encoding="utf-8")
         assert not re.search(r"about 4[0-9]%|4[0-9]% of (the )?(reported )?taxa", text), rel
     assert "45%" not in (root / "FILLET_MANUAL.md").read_text(encoding="utf-8").split("### 9.4 Fossil")[0]
-    # W74: the share is the 12-library FINAL gated number (T1 = 361 of 1,023 taxa = 35.3%, 50.5% of direct reads)
-    assert "about a third of the taxa" in S.C6_T1_SHARE_PHRASE
-    assert "35.3%" in S.C6_T1_SHARE_PHRASE and "50.5%" in S.C6_T1_SHARE_PHRASE and "twelve" in S.C6_T1_SHARE_PHRASE
-    # W74: precision is stated with counts only (1 of 361 T1 false positive), never as "no false positive in T1/T2"
-    # W91: the stacking rule above species rank moved 117 near-correct taxa from T3 to T2 (T2 0 of 190, T3 3 of 467; nine libraries 0 of 147 / 1 of 308)
-    assert "1 of 361" in S.C6_TIER_PRECISION_PHRASE and "0 of 190" in S.C6_TIER_PRECISION_PHRASE and "3 of 467" in S.C6_TIER_PRECISION_PHRASE
-    assert "0 of 235" in S.C6_TIER_PRECISION_PHRASE and "1 of 308" in S.C6_TIER_PRECISION_PHRASE and "%" not in S.C6_TIER_PRECISION_PHRASE
+    # the share is the preprint's 14-library number (T1 = 459 of 1,242 taxa = 37.0%, 53.9% of direct reads)
+    assert "37.0% of the taxa" in S.C6_T1_SHARE_PHRASE
+    assert "53.9%" in S.C6_T1_SHARE_PHRASE and "fourteen" in S.C6_T1_SHARE_PHRASE and "twelve" not in S.C6_T1_SHARE_PHRASE
+    # precision is stated with counts only, as in the preprint (3 of 463 before the T1 guard, 0 of 459 with it)
+    ph = S.C6_TIER_PRECISION_PHRASE
+    assert "3 of 463" in ph and "0 of 459" in ph and "3 of 227" in ph and "4 of 551" in ph and "in-sample" in ph and "%" not in ph
     for rel in ("docs/GETTING_STARTED.md", "docs/DESIGN.md", "FILLET_MANUAL.md"):
         t74 = (root / rel).read_text(encoding="utf-8")
-        assert "1 of 361" in t74, rel
+        assert "3 of 463" in t74 and "0 of 459" in t74, rel
         for stale in ("no false-positive taxon reached tier 1", "No false-positive taxon was observed in T1 or T2",
                       "0 of 273 and 0 of 72", "none of the benchmark false positives reached T1 or T2"):
             assert stale not in t74, (rel, stale)

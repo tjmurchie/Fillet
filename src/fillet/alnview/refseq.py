@@ -19,8 +19,6 @@ from typing import Callable, Optional
 from .alignment import AlignedRead
 from .cache import LRU
 
-from .refdb import DEFAULT_NT_DB  # noqa: E402,F401  (re-exported: the standard NT snapshot)
-
 UNKNOWN = "?"
 MAX_FETCH_BP = 100_000
 _SEQ_RE = re.compile(r"^[ACGTNRYKMSWBDHVacgtnrykmswbdhv]+$")

@@ -114,7 +114,8 @@ def test_default_dock_widths_are_a_modest_fraction_of_the_window():
     for _ in range(4):
         QApplication.processEvents()
     total = w.width()
-    assert w._detail_dock.width() <= 0.20 * total, w._detail_dock.width()
+    # 1.1.1: both docks default to ~19.5% of the window (300-420 px), so the tree stays dominant (was 17% / 15%, 230-290 px)
+    assert w._detail_dock.width() <= 0.25 * total, w._detail_dock.width()
     assert w._sample_dock.width() <= 0.25 * total, w._sample_dock.width()
     assert w._detail_dock.width() >= 200          # sane minimum kept
     assert w._detail_dock.minimumSizeHint().width() <= 0.20 * total   # no tab page forces the right dock wide

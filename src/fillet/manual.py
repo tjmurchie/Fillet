@@ -468,7 +468,15 @@ def _analysis_html() -> str:
              "the export. Blank (negative-control) samples carry a [blank] badge and start unticked.",
              "<b>Exploratory.</b> Diversity, rarefaction, PCoA, PCA and sample-correlation charts are headed "
              "(exploratory): they use raw read counts (not rarefied, no library-size correction) and are not for "
-             "statistical inference.",
+             "statistical inference. They are computed over the selected taxa only (so 'Observed' is the richness of "
+             "your selection, not of the sample), and the figure says so.",
+             "<b>Stacked Bar</b> keeps the taxa with the most reads (the Max taxa box sets how many) and pools the "
+             "rest into an 'Other' band, so the bars add up and Proportional reads as the true share. "
+             "<b>PCA</b> plots the principal-component scores; PCoA percentages use the positive eigenvalues, in the "
+             "viewer and in the R export alike.",
+             "<b>Exports record their context.</b> The reproducible-code README (and a .provenance.txt next to a CSV) "
+             "lists the toolbar tier / read filter (which the Analysis panel does not apply), the taxa you marked T6 "
+             "(a user_t6 column in the data), the ticked and unticked samples and how blanks were handled.",
              "<b>Damage charts</b> plot the mean per-read damage score, a different quantity from the pooled terminal C to "
              "T shown in the Authentication tab; the dashed line is the median, not a cut-off.",
              "Nothing is drawn, and nothing is written, when no taxon or sample is selected."]),

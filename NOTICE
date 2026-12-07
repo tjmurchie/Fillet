@@ -1,9 +1,10 @@
 Fillet - third-party data notices
 =================================
 
-Fillet itself is distributed under the licence in LICENSE. The launch wizard's site map bundles the following
-third-party data files (src/fillet/data/map/). Nothing is downloaded unless the optional online map detail is
-switched on (see item 5).
+Fillet is copyright (c) 2025-2026 Tyler Murchie and is distributed under the licence in LICENSE. The launch wizard's site map bundles the third-party data
+files in items 1-4 (src/fillet/data/map/); nothing is downloaded unless the optional online map detail is switched on
+(see item 5). Items 6-8 cover the bundled palaeo-occurrence database and the climate reference series, and item 9 the
+artwork.
 
 1. Natural Earth (ne_110m_land.geojson, ne_50m_land.geojson, ne_110m_countries.geojson)
    Natural Earth 1:110m and 1:50m physical and cultural vectors. Public domain; no attribution required.
@@ -36,3 +37,42 @@ switched on (see item 5).
    - Terrain Tiles (Terrarium) on AWS Open Data, https://registry.opendata.aws/terrain-tiles/ : a composite of SRTM,
      GEBCO, ETOPO1, NED and other public elevation and bathymetry sources, to be attributed to those sources; used for
      map context only.
+
+6. Built-in palaeo-occurrence database (src/fillet/data/palaeo_db/builtin_palaeo.sqlite)
+   A compilation of published Quaternary occurrence records, used for the optional palaeo plausibility check. Each
+   record carries its source, licence and citation in the file's `source_license` and `source_citation` columns; the
+   build code and the licences recorded for each source are in src/fillet/palaeo_sources.py. The build manifest
+   (fillet_manifest.json) lists 6 requested sources, of which 5 are included (Packrat middens failed to download and
+   is NOT in this file). Records were de-duplicated, and country/region fields were added where the source lacked
+   them. Included sources:
+   - PHYLACINE 1.2 (CC0): Faurby, S. et al. (2018) PHYLACINE 1.2: The Phylogenetic Atlas of Mammal Macroecology.
+     Ecology 99(11):2626, doi:10.1002/ecy.2443. https://github.com/MegaPast2Future/PHYLACINE_1.2
+   - Paleobiology Database, PBDB (CC BY 4.0): data from paleobiodb.org; the original reference of each record is
+     given by its `rid` field, which is the attribution PBDB requires.
+   - FosSahul 2.0 (CC0): Peters, K.J. et al. (2019) FosSahul 2.0, a database of chronologically ordered dated fossil
+     records for Sahul (Australia, New Guinea, and continental shelf islands). Scientific Data 6:272,
+     doi:10.1038/s41597-019-0267-3. Dataset: doi:10.6084/m9.figshare.8796944.
+   - Neotoma Paleoecology Database (CC BY 4.0): Williams, J.W. et al. (2018) The Neotoma Paleoecology Database, a
+     multiproxy, international community-curated data resource. Quaternary Research 89(1):156-177,
+     doi:10.17616/R3PD38. The constituent database of each record is given in its `source_citation`.
+   - MEGA14C (CC BY 4.0): Herrando-Perez, S. et al. (2026) A database of radiocarbon dates from Holarctic mammal
+     collagen purified with high-quality chemistry. Scientific Data 13:556, doi:10.1038/s41597-026-06562-3.
+     Dataset: doi:10.6084/m9.figshare.27826200.
+   Not included: USGS North American Packrat Midden Database v5.0 (public domain, doi:10.5066/P9WPGYIP).
+
+7. GISP2 ice-core reference series (src/fillet/data/reference/gisp2_d18o.txt, gisp2_b_accumulation.txt,
+   gisp2_d_age_model.txt)
+   NOAA World Data Service for Paleoclimatology / NCEI, GISP2 data (US government data, public domain). The file headers ask that users cite the original
+   publications and the NOAA landing page: d18O series, Grootes, P.M. and Stuiver, M. (1997) doi:10.1029/97JC00880
+   (https://www.ncei.noaa.gov/access/paleo-search/study/17796); accumulation and layer-counted age model, Meese, D.A.
+   et al. (1997) doi:10.1029/97JC00269 and Meese, D.A. et al. (1994) doi:10.1126/science.266.5191.1680
+   (https://www.ncei.noaa.gov/access/paleo-search/study/17835). Full citation lists are in each file header.
+
+8. LR04 benthic d18O stack and MIS boundaries (src/fillet/data/reference/lr04_benthic_d18O.txt, mis_boundaries.txt)
+   Lisiecki, L. E. and Raymo, M. E. (2005) A Pliocene-Pleistocene stack of 57 globally distributed benthic d18O
+   records. Paleoceanography 20, PA1003, doi:10.1029/2004PA001071. No licence is stated in the files; the authors
+   ask users to cite this paper (as given in the file header).
+
+9. Artwork (src/fillet/gui/resources/ and docs/assets/Fillet.png: logo, splash, banner, bear skull and icon images)
+   Illustrations were created with Adobe Firefly by the author, Tyler Murchie, and are distributed under the project
+   licence.

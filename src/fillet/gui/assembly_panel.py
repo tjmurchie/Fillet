@@ -133,7 +133,7 @@ _COLUMN_TOOLTIPS: Dict[str, str] = {
              "did or didn't meet), plus any competitive-mapping or DB-scope caveats.",
 }
 
-# Per-tier tooltips for the summary-strip labels (Tier A: N, Tier B: N, ...) --
+# Per-tier tooltips for the summary-strip labels (Readiness A: N, Readiness B: N, ...) --
 # same wording as the "Tier" column header tooltip above and the competitive-
 # mapping note used on the Taxon column, just split one-tier-at-a-time so it
 # reads naturally as a single-tier tooltip instead of re-deriving new wording
@@ -346,7 +346,9 @@ class AssemblyPanel(QWidget):
         # Was 340px -- too narrow for the filter/summary row to lay out without
         # the status label ("155 candidates...") overflowing its container
         # (2026-07-23 text-overrun finding).
-        return QSize(720, 420)
+        # 1.1.1: the preferred width must not drive the Taxon-details dock (it was 720 px = the whole dock at startup);
+        # the panel scrolls/elides below this, and minimumSizeHint() still guards the filter row.
+        return QSize(360, 420)
 
     def minimumSizeHint(self):
         return QSize(200, 160)

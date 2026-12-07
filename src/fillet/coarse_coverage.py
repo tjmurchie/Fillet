@@ -18,11 +18,11 @@ DEFAULT_BINS = 200
 MIN_BINS = 10
 
 # Cumulative-depth thresholds shown in the coverage inset (PDF + GUI) and used by the
-# assembly tier: exact fraction of reference bases covered at >= 1x / 3x / 10x.
+# coverage class: exact fraction of reference bases covered at >= 1x / 3x / 10x.
 CUM_THRESHOLDS = (1, 3, 10)
 
-# Assembly tier (display only; nothing in classification reads it).  Owner criterion:
-# Tier A = at least 80% of the reference sequence covered at >= 3x depth.
+# Coverage class A-D (display only; nothing in classification reads it; not the T1-T6 evidence tier).  Owner criterion:
+# Class A = at least 80% of the reference sequence covered at >= 3x depth.
 ASSEMBLY_A_FRAC3 = 0.80   # A: >= 80% of bases at >= 3x
 ASSEMBLY_B_FRAC1 = 0.80   # B: >= 80% at >= 1x ...
 ASSEMBLY_B_FRAC3 = 0.50   # ... or >= 50% at >= 3x
@@ -30,7 +30,7 @@ ASSEMBLY_C_FRAC1 = 0.50   # C: >= 50% at >= 1x; D: below
 
 
 def assembly_tier(frac_ge1: Optional[float], frac_ge3: Optional[float]) -> str:
-    """Assembly tier A/B/C/D from the exact base-level coverage fractions of one reference
+    """Coverage class A/B/C/D (assembly readiness) from the exact base-level coverage fractions of one reference
     (fraction of bases at >= 1x and >= 3x).  '?' when the coverage is unknown."""
     if frac_ge1 is None or frac_ge3 is None:
         return "?"
@@ -45,27 +45,27 @@ def assembly_tier(frac_ge1: Optional[float], frac_ge3: Optional[float]) -> str:
 
 
 def assembly_tier_criterion(tier: str) -> str:
-    """Short human-readable criterion for a tier (tooltips / docs)."""
+    """Short human-readable criterion for a coverage class (tooltips / docs)."""
     return {
-        "A": "Tier A: >=80% of reference at >=3x",
-        "B": "Tier B: >=80% at >=1x or >=50% at >=3x (not A)",
-        "C": "Tier C: >=50% at >=1x (not A/B)",
-        "D": "Tier D: <50% of reference at >=1x",
-    }.get(tier, "Tier ?: coverage not available")
+        "A": "Coverage class A: >=80% of reference at >=3x",
+        "B": "Coverage class B: >=80% at >=1x or >=50% at >=3x (not A)",
+        "C": "Coverage class C: >=50% at >=1x (not A/B)",
+        "D": "Coverage class D: <50% of reference at >=1x",
+    }.get(tier, "Coverage class ?: coverage not available")
 
 
 def assembly_tier_text(frac_ge1: Optional[float], frac_ge3: Optional[float]) -> str:
-    """One-line tier text for the coverage header: 'Assembly: Tier A (>=80% of reference at >=3x)'
+    """One-line coverage-class text for the coverage header: 'Coverage class A (99% at >=3x)'
     or an honest negative such as 'Assembly: not a candidate (3x coverage 0%)'."""
     t = assembly_tier(frac_ge1, frac_ge3)
     if t == "?":
-        return "Assembly: tier n/a (no coverage data)"
+        return "Coverage class n/a (no coverage data)"
     if t == "A":
-        return f"Assembly: Tier A ({fmt_pct(frac_ge3)} at ≥3×)"
+        return f"Coverage class A ({fmt_pct(frac_ge3)} at ≥3×)"
     if t == "B":
-        return f"Assembly: Tier B, partial (≥3× {fmt_pct(frac_ge3)})"
+        return f"Coverage class B, partial (≥3× {fmt_pct(frac_ge3)})"
     if t == "C":
-        return f"Assembly: Tier C, low (≥3× {fmt_pct(frac_ge3)})"
+        return f"Coverage class C, low (≥3× {fmt_pct(frac_ge3)})"
     return f"Assembly: not a candidate (3× cov {fmt_pct(frac_ge3)})"
 
 
@@ -274,7 +274,7 @@ def primary_cumulative_from_intervals(
 ) -> Optional[Tuple[float, float, int]]:
     """(fraction of bases >=1x, fraction >=3x, reference length) of the primary reference (same
     selection rule as coarse_stats_from_intervals) from ALL of its reads -- the exact numbers the
-    assembly tier needs; meant to be stored on the taxon summary (see W12_relic_lca_patch.txt)."""
+    coverage class needs; meant to be stored on the taxon summary (see W12_relic_lca_patch.txt)."""
     best_ref, best_n = None, 0
     for ref, vals in intervals_by_ref.items():
         if any(s for _a, _b, s in vals) and len(vals) > best_n:

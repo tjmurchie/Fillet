@@ -214,10 +214,10 @@ def test_alignment_read_colouring_uses_the_posterior_zones():
     src = (SRC / "gui" / "alignment_panel.py").read_text(encoding="utf-8")
     body = src[src.index("def _read_color"):]
     assert "HIGH_MIN" in body and "LOW_MIN" in body and "posterior >= 0.9" not in body and "posterior >= 0.5" not in body
-    assert ap._read_color(pz.HIGH_MIN, 0.5, "assigned") == ap.C_GREEN
-    assert ap._read_color(pz.HIGH_MIN, 0.0, "assigned") == ap.C_BLUE
-    assert ap._read_color(pz.LOW_MIN, 0.0, "assigned") == ap.C_YELLOW
-    assert ap._read_color(pz.LOW_MIN - 0.01, 0.0, "assigned") == ap.C_DIM
+    assert ap._read_color(pz.READ_HIGH_MIN, 0.5, "assigned") == ap.C_GREEN
+    assert ap._read_color(pz.READ_HIGH_MIN, 0.0, "assigned") == ap.C_BLUE
+    assert ap._read_color(pz.READ_LOW_MIN, 0.0, "assigned") == ap.C_YELLOW
+    assert ap._read_color(pz.READ_LOW_MIN - 0.01, 0.0, "assigned") == ap.C_DIM
 
 
 def test_alignment_tab_length_labels_gone():

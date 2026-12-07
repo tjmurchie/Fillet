@@ -654,9 +654,9 @@ class TestSecondRoundMissingMetricsAggregation:
         tax = _make_tax()
         asgns = [_assignment("2", sid="S1"), _assignment("2", sid="S2")]
         s1 = TaxonSummary(taxid="2", name="TestSpecies", rank="species",
-                           sample_id="S1", direct_conflicted_fraction=0.2)
+                           sample_id="S1", direct_hard_reads=10, direct_conflicted_fraction=0.2)
         s2 = TaxonSummary(taxid="2", name="TestSpecies", rank="species",
-                           sample_id="S2", direct_conflicted_fraction=0.7)
+                           sample_id="S2", direct_hard_reads=10, direct_conflicted_fraction=0.7)
         db_path = tmp_path / "v.sqlite"
         write_viewer_sqlite(db_path, tax, asgns, [s1, s2])
         db = ViewerDB(db_path)

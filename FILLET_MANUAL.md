@@ -2,7 +2,7 @@
 
 ## RELIC-LCA–Based Classification of Ancient Environmental DNA
 
-**Version:** 1.1.0  
+**Version:** 1.1.1  
 **Authors:** Tyler Murchie et al., Hakai Institute  
 **Repository:** https://github.com/tjmurchie/Fillet
 
@@ -273,24 +273,41 @@ Fillet's default thresholds — cross-clade penalty factors, composite authentic
 git clone https://github.com/tjmurchie/Fillet.git
 cd Fillet
 
-# Install in editable mode (recommended for development)
+# One time: strict channel priority; the environment uses only conda-forge and bioconda
+# (never Anaconda's "defaults" channel, which has commercial licence terms for larger organisations)
+conda config --set channel_priority strict
+
+# Create the environment with every external program, then install Fillet with the GUI
+conda env create -f environment.yml
+conda activate fillet
 pip install -e ".[gui]"
 
 # Verify
-fillet --version
+fillet --version      # Fillet 1.1.1
+fillet versions       # programs found, with versions
 ```
 
-**External tool dependencies** (must be installed separately and on `$PATH`):
+Python 3.10 or newer is required (3.11 is what `environment.yml` installs). `docs/INSTALLATION.md` has the full guide,
+including the GUI fix for RHEL/Rocky 9 and the sizes and times of the databases.
 
-| Tool | Purpose | Recommended version |
-|---|---|---|
-| `fastp` | Adapter trimming and read merging | ≥ 0.23 |
-| `krakenuniq` | K-mer screening | ≥ 1.0 |
-| `lastdb` / `lastal` | Sequence alignment | LAST ≥ 1500 |
-| `blastdbcmd` | Sequence extraction from NT | BLAST+ ≥ 2.13 |
+**External tool dependencies** (installed by `environment.yml`; must be on `$PATH`):
+
+| Tool | conda package (channel) | Purpose | Version |
+|---|---|---|---|
+| `fastp` | `fastp` (bioconda) | Adapter trimming and read merging | ≥ 0.23 |
+| `krakenuniq`, `krakenuniq-build` | `krakenuniq` (bioconda) | K-mer screening and screening-database build | 1.0 (1.0.4) |
+| `jellyfish` | `kmer-jellyfish` (bioconda) | k-mer counting for `krakenuniq-build` | 1.1.x (not 2.x) |
+| `lastdb` / `lastal` / `maf-convert` | `last` (bioconda) | Sequence alignment | 1650 (pinned: benchmarks and bundled matrices) |
+| `awk` | `gawk` (conda-forge) | MAF to tab conversion after `lastal` | any |
+| `blastdbcmd`, `blastn`, `makeblastdb`, `update_blastdb.pl` | `blast` (bioconda) | NT download and sequence extraction | 2.16 |
+| `samtools` | `samtools` (bioconda) | BAM input | ≥ 1.18 |
+
+Optional: `kraken2` (bioconda; only for `--screener kraken2`), `adapterremoval` (alternative trimmer), `sourmash`
+(near-duplicate removal in `fillet build-db`), `seqkit` (version report only) and FlyGuide (part of TackleBox; modern GBIF
+records for per-sample plausibility).
 
 **Required databases** (each has a dedicated Fillet command that wraps the underlying NCBI/
-KrakenUniq tool; section 6.10 and the README's "Getting Fillet Ready" section describe the full walkthrough):
+KrakenUniq tool; section 6.10 and `docs/GETTING_STARTED.md` section 2 describe the full walkthrough):
 - NCBI NT BLAST database: `fillet download-nt`
 - NCBI taxonomy dump (`nodes.dmp`, `names.dmp`): fetched by `fillet download-nt`, or on its own with `fillet update-taxonomy`
 - Fillet NT accession index: built by `fillet download-nt`, or with `fillet build-nt-index --blast-db-dir <dir>`
@@ -303,7 +320,7 @@ few key decisions, checks them, and saves a run profile (`<name>.fillet_run.toml
 README. The profile lists only the settings that differ from Fillet's defaults, so it also documents the run.
 
 ```bash
-fillet wizard                          # window (needs the GUI packages: pip install fillet[gui])
+fillet wizard                          # window (needs the GUI packages: pip install -e ".[gui]")
 fillet wizard my_run.fillet_run.toml   # open a saved profile
 fillet wizard --text                   # terminal version, no extra packages
 fillet run --profile my_run.fillet_run.toml --check   # validate a profile without the window
@@ -311,7 +328,7 @@ fillet wizard --monitor                # follow a run that is already going (pro
 fillet wizard --resume PATH            # reopen after a handed-off plausibility build, a draft or a profile
 ```
 
-The pages, in order, are Pre-setup, Welcome, Mode, Databases, Samples, Fossil, Plausibility, Key decisions, Advanced,
+The pages, in order, are Pre-setup, Welcome, Mode, Databases, Samples, Map (batch only), Fossil, Plausibility, Key decisions, Advanced,
 Compute, Review and Save and launch (the database and site workflows swap in Set up databases or Site). The Key decisions
 page asks ten questions (reference scope, screening strictness, damage use, second authenticity score for broad groups,
 geography and age, blank controls, library preparation, shared reference database, community type, computer share), each
@@ -1992,7 +2009,7 @@ The optional `c6_stack_ses_above_species` (default 0 = off) would apply a higher
 
 **The damage gate (c6 and c5).** Damage can only lower a tier, never raise it: a taxon clearly less damaged than its library is capped at T`c5_cap_below_library` (4); inconclusive or unmeasurable damage is capped at T`c5_cap_inconclusive` (3; the displayed line says "in a damaged library" only when the library really is damaged, and files without stored counts are always "inconclusive"); in a library with no damage, or a UDG-treated one, damage cannot be judged and no taxon can be better than T`c5_cap_undamaged_library` (2). A T1 is reachable in a damaged library without a blank control or a regional table, provided at least five lines can be assessed.
 
-**What T1 does and does not mean.** T1 means every evidence line that could be assessed is met: strong support, not a guarantee. A call to a near-identical sister species can meet every line, so a T1 taxon can still be the wrong species; check the reference it matched and the ecological badge. No taxon reaches T1 in an undamaged or UDG-treated library (T2 is the ceiling). In the simulated benchmark T1 held about a third of the taxa and half of the direct reads, with one false positive among 361 T1 taxa (a sister-species call). The thresholds are provisional until validated on real data. Benchmark precision per tier is in Appendix A; the older c5 and legacy schemes are in Appendix B; the plain-language version of this section, with the symbol tables, is [docs/READING_RESULTS.md](docs/READING_RESULTS.md).
+**What T1 does and does not mean.** T1 means every evidence line that could be assessed is met: strong support, not a guarantee. A call to a near-identical sister species can meet every line, so a T1 taxon can still be the wrong species; check the reference it matched and the ecological badge. No taxon reaches T1 in an undamaged or UDG-treated library (T2 is the ceiling). In the simulated benchmark T1 held about a third of the taxa and half of the direct reads, with, before the T1 guard, 3 false positives among 463 T1 taxa (0 of 459 with the guard, which was fitted on the same libraries). The thresholds are provisional until validated on real data. Benchmark precision per tier is in Appendix A; the older c5 and legacy schemes are in Appendix B; the plain-language version of this section, with the symbol tables, is [docs/READING_RESULTS.md](docs/READING_RESULTS.md).
 
 **The T1 guard (`c6_t1_guard`, default on; wizard: Advanced page, "Tier 1 guard").** A species-level row (species, subspecies or strain) that would be T1 is capped at **T2** when either (a) its ecological-plausibility category is exactly `genus_only_neutral` (the regional or fossil table has the genus but no species-level record), or (b) a same-family sister species or genus of the same sample has at least `c6_t1_guard_sister_ratio` (20) times its direct reads and its median fragment is at least `c6_t1_guard_frag_diff_nt` (7) nt shorter than the sister's (a rare relative's short reads standing in for an abundant sister). The rule changes only the tier shown and exported: no read assignment, call or count changes. The reason is stored per taxon in the `tier_guard_reason` column (empty when the guard did not fire) and shown as "capped at T2: ..." in the node details, tooltip and explainer. It never fires without a regional table or when plausibility was not run (part a needs the category to be present), when a median fragment length is not recorded, or above species rank; part (b) needs the taxonomy and the other taxa of the same sample. Set `c6_t1_guard = false` (wizard toggle off) to reproduce unguarded tiers: with the guard off the tiers and the read assignments are identical to the previous build (the output files are not byte-identical, because they gain the `tier_guard_reason` column, empty with the guard off, and record the four `c6_t1_guard*` keys among the run parameters). The rule was chosen after the fact on the simulated benchmark rows (in-sample): over the 14 final libraries it capped 4 of 463 T1 taxa, all three T1 false positives (Albizia odoratissima, Elephas maximus, Lasiorhinus krefftii) and one true positive (Carex gibba, which stays in T2). Benchmark tables in this manual are given without the guard unless stated; see `docs/READING_RESULTS.md`.
 
@@ -2495,7 +2512,7 @@ Right-clicking any node and selecting **Inspect reads** opens the read inspector
 
 The inspector is particularly useful for adjudicating borderline taxa — if all the reads for a suspicious taxon are 25 bp and show no damage, that is far less convincing than 60–80 bp reads with strong terminal damage.
 
-**The large alignment window ("Large view alignment").** The button in the inspector header opens a resizable, zoomable alignment window for the selected taxon (several can be open). Zoomed out it shows read depth, zoomed in it shows each read, and at 8 px per base it shows letters. Reading the letters needs each read's strand; files written by current versions store it, and for older files the window looks it up in the reference with `blastdbcmd`, for the reads on screen only, in the background. The NT BLAST database is located in this order: the choice remembered from **Reference database...** (QSettings key `alignment/blastdb`), the environment variable `FILLET_NT_BLASTDB`, the database recorded in the file (`pipeline_params`, `classify/blast_db_dir`), then the standard snapshot location. The status bar says which database is used and whether lookups are running or failed. The gene track reads GenBank records cached under `~/.cache/fillet/annotations` (or `$FILLET_ANNOT_CACHE`); **Fetch annotations** downloads one record from NCBI efetch only after you confirm the dialog, which shows the address and a size estimate. The **View** and **Tracks** menus set the display mode (dots for matches, letters, letters only at differences), base colour scheme (standard, Clustal-like, colour-blind-safe, monochrome), mismatch highlight, read order (start, identity, posterior, strand, damage), row height, letter size, kb or bp ruler, background shading by identity, a crosshair column, and which tracks (overview, coverage, reference, consensus or sequence logo, genes) are shown; the choices are remembered and used by the PNG/SVG export. A horizontal scroll bar tracks the visible range; pointing at a read outlines it and shows its ID, identity and strand; clicking opens the read popup (wrapped, selectable text with copy buttons). On a large reference the window stays responsive: opening, reading the reference list, indexing, loading reads, strand lookups, letter decoding, reference-letter fetches and the gene track all run in the background (the bottom bar names the step and has a Cancel button), a paint draws at most 3,000 read boxes (an even subset with the note "showing N of M reads at this zoom; zoom in"), the picture stays in place with an "updating" line while the reads of a new view load, and windows already seen are kept so panning back is immediate.
+**The large alignment window ("Large view alignment").** The button in the inspector header opens a resizable, zoomable alignment window for the selected taxon (several can be open). Zoomed out it shows read depth, zoomed in it shows each read, and at 8 px per base it shows letters. Reading the letters needs each read's strand; files written by current versions store it, and for older files the window looks it up in the reference with `blastdbcmd`, for the reads on screen only, in the background. The NT BLAST database is located in this order: the choice remembered from **Reference database...** (QSettings key `alignment/blastdb`), the environment variable `FILLET_NT_BLASTDB`, the database recorded in the file (`pipeline_params`, `classify/blast_db_dir`); there is no built-in default, so if none of these is set the window says no reference database is configured (set `FILLET_NT_BLASTDB` or use **Reference database...**). The status bar says which database is used and whether lookups are running or failed. The gene track reads GenBank records cached under `~/.cache/fillet/annotations` (or `$FILLET_ANNOT_CACHE`); **Fetch annotations** downloads one record from NCBI efetch only after you confirm the dialog, which shows the address and a size estimate. The **View** and **Tracks** menus set the display mode (dots for matches, letters, letters only at differences), base colour scheme (standard, Clustal-like, colour-blind-safe, monochrome), mismatch highlight, read order (start, identity, posterior, strand, damage), row height, letter size, kb or bp ruler, background shading by identity, a crosshair column, and which tracks (overview, coverage, reference, consensus or sequence logo, genes) are shown; the choices are remembered and used by the PNG/SVG export. A horizontal scroll bar tracks the visible range; pointing at a read outlines it and shows its ID, identity and strand; clicking opens the read popup (wrapped, selectable text with copy buttons). On a large reference the window stays responsive: opening, reading the reference list, indexing, loading reads, strand lookups, letter decoding, reference-letter fetches and the gene track all run in the background (the bottom bar names the step and has a Cancel button), a paint draws at most 3,000 read boxes (an even subset with the note "showing N of M reads at this zoom; zoom in"), the picture stays in place with an "updating" line while the reads of a new view load, and windows already seen are kept so panning back is immediate.
 
 ### 11.9 The Virtual Unclassified Branch
 
@@ -2659,6 +2676,31 @@ When multiple samples share a `group_id` and `--shared-db-dir` is specified, Fil
 This dramatically reduces database build time for multi-sample projects where all samples likely contain overlapping sets of taxa. A 5-sample site study that would require 5 independent database builds (5 × 12 hours) instead requires 1 shared build (~14 hours, slightly larger due to the union taxid set).
 
 The tradeoff: the shared database may be larger than any individual database, and it will include references for taxa not actually present in some samples — this is harmless for classification (reads from sample A simply produce no hits to sample B's taxa) but wastes some disk space and build time.
+
+**Opt-in: the RefKing locus fix (`--refking-locus-fix`, `--refking-locus-cap N`).** Off by default in 1.1.x, so a default
+build is byte-for-byte the v1.1.0 selection. Why it exists: the false-positive review of the benchmark libraries found
+that the default Tier-4 barcode keyword set does not recognise several plant plastid marker loci. A record such as
+`Allocasuarina thalassoscopica trnH-psbA intergenic spacer` (444 bp) falls to Tier 7 (short GenBank), whose cap is 0, so the
+locus never enters the reference. Reads from that locus then resolve to a relative, which accounted for about 5,875
+"locus-lost" false-positive reads in the Australia and Patagonia libraries (4,696 for Allocasuarina alone, surfacing as a
+Casuarina false positive). With the option on, the shared-DB build:
+
+- recognises the plastid loci `psbA-trnH` (also written `trnH-psbA`, `trnH(GUG)-psbA`, `psbA/trnH`, with any dash), `trnS-trnG`,
+  `rpl32-trnL`, `atpF-atpH`, `trnS-psbZ`, `ycf6-psbM`, and the gene loci `ndhF`, `rps16`, `rpl16`, `rpoB`, `rpoC1`, `rpoC2`,
+  `ycf1`, `accD` (gene-name loci only when the title also says chloroplast, plastid or plastome, because the same gene names occur
+  in bacteria and nuclear genomes), and treats them as Tier-4 barcodes;
+- keeps at most `--refking-locus-cap` records per locus per taxon (default 2; the named constant is
+  `REFKING_LOCUS_CAP_DEFAULT`). The notes behind the fix recommend 1 or 2: psbA-trnH alone is about 176,000 plant records in the NT
+  snapshot used, so an uncapped fix would grow the database sharply, while 1-2 per locus still gives every taxon a record for each locus.
+  Records are ordered RefSeq first, then longest, then by accession, so reselection is reproducible;
+- writes `<shared-db-prefix>.locus_completeness.json` (a build manifest, `artifact_type: last_db_locus_report`, with the full report in
+  `source.locus_completeness`) and `.locus_completeness.tsv`: the loci requested, and for each locus the candidate records found, kept,
+  dropped by the cap and dropped by other filters, the taxa with candidates and those that kept none, plus the loci with no
+  records at all.
+
+It changes which references enter the database and therefore the classification results, so use it only for a deliberate comparison until
+the validation rerun has been approved. It applies to the shared LAST database only (not to `--no-shared-db`, not to `fillet
+metagenome`, and not to the KrakenUniq screening database).
 
 ### 12.7 Parallel Sample Processing (`--threads-per-sample`)
 
@@ -2920,7 +2962,7 @@ eco_support_min_tier = "nearby"   # "native", "nearby" (default) or "broad"
 
 ### 13.3 `fillet assembly-candidates` — Assembly readiness assessment
 
-Analyses the current classification results and tiers each organism by estimated suitability for reference-mapped or de novo genome assembly. Fillet classifies a conservative subset of mappable reads (conserved regions get LCA-elevated away from species level), so raw read counts are corrected by genome-type factors before estimating coverage:
+Analyses the current classification results and assigns each organism a coverage class (A-D) for suitability for reference-mapped or de novo genome assembly. Fillet classifies a conservative subset of mappable reads (conserved regions get LCA-elevated away from species level), so raw read counts are corrected by genome-type factors before estimating coverage:
 
 | Genome type | Correction factor | Rationale |
 |-------------|------------------|-----------|
@@ -2929,20 +2971,21 @@ Analyses the current classification results and tiers each organism by estimated
 | Bacterial genome | 2.5× | Empirical median ~1.3×; 2.5× includes a preprocessing buffer |
 | Nuclear (eukaryote) | 7.0× | Rough estimate; highly variable (20–1000× range observed in testing) |
 
-**Tiers**: Tier order (A–D) is for `--min-tier` filtering purposes only, NOT a quality ranking — D is a distinct "exceptionally well covered" category, not "worse than C" or "detection-only."
+**Coverage classes (A-D)**: the class is computed from the exact base-level depth of the taxon's primary reference, using all of the taxon's directly assigned reads. It is display/export only (classification never reads it) and is a different scale from the T1-T6 evidence tiers. The class order (A-D) is also what `--min-tier` filters on (A is best; D is not a candidate).
 
-| Tier | Criteria | Interpretation |
-|------|----------|----------------|
-| A | ≥50 direct reads, ≥8 windows, stk ≤ 0.50 (mito) — or ≥200 reads, ≥30 windows, stk ≤ 0.30 (bacteria); genome-type-specific thresholds, see `assembly_readiness.py`'s `DEFAULT_THRESHOLDS` | High-confidence assembly candidate |
-| B | ≥15 reads, ≥3 windows (mito) — or ≥50 reads, ≥8 windows (bacteria) | Partial coverage — worth attempting |
-| C | Below B thresholds | Low coverage; de novo unlikely to succeed |
-| D | Very high estimated depth (≥20×) AND breadth (genome-type-specific threshold) | De novo assembly viable, not just reference-mapped — rare in aDNA, mostly seen in well-preserved bacterial genomes. |
-| COMPETITIVE | Two or more species in the same genus are both Tier A/B and have `direct_conflicted_fraction` > 0.30 | Do not assemble independently; reads are ambiguous between species |
+| Class | Criterion | Interpretation |
+|-------|-----------|----------------|
+| A | ≥80% of the reference covered at ≥3× | Assembly candidate (reference-mapped assembly viable) |
+| B | ≥80% at ≥1×, or ≥50% at ≥3× (not A) | Partial coverage; worth attempting |
+| C | ≥50% at ≥1× (not A/B) | Low coverage; unlikely to assemble well |
+| D | <50% of the reference covered at ≥1× | Not a candidate |
+| ? | fewer than 10 direct reads, or no alignment coordinates | Coverage not evaluated |
+| COMPETITIVE | Two or more species in the same genus are both class A/B and have `direct_conflicted_fraction` > 0.30 | Do not assemble independently; reads are ambiguous between species |
 
 ```bash
 fillet assembly-candidates results/MySample/Libraries/MySample.fillet
 
-# Filter to Tier A/B bacteria only:
+# Filter to coverage class A/B bacteria only:
 fillet assembly-candidates MySample.fillet \
     --kingdom bacteria --min-tier B --format tsv --output candidates.tsv
 ```
@@ -3452,7 +3495,7 @@ The following are documented behaviours that were reviewed and deliberately kept
 - **Damage scoring with LAST alignments.** Under the default whole-read alignment (`lastal -T 1`) terminal deamination stays in the alignment and damaged libraries cross `damage_mode = "auto"`'s threshold of 0.05 (a full Yukon library: 0.0665). Only with local alignment (`--no-last-whole-read`) and damage recovery off is terminal deamination largely clipped out of the alignment, so damaged libraries score only about 0.015-0.045 and `auto` treats essentially every library as modern; damage-aware scoring is then inactive. Runs made before whole-read became the default used local alignment.
 - **`mean_damage_score` is biased low.** It averages per-read rates and counts termini without a reference C/G as zero, so it reads about 0.7 times the pooled terminal rate and is GC-dependent (14-44% low between GC 0.65 and 0.30; these figures were measured on local alignments and not re-measured under whole-read alignment); compare damage between taxa using `terminus_ct_5p` and `terminus_ga_3p`.
 - **Single-stranded libraries.** The damage model assumes double-stranded library preparation (C to T at 5', G to A at 3'); for single-stranded libraries the 3' C to T signal is not counted, so damage scores, the Damage spoke and damage-based tiers understate authenticity.
-- **Tier 1 is selective in damaged libraries, and unreachable in undamaged ones.** Under the default scheme (`c6`) evidence tier 1 needs every assessable line met and at least five lines assessable; in a library with no damage (or a UDG-treated one) damage cannot be judged and no taxon is better than Tier 2. In the simulated benchmark (twelve libraries) Tier 1 held about a third of the taxa (35.3%) and 50.5% of the direct reads; 1 of 361 Tier 1 taxa was a false positive (a sister-species call with every assessable line met, East Africa) and none of 190 in Tier 2, so Tier 1 is strongly supported, not a guarantee (Tier 2 tolerates only a moderate Coverage shortfall, which above species rank can be a stacking warning; any other unmet line, or a stacking warning at species rank or below, gives Tier 3; a stacking warning never gives Tier 1). The scheme is provisional until validated on real data (c5: Tier 1 needed at least three lines, flagged was tier 0; legacy: four lines plus a mean damage score of at least 0.05). The Robustness threshold (0.70) rests on a weak signal in the benchmark.
+- **Tier 1 is selective in damaged libraries, and unreachable in undamaged ones.** Under the default scheme (`c6`) evidence tier 1 needs every assessable line met and at least five lines assessable; in a library with no damage (or a UDG-treated one) damage cannot be judged and no taxon is better than Tier 2. In the simulated benchmark (14 libraries) Tier 1 held 37.0% of the taxa and 53.9% of the direct reads; before the Tier 1 guard 3 of 463 Tier 1 taxa were false positives (sister-species or sister-genus calls with every assessable line met; 0 of 459 with the guard, which was fitted on the same libraries), so Tier 1 is strongly supported, not a guarantee (Tier 2 tolerates only a moderate Coverage shortfall, which above species rank can be a stacking warning; any other unmet line, or a stacking warning at species rank or below, gives Tier 3; a stacking warning never gives Tier 1). The scheme is provisional until validated on real data (c5: Tier 1 needed at least three lines, flagged was tier 0; legacy: four lines plus a mean damage score of at least 0.05). The Robustness threshold (0.70) rests on a weak signal in the benchmark.
 - **The default gate acts mainly as a read-count threshold.** The v1 side of the default composite gate (0.20; the only side that judges species and genus rows) behaves mainly as a read-count threshold: on genome-scale references a taxon needs roughly 300-1,000 evidence reads to pass regardless of damage or coverage shape, so genuine low-abundance taxa are often removed or rolled up to an ancestor (27-40% of correct species in default-mode simulations). Any real damage weight was measured to admit 3 to 12 times more FP than TP, so this was left as is.
 - **Gate scales differ.** The GUI Damage spoke (pooled terminal rate scaled by 0.10) and the default gate (raw `mean_damage_score`, which under local alignment contributed a near-constant 0.004 to 0.007 of the score, about 2-3% of its 0.15 nominal weight; whole-read alignment raises the raw score, so the contribution is larger but was not re-measured) use different scales, so a strong Damage spoke does not mean damage helped a taxon pass the gate.
 - **Internal rows can be removed by the gate.** The composite gate judges internal nodes on their own direct reads, so correct genus, family or order rows can be removed and their reads re-attached to a higher surviving ancestor; this coarsens the taxon summary and MEGAN tables but does not add false positives.
@@ -3595,9 +3638,9 @@ The following are documented behaviours that were reviewed and deliberately kept
 
 ---
 
-*This manual documents Fillet v1.1.0. The algorithmic descriptions in Sections 7–9 describe the core classification logic, which is stable across versions.*
+*This manual documents Fillet v1.1.1. The algorithmic descriptions in Sections 7–9 describe the core classification logic, which is stable across versions.*
 
-*For the latest changes, see `CHANGELOG.md` in the repository. For questions and bug reports, open an issue at the TackleBox GitHub repository or use `Help → Report a Bug` in the GUI.*
+*For the latest changes, see `CHANGELOG.md` in the repository. For questions and bug reports, open an issue at the Fillet GitHub repository (https://github.com/tjmurchie/Fillet/issues) or use `Help → Report a Bug` in the GUI.*
 
 ---
 
@@ -3605,32 +3648,35 @@ The following are documented behaviours that were reviewed and deliberately kept
 
 The benchmark libraries are defined in Appendix C. All numbers are from simulated data.
 
-**What to expect (c6, measured on the simulated benchmark libraries).** In the final gated outputs of the nine earlier simulated benchmark libraries (694 reported taxa), **T1 holds about a third of the taxa (235, 33.9%) and 46.5% of the direct reads**, T2 holds 147 taxa (21.2%; 22.7% of the direct reads) and T3 holds 308 (44.4%; 30.8%); T1 and T2 together are 382 taxa (55.0%) and 69.2% of the direct reads. Over all twelve final libraries (1,023 taxa; the nine plus Yukon_up_bac_euk_damage, New Zealand and East Africa) T1 holds 361 taxa (35.3%; 50.5% of the direct reads), T2 190 (18.6%; 17.2%) and T3 467 (45.6%; 32.2%). The shares depend on the data and the thresholds; they are not a fixed property. None reach T1 in undamaged libraries (they are capped at T2 by design). Of the 242 exact-species true positives in these libraries, 161 (66.5%) are in T1, 54 (22.3%) in T2 and 26 (10.7%) in T3 (one more in T4). The true positives that sit lower are mostly nodes above species or species named from a close relative (no Identity line, or low Identity, and often Coverage or Robustness unmet), and exact-species taxa with a weak Coverage or Posterior line. **A stacking warning (a stacked-locus or high-SES warning) never gives T1. At species rank and below it also excludes T2 (T3 at best); above species rank (genus, family, order, class, nodes without a resolved rank) it is allowed in T2 when it is the taxon's only shortfall** (in the twelve libraries this moved 117 true higher-rank taxa, all near-correct calls, from T3 to T2 and changed no T1 taxon; 17 more warned higher-rank taxa stay in T3 because their displayed Coverage after the stacking penalty is below 0.25). Use C, A, plausibility and the blanks to rank taxa; use the tier as a quick tally and to spot the taxa with weak support. For a merged multi-sample node the tier shown is the worst across samples and n/N comes from that same sample.
+**What to expect (c6, measured on the simulated benchmark libraries).** In the final gated outputs of the 14 final simulated libraries (1,242 reported taxon calls; v1.1.0, T1 guard on), **T1 holds 459 taxa (37.0%) and 53.9% of the direct reads**, T2 holds 227 taxa (18.3%; 15.4% of the direct reads), T3 holds 551 (44.4%; 30.7%) and T4 holds 5; T1 and T2 together are 686 taxa (55.2%) and 69.3% of the direct reads. The nine calibration libraries (694 taxa) hold T1 234 (33.7%), T2 148 (21.3%), T3 308 (44.4%) and T4 4 (0.6%); the five other libraries (Yukon_up_bac_euk_damage, New Zealand, East Africa, Marine and Australia; 548 taxa) hold T1 225 (41.1%), T2 79 (14.4%), T3 243 (44.3%) and T4 1 (0.2%). The shares depend on the data and the thresholds; they are not a fixed property. None reach T1 in undamaged libraries (they are capped at T2 by design). Of the 410 exact-species true positives in these libraries, 313 (76.3%) are in T1, 59 (14.4%) in T2 and 36 (8.8%) in T3 (two more in T4). The true positives that sit lower are mostly nodes above species or species named from a close relative (no Identity line, or low Identity, and often Coverage or Robustness unmet), and exact-species taxa with a weak Coverage or Posterior line. **A stacking warning (a stacked-locus or high-SES warning) never gives T1. At species rank and below it also excludes T2 (T3 at best); above species rank (genus, family, order, class, nodes without a resolved rank) it is allowed in T2 when it is the taxon's only shortfall** (in the benchmark this moved true higher-rank taxa, all near-correct calls, from T3 to T2 and changed no T1 taxon; counts are in the preprint; other warned higher-rank taxa stay in T3 because their displayed Coverage after the stacking penalty is below 0.25). Use C, A, plausibility and the blanks to rank taxa; use the tier as a quick tally and to spot the taxa with weak support. For a merged multi-sample node the tier shown is the worst across samples and n/N comes from that same sample.
 
-**Observed precision per tier (simulated benchmark, default thresholds, final gated outputs).** Tiers describe called taxa after the classifier's gates; lower tiers (T3-T5) are not an FP-free guarantee. Taxa are classed by the composition of their scored reads (false positive = false-positive reads outnumber true and near-true reads); only taxa with direct reads and scored reads are counted. The table gives the nine earlier libraries (694 taxa), the libraries used to calibrate the tier thresholds: Yukon (six libraries), Patagonia, Ontario and Western Europe. The twelve-library totals (the nine plus Yukon_up_bac_euk_damage, New Zealand and East Africa) follow it.
+**Observed precision per tier (simulated benchmark, default thresholds, final gated outputs, v1.1.0 with the T1 guard).** Tiers describe called taxa after the classifier's gates; lower tiers (T3-T5) are not an FP-free guarantee. Taxa are classed by the composition of their scored reads (false positive = false-positive reads outnumber true and near-true reads); only taxa with direct reads and scored reads are counted. The first table gives the nine calibration libraries (694 taxa): Yukon (six libraries), Patagonia, Ontario and Western Europe. The second gives all 14 final libraries (1,242 taxa; the nine plus Yukon_up_bac_euk_damage, New Zealand, East Africa, Marine and Australia). T1 and T2 are in-sample, because the T1 guard was fitted on these libraries. The per-tier share of false-positive reads is given in the preprint.
 
-| Tier | Taxa (share) | Share of direct reads | Exact-species / near true positives | False-positive taxa | FP read share within the tier |
-|---|---|---|---|---|---|
-| T1 | 235 (33.9%) | 46.5% | 161 / 74 | 0 | 0.005% |
-| T2 | 147 (21.2%) | 22.7% | 54 / 93 | 0 | 0.028% |
-| T3 | 308 (44.4%) | 30.8% | 26 / 281 | 1 (0.32%) | 0.130% |
-| T4 | 4 (0.6%) | 0.0% | 1 / 3 | 0 | 1.06% (11 reads) |
-| T5 | 0 | | | | |
-| T6 | 0 | | | | |
+Nine calibration libraries (694 taxa; in-sample):
 
-All twelve final libraries (1,023 taxa):
+| Tier | Taxa (share) | Exact-species / near true positives | False-positive taxa |
+|---|---|---|---|
+| T1 | 234 (33.7%) | 160 / 74 | 0 |
+| T2 | 148 (21.3%) | 55 / 93 | 0 |
+| T3 | 308 (44.4%) | 26 / 282 | 0 |
+| T4 | 4 (0.6%) | 1 / 3 | 0 |
+| T5, T6 | 0 | | |
 
-| Tier | Taxa (share) | Share of direct reads | Exact-species / near true positives | False-positive taxa | FP read share within the tier |
-|---|---|---|---|---|---|
-| T1 | 361 (35.3%) | 50.5% | 251 / 109 | 1 (0.28%) | 0.007% |
-| T2 | 190 (18.6%) | 17.2% | 57 / 133 | 0 | 0.040% |
-| T3 | 467 (45.6%) | 32.2% | 35 / 429 | 3 (0.64%) | 0.374% |
-| T4 | 5 (0.5%) | 0.0% | 2 / 3 | 0 | 0.80% (11 reads) |
-| T5, T6 | 0 | | | | |
+All 14 final libraries (1,242 taxa):
 
-The false-positive taxa: one in T1 (East Africa, Elephas maximus, called from reads of the true species Loxodonta africana; a sister species in the same family; 121 of its 143 direct reads were false-positive reads, 0.029% of the T1 scored reads of that library; all six assessable evidence lines met) and three in T3 (New Zealand, Emeus and Emeus crassus, called from reads of the little bush moa Anomalopteryx didiformis, a confamilial genus, Posterior and Robustness unmet; Patagonia, a species-rank Camelidae sp. node with a weak Posterior and Robustness).
+| Tier | Taxa (share) | Share of direct reads | Exact-species / near true positives | False-positive taxa |
+|---|---|---|---|---|
+| T1 | 459 (37.0%) | 53.9% | 313 / 146 | 0 |
+| T2 | 227 (18.3%) | 15.4% | 59 / 165 | 3 |
+| T3 | 551 (44.4%) | 30.7% | 36 / 511 | 4 |
+| T4 | 5 (0.4%) | 0.0% | 2 / 3 | 0 |
+| T5, T6 | 0 | | | |
 
-Across the twelve libraries 1 of 361 T1 taxa was a false positive (0 of 190 in T2, 3 of 467 in T3). **A tier cannot catch a call to a near-identical sister species:** reads of one species can be explained about equally well by a close relative in the reference, and then every evidence line (damage, coverage, reads, posterior, robustness, identity) can be met for the wrong species, as for Elephas maximus. T1 therefore means "strongly supported", not a guarantee. In-sample and out-of-sample: the nine libraries used to calibrate the tier thresholds and the classifier defaults gave 0 of 235 T1, 0 of 147 T2 and 1 of 308 T3 false-positive taxa, an in-sample observation. New Zealand and East Africa were not used for any tuning, so they are an out-of-sample check of the tier calibration: T1 had 0 of 40 false-positive taxa in New Zealand and 1 of 48 in East Africa (the Elephas case), T2 0 of 31, and T3 2 of 91 (both New Zealand, Emeus taxa). The plain wording (T1 "strongly supported", T2 "very likely", T3 "likely", T4 "potentially", T5 "possibly, interpret cautiously") follows the observed ordering; T3-T5 are not an FP-free guarantee either. T6 was empty in these libraries (no blank control, no contaminant list).
+Precision (taxa that are not false positives) is 100% in T1 (459 of 459), 98.7% in T2 (224 of 227), 99.3% in T3 (547 of 551) and 100% in T4 (5 of 5). Before the T1 guard (the benchmark run), T1 held 463 taxa with 3 false positives (precision 99.4%); the guard demoted those three and 1 true T1 call.
+
+The seven false-positive taxa all fall in the five non-calibration libraries (7 of 548 taxa, against 0 of 694 in the nine calibration libraries), and all are sister-genus calls within the correct family (four species-rank, three genus-rank). With the guard, three are in T2 (East Africa, Elephas maximus, called from reads of the true species Loxodonta africana, a sister species, every assessable evidence line met; Australia, Albizia odoratissima, whose true plastome is absent from the database; Australia, Lasiorhinus krefftii, called from reads of the far more abundant Vombatus ursinus) and four are in T3 (New Zealand, Emeus and Emeus crassus, called from reads of Anomalopteryx didiformis; Marine, Gephyrocapsa; Australia, Casuarina). The Patagonian Camelidae sp. PDM-2021 node is counted as a true positive (correct at family level). The sources are tabulated in the preprint (Supplementary Table S19).
+
+Across the 14 final libraries 3 of 463 T1 taxa were false positives before the T1 guard and 0 of 459 with it (the guard also demoted 1 true T1 call; with the guard 3 of 227 in T2 and 4 of 551 in T3; the guard was fitted post hoc on the same libraries). **A tier cannot catch a call to a near-identical sister species:** reads of one species can be explained about equally well by a close relative in the reference, and then every evidence line (damage, coverage, reads, posterior, robustness, identity) can be met for the wrong species, as for Elephas maximus. T1 therefore means "strongly supported", not a guarantee. In-sample: the nine calibration libraries had no false-positive taxon in any tier, and all seven false-positive taxa were in the five other libraries (7 of 548 taxa). Those five are not an independent test of the tier calibration either: the T1 guard was fitted on all 14 libraries, and Australia supplies two of the three T1 false positives the guard was designed around. The plain wording (T1 "strongly supported", T2 "very likely", T3 "likely", T4 "potentially", T5 "possibly, interpret cautiously") follows the observed ordering; T3-T5 are not an FP-free guarantee either. T6 was empty in these libraries (no blank control, no contaminant list).
 
 ## Appendix B. Older Tier Schemes (Files From Earlier Versions)
 

@@ -175,24 +175,22 @@ def test_coverage_gutter_text_never_overlaps_tracks_or_itself(width):
     v.load_coverage(_cov_subjects(), "Urocitellus parryii " + "x" * 80)
     app.processEvents()
     assert v.transform().m11() == pytest.approx(1.0), "view must not be horizontally scaled (gutter is fixed px)"
+    # 1.1.1: the per-reference text lives in the LEFT column's own scene (a fixed-px column; zero document margins)
     gutter = []
-    for it in v._scene.items():
+    for it in v._left_scene.items():
         if not isinstance(it, QGraphicsTextItem) or not (it.flags() & it.ItemIgnoresTransformations):
             continue
         x = it.pos().x()
         r = it.boundingRect()
-        if x < cp._LABEL_W - 1:           # a gutter label (axis ticks / right-side labels start further right)
-            if it.pos().y() < cp._AXIS_H:        # the x-axis tick row (its "0" is centred on the track start)
-                continue
-            gutter.append((it, x, x + r.width(), it.pos().y(), it.pos().y() + r.height()))
+        gutter.append((it, x, x + r.width(), it.pos().y(), it.pos().y() + r.height()))
     assert len(gutter) >= 6
     for it, x0, x1, *_ in gutter:
-        assert x1 <= cp._LABEL_W + 0.5, f"gutter text runs into the tracks: {it.toPlainText()!r} ends at {x1}"
+        assert x1 <= v._lw + 0.5, f"details text runs out of the left column: {it.toPlainText()!r} ends at {x1}"
     for i, a in enumerate(gutter):
         for b in gutter[i + 1:]:
             ox = min(a[2], b[2]) - max(a[1], b[1])
-            oy = (min(a[4], b[4]) - 4) - (max(a[3], b[3]) + 4)      # glyph boxes: QGraphicsTextItem adds ~4 px margins
-            assert not (ox > 1 and oy > 0.5), f"overlapping gutter labels {a[0].toPlainText()!r} / {b[0].toPlainText()!r}"
+            oy = min(a[4], b[4]) - max(a[3], b[3])
+            assert not (ox > 1 and oy > 1.0), f"overlapping detail labels {a[0].toPlainText()!r} / {b[0].toPlainText()!r}"
     v.close()
 
 
@@ -202,7 +200,7 @@ def test_coverage_long_name_is_elided_with_full_text_in_tooltip():
     _app()
     v = cp.CoverageGraphicsView()
     v.load_coverage(_cov_subjects(), "T")
-    long_ = [i for i in v._scene.items() if isinstance(i, QGraphicsTextItem) and i.toPlainText().endswith("…")
+    long_ = [i for i in v._left_scene.items() if isinstance(i, QGraphicsTextItem) and i.toPlainText().endswith("…")
              and "Urocitellus" in i.toPlainText()]
     assert long_ and "really long reference title" in long_[0].toolTip()
 
@@ -212,13 +210,46 @@ def test_coverage_long_name_is_elided_with_full_text_in_tooltip():
 def test_posterior_thresholds_have_a_single_source():
     from fillet import posterior_zones as pz
     from fillet.gui import auth_panel as ap, coverage_panel as cp, tree_graphics as tg
-    assert (pz.HIGH_MIN, pz.MODERATE_MIN, pz.LOW_MIN) == (0.90, 0.70, 0.50)
-    for p in (0.99, 0.90, 0.89, 0.70, 0.69, 0.50, 0.49, 0.0):
-        assert ap._posterior_color(p) == pz.posterior_hex(p)
-        want = {"High": cp.C_GREEN, "Moderate": cp.C_YELLOW, "Low": cp.C_ORANGE, "Weak": cp.C_RED}[pz.posterior_word(p)]
-        assert cp._posterior_color(p).name() == want.name()
+    from fillet import authenticity_spokes as S
+    from fillet.gui import spider_widget as sw
+    # taxon mean posterior: ONE scale = the RELIC Posterior spoke and its zones (colour == wedge colour everywhere)
+    for p in (0.99, 0.96, 0.95, 0.92, 0.916, 0.90, 0.89, 0.88, 0.84, 0.83, 0.70, 0.0):
+        wedge = sw._zone_solid(S.posterior_spoke_value(p)).name().lower()
+        assert ap._posterior_color(p).lower() == wedge == pz.posterior_hex(p).lower(), p
         node = SimpleNamespace(reads=5, data={"metrics": {"mean_posterior": p}})
-        assert tg._metric_color(node, "posterior").name() == want.name(), p     # tree used 0.4 for orange before W55
+        assert tg._metric_color(node, "posterior").name().lower() == wedge, p
+    # per-READ posteriors (coverage stripes) keep their own read-level cut-offs
+    assert (pz.READ_HIGH_MIN, pz.READ_MODERATE_MIN, pz.READ_LOW_MIN) == (0.90, 0.70, 0.50)
+    for p in (0.99, 0.90, 0.89, 0.70, 0.69, 0.50, 0.49, 0.0):
+        want = (cp.C_GREEN if p >= 0.9 else cp.C_YELLOW if p >= 0.7 else cp.C_ORANGE if p >= 0.5 else cp.C_RED)
+        assert cp._posterior_color(p).name() == want.name()
+
+
+def test_posterior_plot_colour_equals_relic_wedge_colour_for_panthera_like_taxon():
+    """Panthera: mean posterior 0.916 -> spoke 0.58; the plot dot must be the wedge's colour, not 'green'."""
+    from fillet import auth_plots as AP, authenticity_spokes as S
+    from fillet.gui import spider_widget as sw
+    v = S.posterior_spoke_value(0.916)
+    assert abs(v - 0.58) < 1e-9
+    assert S.zone_for(v) != "green"
+    pt = SimpleNamespace(posterior=0.916)
+    assert AP.zone_color_posterior(pt).lower() == sw._zone_solid(v).name().lower()
+    # and a second spoke touched: the Damage-vs-Coverage spoke plots use the same zone palette as the wedge
+    for sv in (0.05, 0.3, 0.5, 0.7, 0.95):
+        assert AP.zone_color_spoke(sv).lower() == sw._zone_solid(sv).name().lower()
+
+
+def test_posterior_band_edges_are_the_raw_equivalents_of_the_spoke_zone_edges():
+    from fillet import authenticity_spokes as S, posterior_zones as pz
+    edges = [lo for lo, _w, _c in pz.POSTERIOR_BANDS[:-1]]
+    assert [round(e, 3) for e in edges] == [0.96, 0.92, 0.88, 0.84]
+    for (zone, sv), (lo, _w, col) in zip(S.ZONE_LOWER_BOUNDS, pz.POSTERIOR_BANDS):
+        assert abs(S.posterior_spoke_value(lo) - sv) < 1e-6 or sv == 0.0
+        assert col == pz.ZONE_HEX[zone]
+    # each side of every edge lands in the zone the spoke says
+    for e, (zone, _sv) in zip(edges, S.ZONE_LOWER_BOUNDS):
+        assert pz.posterior_zone(e + 1e-6) == zone
+    assert pz.TIER_PASS_MARK == 0.90 and pz.LEGEND_TITLE.startswith("Posterior (RELIC scale")
 
 
 def test_auth_zone_lines_match_dot_colour_thresholds():
@@ -233,21 +264,24 @@ def test_auth_zone_lines_match_dot_colour_thresholds():
     panel.load_node(node)
     ax1 = panel._fig.axes[0]
     ys = sorted(float(l.get_ydata()[0]) for l in ax1.lines if len(set(l.get_ydata())) == 1 and l.get_linestyle() == "--")
-    assert [round(y, 2) for y in ys] == [0.50, 0.70, 0.90]
+    # the dashed lines are the RELIC zone edges at their raw-posterior equivalents
+    assert [round(y, 2) for y in ys] == [0.84, 0.88, 0.92, 0.96]
     cols = {round(float(l.get_ydata()[0]), 2): l.get_color() for l in ax1.lines
             if len(set(l.get_ydata())) == 1 and l.get_linestyle() == "--"}
-    assert cols[0.90] == pz.POSTERIOR_BANDS[0][2] and cols[0.70] == pz.POSTERIOR_BANDS[1][2] \
-        and cols[0.50] == pz.POSTERIOR_BANDS[2][2]
+    assert [cols[0.96], cols[0.92], cols[0.88], cols[0.84]] == [b[2] for b in pz.POSTERIOR_BANDS[:4]]
+    # the evidence tier's 0.90 pass mark is a separate DOTTED line with its own label
+    dotted = [float(l.get_ydata()[0]) for l in ax1.lines if len(set(l.get_ydata())) == 1 and l.get_linestyle() == ":"]
+    assert 0.90 in [round(y, 2) for y in dotted]
     texts = " ".join(t.get_text() for t in ax1.texts)
-    assert "High ≥ 0.90" in texts and "Moderate ≥ 0.70" in texts and "Low ≥ 0.50" in texts and "Weak < 0.50" in texts
-    assert "Strong" not in texts
-    # W62: the legend is a figure legend OUTSIDE the axes (it can never collide with an axis label); the band entries
-    # come first, then the size note
+    assert "tier pass mark (default 0.90)" in texts
+    # W62: the legend is a figure legend OUTSIDE the axes; the band entries come first, then the size note
     legend = [t.get_text() for lg in panel._fig.legends for t in lg.get_texts()]
-    assert legend[:4] == [pz.band_label(i) for i in range(4)]
+    assert legend[:5] == [pz.band_label(i) for i in range(5)]
+    assert any(lg.get_title().get_text().startswith("Posterior (RELIC scale: 0.80 = 0, 1.00 = 1)")
+               for lg in panel._fig.legends)
     from fillet.gui.auth_plot_cards import plot_help_text
     _help = plot_help_text(panel.slots[0].spec, panel.slots[0].cfg)
-    assert "0.90" in _help and "0.80" not in _help
+    assert "0.90" in _help and "RELIC Posterior spoke" in _help
 
 
 def test_auth_detail_columns_are_user_resizable_and_never_cut_off():

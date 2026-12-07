@@ -109,6 +109,21 @@ def test_detect_order_and_normalise(tmp_path, monkeypatch):
     assert detect_blast_db(None, explicit=str(tmp_path / "gone")).source == "env"
 
 
+def test_detect_none_when_unconfigured(tmp_path, monkeypatch):
+    from fillet.alnview.refdb import NO_DB_MESSAGE
+    monkeypatch.delenv("FILLET_NT_BLASTDB", raising=False)
+    monkeypatch.delenv("FILLET_ALN_NO_AUTODB", raising=False)
+    c = detect_blast_db(None)
+    assert (c.path, c.source) == (None, "none")
+    assert "FILLET_NT_BLASTDB" in NO_DB_MESSAGE
+    rs = RefSeqProvider()
+    assert rs.blast_db is None and rs.fetch("X.1", 0, 10) is None   # no crash, no subprocess
+    genome, pls = window_payloads(50)
+    prov = AlignmentProvider(write_fillet(tmp_path / "a.fillet", pls))
+    assert prov.blast_db_status()["db"] is None and prov.blast_db_status()["source"] == "none"
+    prov.close()
+
+
 def test_detect_from_file_pipeline_params(tmp_path, monkeypatch):
     monkeypatch.delenv("FILLET_NT_BLASTDB", raising=False)
     d = make_db_dir(tmp_path, "recorded")
@@ -270,12 +285,12 @@ def test_refseq_fetch_error_messages(tmp_path):
     assert rs2.fetch("X.1", 0, 10) is None and "unexpected sequence" in rs2.last_error
 
 
-@pytest.mark.skipif(os.environ.get("FILLET_W61_REAL_DB") != "1", reason="reads a few small ranges from the NAS DB")
+@pytest.mark.skipif(os.environ.get("FILLET_W61_REAL_DB") != "1" or not os.environ.get("FILLET_NT_BLASTDB"),
+                    reason="opt-in: needs FILLET_W61_REAL_DB=1 and FILLET_NT_BLASTDB pointing at the NT snapshot")
 def test_real_blastdbcmd_minus_and_plus(tmp_path):
     """Opt-in: tiny real lookups (<= 50 kb total) against the NT snapshot for the real file's top accession."""
     from fillet.alnview.alignment import resolve_strand
-    from fillet.alnview.refdb import DEFAULT_NT_DB
-    rs = RefSeqProvider(DEFAULT_NT_DB, timeout=60)
+    rs = RefSeqProvider(os.environ["FILLET_NT_BLASTDB"], timeout=60)
     seq = rs.fetch("NC_059785.1", 13047, 13098)
     assert seq == "CGCCCTTATAGGACGACCTCGATTCTCTTCACTAACCTCAATCAACGAAAA"
     hit = {"sseq": "TTTTCGTTGATTGAGGTTAGTGAAGAGAATCGAGGTCGTCCTATAAGGGCG"}

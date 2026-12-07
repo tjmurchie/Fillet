@@ -79,11 +79,22 @@ class FlowLayout(QLayout):
         m = self.contentsMargins()
         area = rect.adjusted(m.left(), m.top(), -m.right(), -m.bottom())
         x, y, line_height = area.x(), area.y(), 0
-        for item in self._items:
+        visible = [it for it in self._items if not (it.widget() is not None and it.widget().isHidden())]
+        last_was_sep = False
+        for idx, item in enumerate(visible):
             widget = item.widget()
-            if widget is not None and widget.isHidden():
-                continue
             hint = item.sizeHint()
+            is_sep = widget is not None and bool(widget.property("flowSeparator"))
+            if is_sep:
+                nxt = next((v for v in visible[idx + 1:] if not (v.widget() is not None and v.widget().property("flowSeparator"))), None)
+                park = x == area.x() or last_was_sep or nxt is None or x + hint.width() > area.right() + 1
+                if not park:                    # the divider must be followed, on the SAME row, by the item it divides
+                    park = x + hint.width() + self._h + nxt.sizeHint().width() > area.right() + 1
+                if park:
+                    if apply:                   # a divider that would start or end a row (or follow another) is parked hidden
+                        item.setGeometry(QRect(QPoint(area.right() + 4000, y), hint))   # right of the parent: clipped, never painted
+                    continue
+            last_was_sep = is_sep
             next_x = x + hint.width() + self._h
             if next_x - self._h > area.right() + 1 and line_height > 0:
                 x = area.x()

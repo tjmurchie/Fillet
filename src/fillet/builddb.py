@@ -1457,6 +1457,31 @@ class RefModeConfig:
     # a nonzero value for plants/fungi specifically, without touching bacteria/
     # animals/eukaryota/viruses' existing (unvalidated-for-this-purpose) behavior.
     barcode_per_locus_cap_override: Optional[int] = None
+    # RefKing locus fix (opt-in, OFF by default in 1.1.x so the frozen v1.1.0
+    # benchmark behaviour is byte-identical when unset; CLI: --refking-locus-fix,
+    # --refking-locus-cap).  When True (and barcode_cap > 0), select_accessions_by_tier()
+    #   (1) recognises plastid spacer/gene marker loci the v1.1.0 Tier-4 keyword set
+    #       misses (psbA-trnH and its aliases, trnS-trnG, rpl32-trnL, atpF-atpH,
+    #       trnS-psbZ, ycf6-psbM, ndhF, rps16, rpl16, rpoB, rpoC1/C2, ycf1, accD --
+    #       see PLASTID_LOCUS_PATTERNS) and promotes them from Tier 5/7 (gbl/gbs, which
+    #       plants/animals cap at 0, i.e. hard exclusion) to Tier 4 "barcode";
+    #   (2) counts each such locus against its own per-taxid budget of
+    #       refking_locus_cap records instead of the flat barcode_cap, with a
+    #       deterministic tie-break (accession) so reselection is reproducible;
+    #   (3) feeds a per-locus completeness report (LocusCompletenessReport).
+    # Motivation (FP R&D 2026-12-01, W101/W107): Allocasuarina psbA-trnH spacers
+    # (e.g. ON594415.1) were silently excluded, leaving ~5,875 locus-lost reads
+    # (Allocasuarina alone 4,696) that fell to the Casuarina false positive.
+    refking_locus_fix: bool = False
+    refking_locus_cap: int = 2  # == REFKING_LOCUS_CAP_DEFAULT (defined below the class)
+
+
+# Default per-taxid, per-locus record cap used by the RefKing locus fix.  The R&D notes
+# (W107 ranked fix 2/3, W180 plan step 2) recommend 1-2: 1 already spreads selection
+# across loci, 2 keeps one redundant deposition per locus as protection against a
+# single odd/chimeric record while bounding DB growth (psbA-trnH alone is ~176k NT plant
+# records, only 32 currently recognised).  2 is the shipped default.
+REFKING_LOCUS_CAP_DEFAULT: int = 2
 
 
 _REF_MODES: Dict[str, "RefModeConfig"] = {
@@ -2167,11 +2192,209 @@ def classify_sequence_tier(accession: str, length: int, title: str) -> Tuple[int
     return (8, "skip")
 
 
+# ---------------------------------------------------------------------------
+# RefKing locus fix (opt-in; RefModeConfig.refking_locus_fix)
+# ---------------------------------------------------------------------------
+# Plastid spacer / gene marker loci that the v1.1.0 Tier-4 keyword set does not
+# recognise (see W101/W107 notes: psbA-trnH alone is ~176k plant NT records of which
+# only 32 were recognised as barcodes; the rest fell to Tier 5/7 whose caps are 0 for
+# plants and animals, i.e. hard exclusion).  Only consulted when the locus fix is on.
+
+# Gene A and gene B joined by a separator ('-', unicode dashes, '/', '_', ',' or the
+# words "to"/"and"), either order, with an optional tRNA anticodon after a tRNA name
+# ("trnH(GUG)-psbA", "trnS-GCU-trnG").
+_LOCUS_SEP = r'(?:\s*[-\u2010-\u2015/_,]\s*|\s+(?:to|and)\s+)'
+_ANTICODON = r'(?:[\s(-]*[ACGTU]{3}\)?)?'
+
+
+def _spacer_pair_re(a: str, b: str) -> "re.Pattern":
+    """Regex for an intergenic spacer between genes *a* and *b*, in either order."""
+    def _g(name: str) -> str:
+        return rf'{name}{_ANTICODON}' if name.lower().startswith("trn") else name
+    return re.compile(
+        rf'\b{_g(a)}{_LOCUS_SEP}{b}\b|\b{_g(b)}{_LOCUS_SEP}{a}\b', re.IGNORECASE,
+    )
+
+
+# (locus name, pattern, requires_plastid_context).  First match wins, spacers before
+# genes.  Gene-name-only loci require "chloroplast"/"plastid"/"plastome" in the title:
+# rps16/rpl16/rpoB/ycf1/accD/ndhF also name bacterial, nuclear or mitochondrial genes
+# (bacterial rpoB barcodes, animal RPL16, ...), whereas the hyphenated spacer names
+# are plastid-specific and need no context.
+PLASTID_LOCUS_PATTERNS: Tuple[Tuple[str, "re.Pattern", bool], ...] = (
+    ("psbA-trnH", _spacer_pair_re("psbA", "trnH"), False),
+    ("trnS-trnG", _spacer_pair_re("trnS", "trnG"), False),
+    ("rpl32-trnL", _spacer_pair_re("rpl32", "trnL"), False),
+    ("atpF-atpH", _spacer_pair_re("atpF", "atpH"), False),
+    ("trnS-psbZ", _spacer_pair_re("trnS", "psbZ"), False),
+    ("ycf6-psbM", _spacer_pair_re("ycf6", "psbM"), False),
+    ("ndhF", re.compile(r'\bndhF\b', re.IGNORECASE), True),
+    ("rps16", re.compile(r'\brps16\b', re.IGNORECASE), True),
+    ("rpl16", re.compile(r'\brpl16\b', re.IGNORECASE), True),
+    ("rpoB", re.compile(r'\brpoB\b', re.IGNORECASE), True),
+    ("rpoC1", re.compile(r'\brpoC1\b', re.IGNORECASE), True),
+    ("rpoC2", re.compile(r'\brpoC2\b', re.IGNORECASE), True),
+    ("ycf1", re.compile(r'\bycf1\b', re.IGNORECASE), True),
+    ("accD", re.compile(r'\baccD\b', re.IGNORECASE), True),
+)
+PLASTID_LOCUS_NAMES: Tuple[str, ...] = tuple(name for name, _p, _c in PLASTID_LOCUS_PATTERNS)
+_PLASTID_CONTEXT_RE = re.compile(r'chloroplast|plastid|plastome', re.IGNORECASE)
+# Subtypes the locus fix may promote to Tier 4 "barcode": long/short GenBank records
+# (hard-excluded for plants/animals) and records already recognised as barcodes.
+# Organelle genomes, nuclear chromosomes, RefSeq mRNA and predicted XM_/XR_
+# transcripts are never touched.
+_LOCUS_FIX_PROMOTABLE_SUBTYPES: frozenset = frozenset(["barcode", "gbl", "gbs"])
+
+
+# Core barcode genes whose presence in a title keeps a record in the ordinary barcode
+# budget instead of being relabelled as a locus record (e.g. "accD-rbcL intergenic
+# spacer", "accD-psaI ... matK").  rbcL/matK/ITS reuse the existing barcode-gene patterns
+# (_BARCODE_PATTERNS, resolved lazily because it is defined later in this module).  COI
+# uses a stricter pattern so isolate/clone names such as "CO1.1" or "CO1-3" do not count
+# as the COI gene.
+_CORE_BARCODE_LOCI: frozenset = frozenset(["rbcL", "matK", "ITS"])
+_CORE_COI_RE = re.compile(
+    r'\bCOI\b|\bCO1\b(?![.\-]?\d)|\bcox\s*[I1]\b|cytochrome\s+c?\s*oxidase\s+subunit\s+[I1]\b',
+    re.IGNORECASE,
+)
+
+
+def _names_core_barcode_gene(title: str) -> bool:
+    """True when *title* names a core barcode gene (rbcL, matK, ITS, COI)."""
+    if _CORE_COI_RE.search(title):
+        return True
+    for pat, locus in _BARCODE_PATTERNS:
+        if locus in _CORE_BARCODE_LOCI and pat.search(title):
+            return True
+    return False
+
+
+def classify_plastid_locus(title: str) -> str:
+    """Return the plastid marker locus named in *title* ('' when none).
+
+    Used only by the RefKing locus fix.  Matches spacer aliases in either order
+    (``psbA-trnH`` == ``trnH-psbA`` == ``trnH(GUG)-psbA``, unicode dashes, ``/``,
+    ``_``); gene-only loci additionally need a chloroplast/plastid context word.
+    """
+    for name, pat, needs_context in PLASTID_LOCUS_PATTERNS:
+        if pat.search(title):
+            if needs_context and not _PLASTID_CONTEXT_RE.search(title):
+                continue
+            return name
+    return ""
+
+
+class LocusCompletenessReport:
+    """Accumulates per-locus completeness statistics across taxa (RefKing locus fix).
+
+    For every plastid marker locus in :data:`PLASTID_LOCUS_NAMES` ("loci requested")
+    it records, over all taxa evaluated: candidate records present in NT for the
+    selected taxids, records kept, records dropped (by the per-locus cap vs. any
+    other filter such as length or the per-taxid total cap), the number of taxa
+    that had candidates, and the number of those taxa that kept none.  Loci with
+    zero candidate records anywhere are listed explicitly.
+    """
+
+    def __init__(self, locus_cap: int = REFKING_LOCUS_CAP_DEFAULT) -> None:
+        self.locus_cap = locus_cap
+        self.n_taxa_evaluated = 0
+        self._stats: Dict[str, Dict[str, int]] = {
+            name: {
+                "n_candidates": 0, "n_kept": 0, "n_dropped_by_cap": 0,
+                "n_dropped_other": 0, "n_taxa_with_candidates": 0,
+                "n_taxa_zero_kept": 0,
+            }
+            for name in PLASTID_LOCUS_NAMES
+        }
+
+    def add_taxon(self, outcomes: Dict[str, Dict[str, int]]) -> None:
+        """Add one taxon.  *outcomes* maps locus -> {"kept", "cap", "other"} counts."""
+        self.n_taxa_evaluated += 1
+        for locus, c in outcomes.items():
+            s = self._stats.setdefault(locus, {
+                "n_candidates": 0, "n_kept": 0, "n_dropped_by_cap": 0,
+                "n_dropped_other": 0, "n_taxa_with_candidates": 0, "n_taxa_zero_kept": 0,
+            })
+            n = c.get("kept", 0) + c.get("cap", 0) + c.get("other", 0)
+            if n == 0:
+                continue
+            s["n_candidates"] += n
+            s["n_kept"] += c.get("kept", 0)
+            s["n_dropped_by_cap"] += c.get("cap", 0)
+            s["n_dropped_other"] += c.get("other", 0)
+            s["n_taxa_with_candidates"] += 1
+            if c.get("kept", 0) == 0:
+                s["n_taxa_zero_kept"] += 1
+
+    def to_dict(self) -> Dict[str, Any]:
+        loci = {name: dict(self._stats[name]) for name in sorted(self._stats)}
+        return {
+            "refking_locus_fix": True,
+            "locus_cap": self.locus_cap,
+            "n_taxa_evaluated": self.n_taxa_evaluated,
+            "loci_requested": list(PLASTID_LOCUS_NAMES),
+            "loci": loci,
+            "loci_with_zero_records": sorted(
+                n for n, s in self._stats.items() if s["n_candidates"] == 0
+            ),
+            "loci_with_zero_kept": sorted(
+                n for n, s in self._stats.items()
+                if s["n_candidates"] > 0 and s["n_kept"] == 0
+            ),
+        }
+
+    def to_tsv(self) -> str:
+        cols = ["locus", "n_candidates", "n_kept", "n_dropped_by_cap",
+                "n_dropped_other", "n_taxa_with_candidates", "n_taxa_zero_kept"]
+        lines = ["\t".join(cols)]
+        for name in sorted(self._stats):
+            s = self._stats[name]
+            lines.append("\t".join([name] + [str(s[c]) for c in cols[1:]]))
+        return "\n".join(lines) + "\n"
+
+
+def write_locus_completeness_report(
+    report: "LocusCompletenessReport",
+    db_prefix: str | Path,
+    n_sequences: Optional[int] = None,
+) -> Dict[str, Path]:
+    """Write ``<db_prefix>.locus_completeness.json`` (a build manifest carrying the
+    report in ``source["locus_completeness"]``) and ``.locus_completeness.tsv``."""
+    from .manifest import build_locus_completeness_manifest
+    db_prefix = Path(db_prefix)
+    json_path = db_prefix.parent / (db_prefix.name + ".locus_completeness.json")
+    tsv_path = db_prefix.parent / (db_prefix.name + ".locus_completeness.tsv")
+    manifest = build_locus_completeness_manifest(
+        db_prefix, report.to_dict(), n_sequences=n_sequences,
+    )
+    json_path.write_text(manifest.to_json() + "\n", encoding="utf-8")
+    tsv_path.write_text(report.to_tsv(), encoding="utf-8")
+    return {"json": json_path, "tsv": tsv_path}
+
+
+def _apply_locus_fix_to_taxon_config(
+    taxon_config: "RefModeConfig", base_config: "RefModeConfig",
+) -> "RefModeConfig":
+    """Carry the locus-fix fields of *base_config* onto a per-kingdom config.
+
+    get_kingdom_ref_config() builds fresh RefModeConfig objects that do not copy
+    these opt-in fields.  A no-op (returns *taxon_config* itself) when the fix is off.
+    """
+    if not base_config.refking_locus_fix:
+        return taxon_config
+    return _dc_replace(
+        taxon_config,
+        refking_locus_fix=True,
+        refking_locus_cap=base_config.refking_locus_cap,
+    )
+
+
 def select_accessions_by_tier(
     records: "List[SequenceMetadata]",
     config: RefModeConfig,
     total_cap: Optional[int] = None,
     subtype_out: Optional[Dict[str, str]] = None,
+    locus_report: Optional["LocusCompletenessReport"] = None,
 ) -> List[str]:
     """Select accessions from per-taxon metadata using tier priority and sub-caps.
 
@@ -2196,12 +2419,39 @@ def select_accessions_by_tier(
         to re-derive it from the extracted FASTA's header, which carries no
         title text (see :func:`curate_extracted_fasta`'s
         *subtype_by_accession* parameter).
+    locus_report:
+        Optional :class:`LocusCompletenessReport`, mutated in place; only
+        populated when ``config.refking_locus_fix`` is active (see
+        :class:`RefModeConfig`).  Ignored (and nothing is computed) otherwise.
 
     Returns
     -------
     list[str]
         Accessions to retrieve, in tier-priority order (best first).
     """
+    # RefKing locus fix (opt-in).  When off, none of the branches below execute
+    # and selection is exactly the v1.1.0 algorithm.
+    _locus_fix = bool(config.refking_locus_fix and config.barcode_cap > 0)
+    _locus_of: Dict[int, str] = {}
+    if _locus_fix:
+        _eff: "List[SequenceMetadata]" = []
+        for _rec in records:
+            _locus = ""
+            if (
+                _rec.subtype in _LOCUS_FIX_PROMOTABLE_SUBTYPES
+                and not _XMR_PREFIX.match(_rec.accession.strip())
+            ):
+                _locus = classify_plastid_locus(_rec.title)
+                # A title that also names a core barcode gene (accD-rbcL, ...) stays
+                # in the ordinary barcode budget rather than the per-locus cap.
+                if _locus and _names_core_barcode_gene(_rec.title):
+                    _locus = ""
+            if _locus:
+                if _rec.subtype != "barcode":
+                    _rec = _dc_replace(_rec, tier=4, subtype="barcode")
+                _locus_of[id(_rec)] = _locus
+            _eff.append(_rec)
+        records = _eff
     _plastid_cap = config.plastid_cap if config.plastid_cap >= 0 else config.organelle_cap
     _subcap: Dict[str, int] = {
         "mito":    config.organelle_cap,
@@ -2224,6 +2474,7 @@ def select_accessions_by_tier(
     # subtype_out/downstream reporting -- only the CAP/counts lookup is grouped).
     _CAP_GROUP: Dict[str, str] = {"mito_partial": "mito", "plastid_partial": "plastid"}
     _BARCODE_LOCUS_PREFIX = "barcode:"
+    _LOCUS_FIX_PREFIX = "plastid_locus:"
 
     def _cap_key(rec: "SequenceMetadata") -> str:
         # barcode_per_locus_cap (opt-in, see RefModeConfig's own docstring):
@@ -2235,6 +2486,8 @@ def select_accessions_by_tier(
         # content entirely. subtype_out still records the plain "barcode"
         # subtype (see below) -- only this internal counting key is grouped
         # by locus.
+        if id(rec) in _locus_of:
+            return f"{_LOCUS_FIX_PREFIX}{_locus_of[id(rec)]}"
         if rec.subtype == "barcode" and config.barcode_per_locus_cap > 0:
             locus = _classify_barcode_locus(rec.title, rec.length)
             return f"{_BARCODE_LOCUS_PREFIX}{locus}"
@@ -2270,17 +2523,29 @@ def select_accessions_by_tier(
     # is always preferred over a "partial genome"-titled one when both exist for
     # the same taxon), priority descending (RefSeq before GenBank), length
     # descending (longest first within same tier+priority).
-    sorted_records = sorted(
-        records,
-        key=lambda r: (r.tier, r.subtype in _PARTIAL_ORGANELLE_SUBTYPES, -_accession_priority(r.accession), -r.length),
-    )
+    if _locus_fix:
+        # Deterministic: the accession is the final tie-break, so equal-priority,
+        # equal-length records are chosen independently of index/input order.
+        sorted_records = sorted(
+            records,
+            key=lambda r: (r.tier, r.subtype in _PARTIAL_ORGANELLE_SUBTYPES,
+                           -_accession_priority(r.accession), -r.length, r.accession),
+        )
+    else:
+        sorted_records = sorted(
+            records,
+            key=lambda r: (r.tier, r.subtype in _PARTIAL_ORGANELLE_SUBTYPES, -_accession_priority(r.accession), -r.length),
+        )
 
     counts: Dict[str, int] = defaultdict(int)
     selected: List[str] = []
+    _cap_dropped: Set[int] = set()
 
     for rec in sorted_records:
         cap_key = _cap_key(rec)
-        if cap_key.startswith(_BARCODE_LOCUS_PREFIX):
+        if cap_key.startswith(_LOCUS_FIX_PREFIX):
+            cap = config.refking_locus_cap
+        elif cap_key.startswith(_BARCODE_LOCUS_PREFIX):
             cap = config.barcode_per_locus_cap
         else:
             cap = _subcap.get(cap_key, 0)
@@ -2305,6 +2570,8 @@ def select_accessions_by_tier(
         if _type_max > 0 and rec.length > _type_max:
             continue
         if counts[cap_key] >= cap:
+            if _locus_fix:
+                _cap_dropped.add(id(rec))
             continue
         counts[cap_key] += 1
         selected.append(rec.accession)
@@ -2312,6 +2579,22 @@ def select_accessions_by_tier(
             subtype_out[rec.accession] = rec.subtype
         if total_cap is not None and len(selected) >= total_cap:
             break
+
+    if _locus_fix and locus_report is not None:
+        _kept = set(selected)
+        _outcomes: Dict[str, Dict[str, int]] = {}
+        for _rec in records:
+            _locus = _locus_of.get(id(_rec))
+            if _locus is None:
+                continue
+            _o = _outcomes.setdefault(_locus, {"kept": 0, "cap": 0, "other": 0})
+            if _rec.accession in _kept:
+                _o["kept"] += 1
+            elif id(_rec) in _cap_dropped:
+                _o["cap"] += 1
+            else:
+                _o["other"] += 1
+        locus_report.add_taxon(_outcomes)
 
     return selected
 
@@ -3863,8 +4146,8 @@ def _dedup_fasta_by_similarity(
         # per-chunk loop) -- gating this warning on verbose meant it could
         # never fire through the normal chunked-DB build path regardless of
         # whether sourmash was actually installed, silently skipping
-        # near-duplicate removal with no way to know. sourmash is also not a
-        # declared dependency in pyproject.toml, so this is a realistic
+        # near-duplicate removal with no way to know. sourmash is an optional
+        # dependency (pyproject extra ``sourmash``), so this is a realistic
         # scenario for a fresh install, not just a hypothetical.
         log.warning("sourmash not available — skipping similarity dedup.")
         return (0, 0)
@@ -3978,8 +4261,13 @@ def extract_sequences_tier_sorted(
     preloaded_per_taxid: Optional[Dict[str, List["SequenceMetadata"]]] = None,
     subtype_out: Optional[Dict[str, str]] = None,
     accession_taxid_out: Optional[Dict[str, str]] = None,
+    locus_report: Optional["LocusCompletenessReport"] = None,
 ) -> Tuple[int, Dict[str, int]]:
     """Two-pass tier-sorted sequence extraction.
+
+    ``locus_report`` (optional, mutated in place) collects the RefKing locus
+    fix's per-locus completeness statistics; only populated when the effective
+    config has ``refking_locus_fix`` on.
 
     Pass 1 — metadata only (fast): classify every sequence for the target taxids
     into tiers using :func:`classify_sequence_tier`.
@@ -4081,11 +4369,14 @@ def extract_sequences_tier_sorted(
             continue
         if taxon_kingdoms is not None:
             kingdom = taxon_kingdoms.get(taxid, "unknown")
-            taxon_config = get_kingdom_ref_config(kingdom, config)
+            taxon_config = _apply_locus_fix_to_taxon_config(
+                get_kingdom_ref_config(kingdom, config), config,
+            )
         else:
             taxon_config = config
         chosen = select_accessions_by_tier(
             records, taxon_config, total_cap=max_seqs_per_taxon, subtype_out=subtype_out,
+            locus_report=locus_report,
         )
         if not chosen:
             dark_taxids[taxid] = "no_qualifying"

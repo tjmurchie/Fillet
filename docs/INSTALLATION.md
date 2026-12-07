@@ -1,6 +1,6 @@
 # Fillet Installation Guide
 
-**Package**: `fillet` v1.1.0 (see `pyproject.toml`)  
+**Package**: `fillet` v1.1.1 (see `pyproject.toml`)  
 **Python**: 3.10+ (3.11 recommended)  
 **Platforms**: 64-bit Linux, macOS (Linux strongly recommended for full tool support)
 
@@ -49,40 +49,67 @@ table above. Where several large databases compete for memory:
 - `fillet run --check` and the wizard Review page note (information only, never a warning) when the alignment database is
   larger than the memory available for caching, or sits on network storage with a cold cache.
 
-External tools required at runtime (installable via conda — see below):
+### External programs
 
-- **fastp** — adapter trimming and quality filtering
-- **LAST** (`lastdb`, `lastal`) — aDNA-aware alignment
-- **BLAST+** (`blastn`, `makeblastdb`, `update_blastdb.pl`) — nucleotide search
-- **KrakenUniq** *or* **Kraken2** — k-mer pre-screening (only one is required; `--screener auto`, the default, prefers KrakenUniq when both are installed since its unique-k-mer counts give a more reliable presence signal — see [GETTING_STARTED.md](GETTING_STARTED.md))
-- **samtools** — BAM/SAM handling
+Everything below is installed by `environment.yml` (see Quick Install) except the optional Kraken2. All are Linux
+(and macOS for the GUI-only use) command-line programs that must be on `PATH`; activating the conda environment does that.
+
+| Program (commands) | conda package | Channel | Needed? | Used for |
+|---|---|---|---|---|
+| fastp | `fastp` (0.23 or newer) | bioconda | Required (or AdapterRemoval) | Stage 0 adapter trimming, merging, filtering |
+| LAST (`lastdb`, `lastal`, `maf-convert`) | `last=1650` | bioconda | Required | aDNA-aware alignment; 1650 is the version the benchmarks and the bundled `nt_adna*.train` matrices used |
+| gawk (`awk`) | `gawk` | conda-forge | Required | The `maf-convert` step after `lastal` |
+| BLAST+ (`blastdbcmd`, `blastn`, `makeblastdb`, `update_blastdb.pl`) | `blast=2.16` | bioconda | Required to build reference databases and to download NT; not needed to only browse results | Extracting reference sequences from NT, downloading NT |
+| KrakenUniq (`krakenuniq`, `krakenuniq-build`) | `krakenuniq=1.0` (1.0.4) | bioconda | Required (unless you use `--taxid-file` or only Kraken2) | Stage 1 screening; building the screening database |
+| Jellyfish 1 (`jellyfish`) | `kmer-jellyfish>=1.1,<2` | bioconda | Required by `fillet build-kraken-db` | k-mer counting inside `krakenuniq-build`. Jellyfish 2.x does not work; plain `jellyfish` on conda-forge is an unrelated Python package |
+| samtools | `samtools>=1.18` | bioconda | Required | BAM input handling |
+| Kraken2 | `kraken2>=2.1` | bioconda | Optional | Only for the advanced `--screener kraken2`; not installed by `environment.yml` (`conda install -n fillet kraken2`) |
+| AdapterRemoval | `adapterremoval` | bioconda | Optional | Alternative trimmer, used only when fastp is absent or `--preprocess-tool AdapterRemoval` |
+| sourmash (Python package and command) | `sourmash>=4.8` | bioconda | Optional | Near-duplicate removal in `fillet build-db`; skipped with a warning when absent |
+| seqkit | `seqkit` | bioconda | Optional | Only reported by `fillet versions` |
+| screen (or nohup) | system package | | Optional | Lets a wizard-launched run survive logout |
+| FlyGuide | part of [TackleBox](https://github.com/tjmurchie/TackleBox) | | Optional | Modern GBIF records for per-sample ecological plausibility (set `FLYGUIDE_DIR`); without it that step uses the bundled fossil and pollen database only |
+
+Python packages (numpy, scipy, matplotlib, pandas, biopython, zstandard, psutil) are installed by `pip install` as part of
+Fillet; the GUI extra adds PyQt6, qtpy and scikit-learn.
+
+**KrakenUniq or Kraken2.** Only one is required; `--screener auto` (the default) prefers KrakenUniq when both are installed
+since its unique-k-mer counts give a more reliable presence signal (see [GETTING_STARTED.md](GETTING_STARTED.md)).
 
 ---
 
 ## Quick Install (conda recommended)
 
+Use only the **conda-forge** and **bioconda** channels, and do not use Anaconda's `defaults` channel: it carries commercial
+licence terms for larger organisations, and bioconda itself recommends conda-forge plus bioconda with strict channel
+priority. `environment.yml` already lists exactly those two channels. If you do not have conda yet, install
+[Miniforge](https://github.com/conda-forge/miniforge) (conda-forge only by default) or micromamba.
+
 ```bash
+# 0. One time: strict channel priority (the channels themselves come from environment.yml)
+conda config --set channel_priority strict
+
 # 1. Clone the repository
 git clone https://github.com/tjmurchie/Fillet.git
 cd Fillet
 
-# 2. Create the conda environment from the bundled spec
+# 2. Create the conda environment from the bundled spec (mamba or micromamba are faster, same arguments)
 conda env create -f environment.yml
-# or, faster:
-mamba env create -f environment.yml
+# or: mamba env create -f environment.yml
+# or: micromamba create -f environment.yml
 
 # 3. Activate
-conda activate fillet
+conda activate fillet          # micromamba: micromamba activate fillet
 
-# 4. Install Fillet in editable mode
-pip install -e .
+# 4. Install Fillet with the GUI (use  pip install -e .  for the command-line pipeline only)
+pip install -e ".[gui]"
 
-# 5. Verify
+# 5. Verify (should print: Fillet 1.1.1)
 fillet --version
 ```
 
-> **GUI note**: The GUI extras are commented out in `environment.yml` by default because
-> PyQt6 has a harfbuzz/freetype conflict on many Linux servers. See
+> **GUI note**: `[gui]` installs PyQt6 from PyPI. On RHEL/Rocky 9 and similar servers it can fail to import with
+> `libharfbuzz.so.0: undefined symbol: FT_Get_Colorline_Stops`; the fix is one line, see
 > [GUI Dependencies](#gui-dependencies) below.
 
 ---
@@ -98,27 +125,46 @@ conda activate fillet
 
 ### 2. Add required channels
 
+Only conda-forge and bioconda, with conda-forge first and strict priority; never `defaults` (see Quick Install).
+Skip this step if you used `environment.yml`.
+
 ```bash
 conda config --env --add channels bioconda
-conda config --env --add channels conda-forge
+conda config --env --add channels conda-forge      # added last = highest priority
+conda config --env --set channel_priority strict
+conda config --env --remove channels defaults      # only if "defaults" is listed (conda config --show channels)
 ```
 
 ### 3. Install external bioinformatics tools
 
 ```bash
-conda install -n fillet \
-    "last=1454" \
+conda install -n fillet -c conda-forge -c bioconda \
+    "last=1650" \
     "blast=2.16" \
     "fastp>=0.23" \
     "krakenuniq=1.0" \
-    "kraken2>=2.1" \
-    "samtools>=1.18"
+    "kmer-jellyfish>=1.1,<2" \
+    "samtools>=1.18" \
+    "gawk" \
+    "sourmash>=4.8"
+
+# Optional: Kraken2, only for the advanced --screener kraken2
+conda install -n fillet -c conda-forge -c bioconda "kraken2>=2.1"
 ```
 
-> Pin `last=1454` and `krakenuniq=1.0` — newer minor versions have occasionally introduced
-> output format changes that affect Fillet's parsers.
+> `sourmash` is optional at runtime: it is used only for near-duplicate removal while building
+> databases (`fillet build-db`). If it is not installed that step is skipped with a warning.
 
-### 4. Install Fillet core
+> Pin `last=1650` and `krakenuniq=1.0` — newer minor versions have occasionally introduced
+> output format changes that affect Fillet's parsers. Benchmark runs used LAST 1650.
+> `krakenuniq-build` also needs Jellyfish 1 (`jellyfish`; conda package `kmer-jellyfish>=1.1,<2`,
+> Jellyfish 2.x is not compatible), which the `krakenuniq` conda package brings in; it is listed explicitly because
+> `fillet build-kraken-db` stops when `jellyfish` is not on `PATH`. `maf-convert` ships with the `last` package.
+
+### 4. Install Fillet
+
+Run these from the `Fillet` folder you cloned, with the environment active. (`pip install -e` links to that folder, so keep
+it; use `pip install .` for a normal copy.)
 
 ```bash
 # Core only (no GUI)
@@ -127,9 +173,15 @@ pip install -e .
 # With Excel report support (openpyxl)
 pip install -e ".[xlsx]"
 
-# With Qt GUI (requires a working display or Xvfb)
+# With sourmash from PyPI (skip if you installed sourmash with conda, as above)
+pip install -e ".[sourmash]"
+
+# With Qt GUI (requires a working display or Xvfb); extras combine: pip install -e ".[gui,xlsx]"
 pip install -e ".[gui]"
 ```
+
+> The interactive terminal wizard (`fillet wizard --text`), `fillet run` and every command-line step need only the core
+> install; only `fillet gui` and the wizard window need `[gui]`.
 
 > **Connecting over SSH to a remote/headless server?** The GUI needs a display to render to.
 > Reconnect with X11 forwarding enabled -- `ssh -X user@host` (or `-Y` for trusted forwarding) --
@@ -151,21 +203,26 @@ pip install -e ".[gui]"
 The `[gui]` extra installs `qtpy` with `PyQt6`, plus `numpy`, `scipy`, `scikit-learn` and
 `matplotlib` (numpy is also what builds the GUI cache tables written at export; a core install
 without it simply skips them and the GUI computes the same views live). `qtpy` accepts any of
-PyQt5, PyQt6 or PySide6. On RHEL/Rocky 9 and similar servers `PyQt6` can conflict with system
-harfbuzz/freetype; if it does, use `PyQt5` as below.
+PyQt5, PyQt6 or PySide6.
+
+On RHEL/Rocky 9 and similar servers the PyQt6 wheel can clash with the harfbuzz/freetype libraries that the conda
+environment installs. This was reproduced with a fresh `environment.yml` environment on Rocky 9: `fillet gui` fails with
+`ImportError: .../lib/libharfbuzz.so.0: undefined symbol: FT_Get_Colorline_Stops`. The fix (verified) is to put the
+environment's library folder first, once, for this environment:
 
 ```bash
-# Install PyQt5 via conda (avoids the harfbuzz conflict)
-conda install -n fillet pyqt
-pip install -e ".[gui]"
+conda env config vars set LD_LIBRARY_PATH="$CONDA_PREFIX/lib"   # stored in the environment
+conda deactivate
+conda activate fillet                                            # re-activate so it takes effect
+fillet gui
 ```
 
-If you see `ImportError: libharfbuzz.so.0` when launching the GUI, add the conda env lib
-directory to `LD_LIBRARY_PATH`:
+Or, for one shell only: `export LD_LIBRARY_PATH="$CONDA_PREFIX/lib:$LD_LIBRARY_PATH"`. Fall back to PyQt5 only if that
+does not help (not tested here):
 
 ```bash
-export LD_LIBRARY_PATH="$CONDA_PREFIX/lib:$LD_LIBRARY_PATH"
-fillet gui
+conda install -n fillet pyqt
+pip install -e ".[gui]"
 ```
 
 ### Network access
@@ -187,24 +244,20 @@ access.
 
 ### NCBI NT BLAST Database
 
-Requires BLAST+ (`update_blastdb.pl` must be on PATH):
+Use Fillet's own downloader (resumable, verifies the volumes, builds the accession index and also fetches the
+taxonomy; needs BLAST+ and network access):
 
 ```bash
-mkdir -p /data/blast/nt
-cd /data/blast/nt
-# Download and decompress all NT volumes (several hundred gigabytes, many hours)
-update_blastdb.pl --decompress nt
+fillet download-nt --outdir /data/blast/nt      # roughly 0.7 to 1.0 TB; many hours (see the Resources table)
 ```
 
-Set the environment variable so Fillet can find the database:
-
-```bash
-export BLASTDB=/data/blast/nt
-# Add to ~/.bashrc or your conda activation script for persistence
-```
-
-Alternatively, pass `--blast-db-dir /data/blast/nt` to `fillet metagenome` / `fillet classify`
-on each run (overrides `BLASTDB`).
+Fillet does not read the `BLASTDB` environment variable to find the database. Pass the folder on each run with
+`--blast-db-dir /data/blast/nt` (`fillet metagenome`, `fillet batch`, `fillet build-kraken-db`, ...; Fillet then sets
+`BLASTDB` itself for the BLAST+ programs it starts), or choose it in the wizard. There is no built-in default database.
+The viewer's large alignment window, which looks reference letters up in NT for older files, uses its own setting: the
+**Reference database...** choice, then the `FILLET_NT_BLASTDB` environment variable (`export FILLET_NT_BLASTDB=/data/blast/nt`),
+then the database recorded in the file. If you also want to run BLAST+ by hand, `export BLASTDB=/data/blast/nt` is the
+usual BLAST+ convention.
 
 ### NCBI Taxonomy
 
@@ -217,15 +270,16 @@ fillet update-taxonomy --outdir /data/taxonomy/
 # Creates /data/taxonomy/YYYY-MM-DD/ with nodes.dmp, names.dmp, merged.dmp
 ```
 
-Pass the dated directory to classify:
+Pass the dated directory's `nodes.dmp` and `names.dmp` to classify:
 
 ```bash
-fillet classify --taxonomy /data/taxonomy/YYYY-MM-DD/ ...
+fillet classify --nodes /data/taxonomy/YYYY-MM-DD/nodes.dmp --names /data/taxonomy/YYYY-MM-DD/names.dmp ...
 ```
 
-### Kraken2 Standard Database
+### Kraken2 Standard Database (optional, advanced)
 
-Build from scratch (~222 GB; requires ~500 GB temporary disk space during build):
+Only if you choose `--screener kraken2` (install Kraken2 first, see the program table). The KrakenUniq database below is
+the recommended screener. Build from scratch (~222 GB; requires ~500 GB temporary disk space during build):
 
 ```bash
 kraken2-build --standard --db /data/kraken2-standard --threads 32
@@ -332,14 +386,19 @@ filtered default.
 After setup, confirm each tool is accessible:
 
 ```bash
-fillet --version
+fillet --version          # Fillet 1.1.1
+fillet versions           # Fillet, Python, every program and Python package, with paths ("not found" for optional ones)
 fastp --version
-lastdb --version
-blastn -version
-kraken2 --version
-krakenuniq --version
+lastdb --version          # 1650
+blastn -version           # 2.16.x
+krakenuniq --version      # 1.0.4
+jellyfish --version       # 1.1.x (needed by fillet build-kraken-db)
 samtools --version
+kraken2 --version         # only if you installed the optional Kraken2
 ```
+
+To check the whole chain without any database, run the toy example in [`examples/synthetic/`](../examples/synthetic/README.md)
+(commands in [GETTING_STARTED.md](GETTING_STARTED.md), "Your first ten minutes"), then `fillet gui demo_out/fillet.fillet`.
 
 If any tool prints "command not found", ensure the conda environment is activated:
 
@@ -352,32 +411,31 @@ which fastp  # should point into your conda env
 
 ## Troubleshooting
 
-### `BLASTDB` not set
+### The NT BLAST database is not found
 
-```
-Error: No BLAST database found. Set BLASTDB or pass --blast-db-dir.
-```
-
-Set the environment variable or pass the flag explicitly:
+A run that needs NT (building the reference database, `fillet build-kraken-db`) stops asking for `--blast-db-dir`.
+Pass the folder that holds the NT BLAST volumes:
 
 ```bash
-export BLASTDB=/data/blast/nt
-# or
-fillet classify --blast-db-dir /data/blast/nt ...
+fillet metagenome --blast-db-dir /data/blast/nt ...
 ```
+
+Setting `BLASTDB` alone does not tell Fillet where NT is.
 
 ### PyQt6 harfbuzz / freetype conflict
 
-Symptom: GUI launches but crashes immediately or raises `ImportError: libharfbuzz.so.0`.
+Symptom: `fillet gui` or `fillet wizard` fails with `ImportError: libharfbuzz.so.0: undefined symbol: FT_Get_Colorline_Stops`
+(or another `libharfbuzz` / `libfreetype` message), common on RHEL/Rocky 9.
 
-Fix: Use PyQt5 instead (installed via `conda install pyqt`, which bundles the correct Qt5 libs):
+Fix (verified): make the environment's libraries come first, then re-activate:
 
 ```bash
-conda install -n fillet pyqt  # installs PyQt5
-pip install pyqt5-sip          # if not pulled in automatically
+conda env config vars set LD_LIBRARY_PATH="$CONDA_PREFIX/lib"
+conda deactivate
+conda activate fillet
 ```
 
-`qtpy` (used by Fillet) automatically selects PyQt5 when PyQt6 is absent or broken.
+Until you do, `fillet wizard --text` and every command-line step still work (they do not load Qt).
 
 ### Kraken2 process stuck in D-state
 
@@ -421,8 +479,8 @@ fillet metagenome \
     --fastq-r2 reads_R2.fastq.gz \
     --outdir results/sample01/ \
     --sample-id sample01 \
-    --screener kraken2 \
-    --kraken-db /data/kraken2-standard \
+    --screener krakenuniq \
+    --kraken-db /data/krakenuniq-nt \
     --blast-db-dir /data/blast/nt \
     --nodes /data/taxonomy/YYYY-MM-DD/nodes.dmp \
     --names /data/taxonomy/YYYY-MM-DD/names.dmp \
@@ -442,7 +500,7 @@ Key flags:
 |---|---|
 | `--screener` | `auto` (default, prefers KrakenUniq if available), `krakenuniq`, or `kraken2` — there is no `none` choice |
 | `--kraken-db` | Path to the KrakenUniq/Kraken2 database directory |
-| `--blast-db-dir` | NT BLAST database directory (overrides `BLASTDB`) |
+| `--blast-db-dir` | NT BLAST database directory (required to build the reference database) |
 | `--nodes` / `--names` | NCBI `nodes.dmp` / `names.dmp` paths (alternative: `--taxonomy-tsv` for a single curated TSV) |
 | `--em-iterations` | EM refinement iterations (default: 1; 0 = disable/streaming mode, use for files >1 GB) |
 | `--min-length` | Minimum read length after trimming (default: 24 bp; 35 bp is a stricter example value, not the default) |

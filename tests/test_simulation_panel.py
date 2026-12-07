@@ -260,7 +260,7 @@ class TestSummaryPanelMetricTooltips:
         panel = SimulationSummaryPanel()
         html = self._render_html(panel, {"2": _sim_taxon_row("2")})
         for label in ("Simulated taxa", "Simulated reads", "TN (dedup)",
-                      "FP (moderate+severe)", "Overall recall", "Mean divergence", "Mean TAS"):
+                      "FP (moderate+severe)", "Classification rate", "Mean divergence", "Mean TAS"):
             idx = html.index(f">{label}<")
             # The <td ... title="...">LABEL< snippet must have a real, non-empty tooltip.
             preceding = html[:idx]

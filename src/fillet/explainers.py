@@ -80,7 +80,7 @@ GLOSSARY_ADDITIONS: Dict[str, Tuple[str, Tuple[str, ...], str]] = {
         "How much more concentrated the reads are on the busiest 50-base stretch of a reference than an even spread "
         "would predict. About 1 means evenly spread; large values mean a pile-up on one spot, a classic false-positive sign."),
     "assembly_readiness": (
-        "Assembly readiness (A to D)", ("assembly tier", "readiness"),
+        "Assembly readiness (A to D)", ("assembly tier", "coverage class", "readiness"),
         "A grade for whether a taxon's reads cover enough of a reference genome to try assembling it. It is not the "
         "evidence tier: it says nothing about how strong the evidence for the call is."),
     "read_fate": (

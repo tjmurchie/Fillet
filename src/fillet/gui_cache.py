@@ -1975,3 +1975,69 @@ REGISTRY: Dict[str, CacheSpec] = {
 # check_<x>_cache(db_path, ...), call register_cache(...) from the writer, add a CacheSpec here (and, when it is fed by
 # the payloads, add the name to PAYLOAD_CACHES and an accumulator to _scan_payload_caches so it shares the ONE pass);
 # `fillet add-gui-cache --only <x>` and the registry rows in gui_cache_meta then pick it up automatically.
+
+
+# ── default-on policy (1.1.1) ─────────────────────────────────────────────────────────
+
+DEFAULT_EXPORT_CACHES: Tuple[str, ...] = ("assembly", "topn", "damage", "coverage")
+
+
+def export_cache_names(export_cfg: Optional[Dict[str, Any]]) -> List[str]:
+    """Caches wanted for a freshly written .fillet, from the ``[export]`` table: the master switch
+    ``gui_cache`` (default true; false turns every cache off) and the per-cache ``gui_cache_<name>`` keys
+    (default true)."""
+    cfg = export_cfg if isinstance(export_cfg, dict) else {}
+    if not bool(cfg.get("gui_cache", True)):
+        return []
+    return [n for n in DEFAULT_EXPORT_CACHES if bool(cfg.get(f"gui_cache_{n}", True))]
+
+
+def missing_caches(db_path: "str | Path", names: Optional[Iterable[str]] = None) -> List[str]:
+    """Which of *names* (default: the four export caches) are not usable for *db_path* (absent, stale or
+    partial).  Never raises: an unreadable file reports every name as missing."""
+    names = list(names) if names is not None else list(DEFAULT_EXPORT_CACHES)
+    try:
+        con = _open_ro(str(db_path))
+    except Exception:
+        return names
+    try:
+        return [n for n in names if cache_state(con, db_path, n).get("state") != "present"]
+    except Exception:
+        return names
+    finally:
+        try:
+            con.close()
+        except Exception:
+            pass
+
+
+def has_gui_cache(db_path: "str | Path") -> bool:
+    """True when the file carries (or has a sidecar with) the topn/damage/coverage caches that make node loads
+    fast.  Used by the GUI to decide whether to show the 'slow node loads' hint."""
+    return not missing_caches(db_path, ("topn", "damage", "coverage"))
+
+
+def ensure_gui_cache(db_path: "str | Path", names: Optional[Iterable[str]] = None,
+                     opts: Optional[BuildOptions] = None, warn: Optional[Callable[[str], None]] = None,
+                     progress: Optional[Callable[[int, int, str], None]] = None,
+                     cancel: Optional[threading.Event] = None) -> List[BuildReport]:
+    """Build whichever of *names* are missing (sidecar, via the same builder as ``fillet add-gui-cache``).  NEVER
+    raises: any failure is passed to *warn* (default: stderr) and an empty/partial report list is returned, so a
+    cache problem can never fail a run."""
+    import sys as _sys
+    say = warn or (lambda m: print(m, file=_sys.stderr))
+    try:
+        want = list(names) if names is not None else list(DEFAULT_EXPORT_CACHES)
+        todo = missing_caches(db_path, want)
+        if not todo:
+            return []
+        reports = build_caches(str(db_path), todo, opts or BuildOptions(), progress, cancel)
+        for r in reports:
+            if r.status in ("error", "refused"):
+                say(f"[Fillet] WARNING: GUI cache '{r.cache}' not built ({r.status}: {r.message}); node loads in the "
+                    f"viewer may be slow. Retry with `fillet add-gui-cache {db_path}`.")
+        return reports
+    except Exception as exc:
+        say(f"[Fillet] WARNING: GUI cache not built ({type(exc).__name__}: {exc}); node loads in the viewer may be "
+            f"slow. Retry with `fillet add-gui-cache {db_path}`.")
+        return []

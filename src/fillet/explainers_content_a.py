@@ -181,20 +181,24 @@ register(Explainer(
 register(Explainer(
     id="details.reads", area="details", level="high",
     title="Direct, clade and weighted reads",
-    tooltip="Direct reads stop at this taxon; clade reads include everything below it; weighted reads split shared reads.",
+    tooltip="Direct reads stop at this taxon; clade reads include everything below it; weighted reads add each read's posterior instead of 1.",
     short=("Direct reads were assigned to exactly this taxon. Clade reads are the direct reads plus those of every taxon below it. "
-           "Weighted reads count a read as a fraction when it could belong to several taxa."),
+           "Weighted reads are a clade total in which each read adds its posterior (0 to 1) instead of 1; no read is split between taxa."),
     learn_more=(
         "## The rows",
         "- {{direct_reads|Direct reads}}: reads whose final assignment stopped at this node. For example, a genus might show 380 "
         "direct reads: these could not be pinned to one of its species.",
         "- {{clade_reads|Clade reads}}: the direct reads plus the reads of all descendants, for example 412 for that genus. "
         "It is never smaller than the direct reads.",
-        "- Weighted reads: every read adds its {{posterior|posterior}} instead of 1, so a read that is 70 percent sure counts as 0.7. "
+        "- Weighted reads: a clade total like Clade reads, but every read adds its {{posterior|posterior}} instead of 1, so a read that is "
+        "70 percent sure counts as 0.7 (at its own node and every ancestor). Reads are never split between taxa. "
         "This is usually the fairer size of a taxon.",
-        "- Mean posterior: the average posterior over the assigned reads. 1.0 is completely sure; 0.5 means the evidence was split "
-        "between two taxa.",
-        "- Conflicted reads and Conflicted fraction: see {{#details.conflicted|Conflicted reads}}.",
+        "- Mean posterior: the plain average of the per-read posteriors over all clade reads (direct and descendants, whatever rank "
+        "they stopped at). It is a score share among near-best hits, not the probability that the call is right, and nearly every "
+        "taxon sits at 0.96 to 1.00. The Posterior spoke rescales it from 0.80 (empty) to 1.00 (full); the evidence tier's posterior "
+        "line passes at 0.90. With several samples the highest value is shown.",
+        "- Conflicted reads (whole clade, any conflict) and Conflicted fraction (this node's direct reads, cross-clade conflict only): "
+        "see {{#details.conflicted|Conflicted reads}}.",
         "## Which count does the tree use?",
         "Node size uses the clade count by default and the Display option Count can switch it to direct reads; the evidence filter's read minimum "
         "has its own choice of direct or cumulative reads. "
@@ -215,8 +219,9 @@ register(Explainer(
         "A read is conflicted when the taxa it could belong to do not share a close home in the tree, for example one candidate "
         "is a marine mammal and another a terrestrial one. The program then assigns the read to a common ancestor and marks it. "
         "See {{em_conflict|Conflicted read}}.",
-        "- Conflicted reads: how many of this taxon's reads carry the mark.",
-        "- Conflicted fraction: the share of the taxon's direct reads that are conflicted. It appears when it is above zero, "
+        "- Conflicted reads: how many reads of this taxon and everything below it carry any conflict mark (a clade count).",
+        "- Conflicted fraction: the share of this node's own direct reads that carry the cross-clade conflict mark, a narrower "
+        "definition. It appears when it is above zero (a dash means the node has no direct reads), "
         "and a [~] marker is added at 50 percent or more.",
         "- On the tree, the amber wave badge appears beside the node under the same 50 percent rule, only for taxa with direct reads. "
         "In Assembly readiness, species of one genus whose average conflicted fraction is 0.30 or more are flagged as competing. "
@@ -236,8 +241,9 @@ register(Explainer(
            "share lands in only a few places. These rows measure how spread out the reads are."),
     learn_more=(
         "## The rows",
-        "- Blank fraction: the share of the taxon's weighted reads that are also found in the blanks (negative controls). More than "
-        "0.1 suggests laboratory contamination. See {{blank|Blank control}}.",
+        "- Blank fraction (now in its own Blank control section): the share of the taxon's weighted reads that are also found in the "
+        "blanks (negative controls). More than 0.1 suggests laboratory contamination. The Blank ctrl spoke is built on the Blank rate "
+        "ratio shown beside it, not on this share. See {{blank|Blank control}}.",
         "- Best breadth / Mean breadth: the {{breadth|fraction of a reference}} covered by at least one read, for the best reference "
         "and on average. High means spread out; near zero means a pile-up.",
         "- Max stack depth: the largest number of reads on any single base of any reference.",
@@ -509,7 +515,7 @@ register(Explainer(
         "Grey means damage cannot be assessed (fewer than 20 terminal observations, or a UDG-treated library). Grey is never drawn as red 'no damage'. "
         "With local alignment the same zones sit at lower values (green from about 1.5%); the Legend quotes the cut-offs for the open file.",
         "- Blank frac: green with no blank reads; gold for any; orange at 0.1 or more; red at 0.3 or more.",
-        "- Posterior: green at 0.90 or more, gold at 0.70, orange at 0.50, red below. These are the same posterior bands as the coverage stripes and the Authentication tab.",
+        "- Posterior: the node's {{@Posterior|Posterior spoke}} zones, written as raw mean posteriors: green above 0.96, yellow-green from 0.92, yellow above 0.88, orange above 0.84, red at 0.84 or below (the spoke rescales 0.80 to 0 and 1.00 to 1). These are the same colours as the spider chart's Posterior wedge and the Authentication tab's posterior plot.",
         "- Sample (dominant): the colour of the sample that contributes the most reads.",
         "- Simulation truth (pie per node) and Simulation truth (dominant outcome): only meaningful for a run scored against simulated reads. Green is correct, "
         "orange and red are false positives; the pie version splits a node into its mixed outcomes, the dominant-outcome version shows one flat colour per node. Without simulation data, nodes are grey. The Legend swatches for these modes are circles, like the tree nodes.",

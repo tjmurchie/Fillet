@@ -24,7 +24,7 @@ and plants:
                        most nuclear reads are LCA-elevated and assembly
                        viability is driven by db coverage, not correction factor alone)
 
-Tiers (redefined 2026-11-25; display/export only -- no classification step reads them)
+Coverage classes A-D (redefined 2026-11-25; display/export only -- no classification step reads them; not the T1-T6 evidence tiers)
 -----
 Computed from the EXACT base-level depth of the taxon's primary reference
 (coarse_coverage.assembly_tier), using all of the taxon's directly-assigned reads:
@@ -33,9 +33,9 @@ Computed from the EXACT base-level depth of the taxon's primary reference
   C — >=50% of the reference at >=1x (not A/B)
   D — <50% of the reference covered at >=1x (not a candidate)
   ? — coverage not evaluated (too few reads / no coordinates)
-The earlier read-count / window / stack-concentration tier is kept in
+The earlier read-count / window / stack-concentration grade is kept in
 AssemblyCandidate.legacy_tier for reference only.
-  COMPETITIVE — Multiple species in same genus, both Tier A/B, high conflict rate.
+  COMPETITIVE — Multiple species in same genus, both class A/B, high conflict rate.
                 Do not assemble independently; competitive-map first.
 
 Database scope limitation
@@ -65,7 +65,7 @@ class LoadCancelled(Exception):
 from .coarse_coverage import _sweep_cumulative, assembly_tier, assembly_tier_criterion
 
 # Taxa with fewer direct reads than this are not scanned for per-reference coverage (they cannot
-# reach tier A/B on any reference longer than a few hundred bp); their tier is "?".
+# reach class A/B on any reference longer than a few hundred bp); their tier is "?".
 MIN_COV_READS = 10
 
 __all__ = [
@@ -640,9 +640,9 @@ def format_candidates_table(
     n_d = sum(1 for c in candidates if c.tier == "D")
     n_comp = sum(1 for c in candidates if c.competitive_flag)
     lines.append("║" + f"  Assembly Readiness — {sid}".ljust(W) + "║")
-    lines.append("║" + f"  Tier A: {n_a}  |  Tier B: {n_b}  |  Tier D: {n_d}  |  Competitive: {n_comp}".ljust(W) + "║")
+    lines.append("║" + f"  Class A: {n_a}  |  Class B: {n_b}  |  Class D: {n_d}  |  Competitive: {n_comp}".ljust(W) + "║")
     lines.append("╠" + "═" * W + "╣")
-    hdr = (f"  {'Taxon':<30}  {'Type':<10}  {'Tier':<5}  {'Reads':>8}  "
+    hdr = (f"  {'Taxon':<30}  {'Type':<10}  {'Class':<5}  {'Reads':>8}  "
            f"{'Est depth':>10}  {'Breadth%':>8}  {'Primary ref':<20}  {'Notes'}")
     lines.append("║" + hdr[:W].ljust(W) + "║")
     lines.append("╠" + "─" * W + "╣")
@@ -986,7 +986,7 @@ def _assess_taxon(
     # (~20x too large), which made total_windows_est ~20x too SMALL and therefore
     # inflated est_breadth_pct by ~20x -- e.g. a taxon covering only 16 of 330 real
     # 50bp windows in a 16,500bp mitogenome (4.8% true breadth) computed 100%
-    # breadth pre-fix, potentially misclassifying near-empty coverage as Tier D.
+    # breadth pre-fix, potentially misclassifying near-empty coverage as class D.
     #
     # n_covered_windows is summed across EVERY reference accession a taxon's reads
     # hit (relic_lca.py's _interval_stats accumulates it per-taxon, not per-accession
@@ -1092,12 +1092,12 @@ def _assign_tier(
     if direct_reads > 0:
         reasons = []
         if direct_reads < gt_thr["tier_b_reads"]:
-            reasons.append(f"reads {direct_reads} < {gt_thr['tier_b_reads']} (Tier B minimum)")
+            reasons.append(f"reads {direct_reads} < {gt_thr['tier_b_reads']} (class B minimum)")
         if n_windows < gt_thr["tier_b_windows"]:
             reasons.append(f"windows {n_windows} < {gt_thr['tier_b_windows']}")
         if stk > gt_thr["tier_b_stk"]:
             reasons.append(f"stack concentration {stk:.2f} > {gt_thr['tier_b_stk']} (reads too concentrated)")
-        return "C", "; ".join(reasons) or "below Tier B thresholds"
+        return "C", "; ".join(reasons) or "below class B thresholds"
 
     return "?", "no direct reads"
 

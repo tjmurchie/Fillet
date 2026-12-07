@@ -415,9 +415,8 @@ class TestLegendSizeKey:
 
     def test_the_size_key_sits_below_the_text_sections(self):
         p = _legend()
-        lay = p.layout()
-        idx = [lay.indexOf(w) for w in (p._text, p._size_key)]
-        assert idx[0] < idx[1]
+        sp = p._legend_split
+        assert sp.indexOf(p._text) < sp.indexOf(p._size_scroll) and p._size_scroll.widget() is p._size_key
 
 
 class TestNodeSizeSettings:

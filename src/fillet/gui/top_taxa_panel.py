@@ -18,9 +18,26 @@ try:
         QTreeWidget, QTreeWidgetItem, QHeaderView, QAbstractItemView, QApplication,
     )
     from qtpy.QtGui import QColor, QFont, QBrush, QCursor
-    from qtpy.QtCore import Qt, Signal, QTimer
+    from qtpy.QtCore import Qt, Signal, QTimer, QObject, QThread
 except ImportError:
     raise
+
+
+class _AsmStatsWorker(QObject):
+    """Runs get_lineage_assembly_stats off the GUI thread (it opens its own read-only connection)."""
+    done = Signal(int, object, str)       # token, stats dict | None, error text
+
+    def __init__(self, db_path: str, taxid: str, token: int):
+        super().__init__()
+        self._db_path, self._taxid, self._token = db_path, taxid, token
+
+    def run(self) -> None:
+        try:
+            from fillet.assembly_readiness import get_lineage_assembly_stats
+            stats = get_lineage_assembly_stats(self._db_path, self._taxid)
+            self.done.emit(self._token, stats, "")
+        except Exception as exc:          # reported on the row, never raised into the event loop
+            self.done.emit(self._token, None, str(exc))
 
 from .explainer_widgets import ExplainerButton   # W41a
 from .tree_graphics import _AUTH_TIER_COLORS
@@ -107,6 +124,11 @@ class TopTaxaPanel(QWidget):
         self._rank_cutoff_idx: int       = 0  # index into _RANK_TIERS -- default "Family"
         self._all_rows: Dict[str, List[dict]] = {}   # kingdom → sorted top-level rows
         self._taxid_node_map: Dict[str, dict] = {}   # taxid → raw tree node (for lazy structural expand)
+        self.large_reads: int = 20_000               # 2026-12-07: expand guard threshold (main window sets it)
+        self._mode_provider = lambda: "always"
+        self._stats_token: int = 0
+        self._stats_jobs: dict = {}
+        self._stats_items: dict = {}
         self._build_ui()
 
     # ── public API ─────────────────────────────────────────────────────────
@@ -352,6 +374,7 @@ class TopTaxaPanel(QWidget):
         item.setData(0, Qt.UserRole, tid)
         item.setText(1, rank)
         item.setText(2, _fmt_reads(reads))
+        item.setData(0, Qt.UserRole + 2, reads)          # raw read count for the large-expand guard
         item.setTextAlignment(2, Qt.AlignRight | Qt.AlignVCenter)
         # The painted tier symbol (shared tier_symbols painter: MetaMerge shapes, black outline + fill) is the icon;
         # the cell text stays empty for a symbol-only column except a plain-text fallback when no icon is possible.
@@ -421,6 +444,83 @@ class TopTaxaPanel(QWidget):
             item.takeChildren()
             item.addChild(QTreeWidgetItem(["Open a .fillet database to see assembly-readiness stats"]))
             return
+        # 2026-12-07: a very large taxon (e.g. ~73K reads) used to freeze the GUI on expand.  Above the threshold the
+        # lookup runs on a worker thread (Always / Manual) or waits for a click on its row (Ask); the row itself is the
+        # Start / Stop control.  Small taxa keep the original synchronous path.
+        reads = int(item.data(0, Qt.UserRole + 2) or 0)
+        if reads > self.large_reads:
+            self._guard_large_expand(item, str(taxid), reads)
+            return
+        self._fill_species_stats(item, str(taxid))
+
+    # ── large-row guard (2026-12-07) ────────────────────────────────────────
+
+    def set_load_policy(self, mode_provider, large_reads: int = 20_000) -> None:
+        """``mode_provider()`` -> 'always' | 'ask' | 'manual' (the main window's node-click loading mode)."""
+        self._mode_provider = mode_provider
+        self.large_reads = int(large_reads)
+
+    def _load_mode(self) -> str:
+        try:
+            return str(self._mode_provider() or "always")
+        except Exception:
+            return "always"
+
+    def _guard_large_expand(self, item: QTreeWidgetItem, taxid: str, reads: int) -> None:
+        item.takeChildren()
+        if self._load_mode() == "ask":
+            self._set_action_child(item, "asm-ask", f"Large taxon ({reads:,} reads): click here to load its genus/family "
+                                                    f"assembly stats (or just leave it collapsed).")
+        else:
+            self._start_background_stats(item, taxid)
+
+    def _set_action_child(self, item: QTreeWidgetItem, kind: str, text: str) -> None:
+        item.takeChildren()
+        child = QTreeWidgetItem([text])
+        child.setData(0, Qt.UserRole + 1, kind)
+        child.setForeground(0, QBrush(QColor(_C_DIM)))
+        item.addChild(child)
+
+    def _start_background_stats(self, item: QTreeWidgetItem, taxid: str) -> None:
+        self._set_action_child(item, "asm-stop", "Loading assembly stats... (click here to stop)")
+        self._stats_token += 1
+        token = self._stats_token
+        worker = _AsmStatsWorker(self._db_path, taxid, token)
+        thread = QThread()
+        worker.moveToThread(thread)
+        thread.started.connect(worker.run)
+        self._stats_items[token] = item
+        worker.done.connect(self._on_stats_signal)      # bound QObject slot: delivered on the GUI thread
+        worker.done.connect(thread.quit)
+        from .load_guard import keep_alive_until_finished
+        keep_alive_until_finished(thread)
+        self._stats_jobs[token] = (thread, worker)
+        thread.finished.connect(lambda tok=token: self._stats_jobs.pop(tok, None))
+        thread.start()
+
+    def stop_background_stats(self) -> None:
+        """Abandon any assembly-stats lookup in flight (its result is ignored when it arrives)."""
+        self._stats_token += 1
+
+    def _on_stats_signal(self, token: int, stats, err: str) -> None:
+        item = self._stats_items.pop(token, None)
+        if item is not None:
+            self._on_stats_done(item, "", token, stats, err)
+
+    def _on_stats_done(self, item, taxid: str, token: int, stats, err) -> None:
+        if token != self._stats_token:
+            return                                   # stopped or superseded
+        try:
+            if item.treeWidget() is None:
+                return
+        except RuntimeError:
+            return
+        if err:
+            self._set_action_child(item, "asm-retry", f"Error loading assembly stats: {err} (click to retry)")
+            return
+        self._show_species_stats(item, stats)
+
+    def _fill_species_stats(self, item: QTreeWidgetItem, taxid: str) -> None:
         try:
             from fillet.assembly_readiness import get_lineage_assembly_stats
             stats = get_lineage_assembly_stats(self._db_path, str(taxid))
@@ -428,7 +528,9 @@ class TopTaxaPanel(QWidget):
             item.takeChildren()
             item.addChild(QTreeWidgetItem([f"Error loading assembly stats: {exc}"]))
             return
+        self._show_species_stats(item, stats)
 
+    def _show_species_stats(self, item: QTreeWidgetItem, stats: dict) -> None:
         item.takeChildren()
         from fillet.gui.assembly_panel import _TIER_COLORS as _ASM_TIER_COLORS
         added = False
@@ -458,6 +560,15 @@ class TopTaxaPanel(QWidget):
     # ── selection ────────────────────────────────────────────────────────────
 
     def _on_row_clicked(self, item: QTreeWidgetItem, _column: int) -> None:
+        kind = item.data(0, Qt.UserRole + 1)
+        parent = item.parent()
+        if kind in ("asm-ask", "asm-retry") and parent is not None:      # Start / Load
+            self._start_background_stats(parent, str(parent.data(0, Qt.UserRole)))
+            return
+        if kind == "asm-stop" and parent is not None:                    # Stop
+            self.stop_background_stats()
+            self._set_action_child(parent, "asm-ask", "Stopped. Click here to load the assembly stats.")
+            return
         tid = item.data(0, Qt.UserRole)
         if tid:
             self.navigate_requested.emit(str(tid))

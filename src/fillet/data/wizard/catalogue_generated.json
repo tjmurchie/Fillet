@@ -1,7 +1,7 @@
 {
  "meta": {
   "catalogue_version": "1.0",
-  "default_config_sha256": "2e9521c3b5a1faa6ba3402f24b5c530bced3778837d9e8309467db993d5b75ea",
+  "default_config_sha256": "e6d322ec92308c8df64eb5a3140ff012d884b0fb919a0a2b4b994bf9b744a810",
   "groups": [
    {
     "id": "inputs",
@@ -2964,6 +2964,25 @@
    },
    "help": "Write <prefix>_auth_overview.pdf at the end of the run: an editable vector PDF (live text, no raster, white page) with ALL taxa on kingdom-organised scatter plots (posterior vs reads, damage vs breadth, C vs A), points coloured by evidence tier, the largest taxa labelled, plus a legend page. Output only: classification results are identical with it on or off. For existing files: `fillet auth-overview FILE.fillet`.",
    "id": "config.export.auth_overview_pdf",
+   "scope": "run"
+  },
+  {
+   "cli": null,
+   "commands": [
+    "batch",
+    "metagenome",
+    "classify"
+   ],
+   "config": {
+    "comment": "Master switch for the precomputed GUI cache (1.1.1: ON by default). The last step of producing the .fillet is to build the Assembly / Alignment / Damage / Coverage caches below, so every node loads near-instantly in the viewer. Output only: classification is identical with it on or off. A failure to build the cache only warns, it never fails the run. Set false to skip ALL of them (smaller file; the viewer then shows a hint and loads nodes slowly until you run `fillet add-gui-cache FILE`). The per-cache keys below switch off one cache at a time.",
+    "commented_out": false,
+    "key": "gui_cache",
+    "live": true,
+    "section": "export",
+    "toml_default": true
+   },
+   "help": "Master switch for the precomputed GUI cache (1.1.1: ON by default). The last step of producing the .fillet is to build the Assembly / Alignment / Damage / Coverage caches below, so every node loads near-instantly in the viewer. Output only: classification is identical with it on or off. A failure to build the cache only warns, it never fails the run. Set false to skip ALL of them (smaller file; the viewer then shows a hint and loads nodes slowly until you run `fillet add-gui-cache FILE`). The per-cache keys below switch off one cache at a time.",
+   "id": "config.export.gui_cache",
    "scope": "run"
   },
   {
@@ -11625,6 +11644,80 @@
    "config": null,
    "help": "Filter references to genomic scope after extraction [default: all]. Superseded by --ref-mode.",
    "id": "ref-scope",
+   "scope": "run"
+  },
+  {
+   "cli": {
+    "action": "store",
+    "argparse_default": null,
+    "bool_default": null,
+    "choices": null,
+    "dest": "refking_locus_cap",
+    "differs_between_commands": [],
+    "flags": [
+     "--refking-locus-cap"
+    ],
+    "group": "Stage 2: Subset LAST database",
+    "inverse": null,
+    "nargs": null,
+    "negative_only": false,
+    "per_command": {
+     "batch": {
+      "argparse_default": null,
+      "dest": "refking_locus_cap",
+      "flags": [
+       "--refking-locus-cap"
+      ],
+      "group": "Stage 2: Subset LAST database"
+     }
+    },
+    "positive_flag": "--refking-locus-cap",
+    "required": false,
+    "type": "int"
+   },
+   "commands": [
+    "batch"
+   ],
+   "config": null,
+   "help": "Per-taxon cap on records kept per plastid marker locus when --refking-locus-fix is on (default 2; 1 spreads selection across loci most aggressively). Ignored (error) without --refking-locus-fix.",
+   "id": "refking-locus-cap",
+   "scope": "run"
+  },
+  {
+   "cli": {
+    "action": "store_true",
+    "argparse_default": false,
+    "bool_default": false,
+    "choices": null,
+    "dest": "refking_locus_fix",
+    "differs_between_commands": [],
+    "flags": [
+     "--refking-locus-fix"
+    ],
+    "group": "Stage 2: Subset LAST database",
+    "inverse": null,
+    "nargs": 0,
+    "negative_only": false,
+    "per_command": {
+     "batch": {
+      "argparse_default": false,
+      "dest": "refking_locus_fix",
+      "flags": [
+       "--refking-locus-fix"
+      ],
+      "group": "Stage 2: Subset LAST database"
+     }
+    },
+    "positive_flag": "--refking-locus-fix",
+    "required": false,
+    "type": ""
+   },
+   "commands": [
+    "batch"
+   ],
+   "config": null,
+   "help": "RefKing locus fix (opt-in, OFF by default in 1.1.x): recognise the plastid spacer/gene marker loci the default reference selection misses (psbA-trnH, trnS-trnG, rpl32-trnL, atpF-atpH, trnS-psbZ, ycf6-psbM, ndhF, rps16, rpl16, rpoB, rpoC1/C2, ycf1, accD), keep at most --refking-locus-cap records per locus per taxon (deterministic tie-break), and write a per-locus completeness report (<shared-db-prefix>.locus_completeness.json/.tsv). Changes which references enter the shared LAST DB, so results differ from the validated v1.1.0 benchmark; leave off to reproduce it. Shared-DB build only.",
+   "id": "refking-locus-fix",
    "scope": "run"
   },
   {

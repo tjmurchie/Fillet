@@ -674,7 +674,7 @@ def test_coverage_panel_tooltip_lists_genes(fillet, tmp_path, records, cache_dir
         while time.time() - t0 < 10 and not any("Genes (" in t for t in tips):
             QCoreApplication.processEvents()
             time.sleep(0.02)
-            tips = [it.toolTip() for it in p._view._scene.items() if hasattr(it, "toolTip")]
+            tips = [it.toolTip() for it in p._view._left_scene.items() if hasattr(it, "toolTip")]   # left column (1.1.1)
         assert any("Genes (" in t and "ND1" in t for t in tips), tips[:5]
     finally:
         db.con.close()

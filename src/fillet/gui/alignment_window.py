@@ -974,8 +974,8 @@ class AlignmentWindow(QMainWindow):
 
     # ------------------------------------------------------- reference database (W61)
     def _apply_saved_db(self) -> None:
-        """The remembered ``alignment/blastdb`` choice outranks $FILLET_NT_BLASTDB, the file's recorded DB and the
-        standard location (the provider already applied those)."""
+        """The remembered ``alignment/blastdb`` choice outranks $FILLET_NT_BLASTDB, the file's recorded DB
+        (the provider already applied those)."""
         if self.provider is None:
             return
         try:
@@ -990,9 +990,9 @@ class AlignmentWindow(QMainWindow):
     def reference_db_text(self) -> str:
         st = self.provider.blast_db_status() if hasattr(self.provider, "blast_db_status") else {}
         if not st.get("db"):
-            return "No reference DB configured"
+            return "No reference DB configured (set $FILLET_NT_BLASTDB or use Reference database...)"
         src = {"settings": "your setting", "env": "$FILLET_NT_BLASTDB", "file": "the database recorded in this file",
-               "default": "the standard location", "explicit": "set in code"}.get(st.get("source"), st.get("source"))
+               "explicit": "set in code"}.get(st.get("source"), st.get("source"))
         return f"{st['db']} (from {src})"
 
     def set_reference_db(self, path: str) -> bool:

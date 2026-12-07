@@ -41,8 +41,8 @@ never gives T1.
 - A call to a near-identical sister species can meet every line, so a T1 taxon can still be the wrong species. Check the
   reference it matched and the ecological badge.
 - In an undamaged or UDG-treated library no taxon reaches T1, because damage cannot be used as evidence; T2 is the ceiling.
-- In the simulated benchmark, T1 held about a third of the taxa and half of the direct reads, with one false positive in 361
-  T1 taxa (a sister-species call). Lower tiers are not false-positive-free either.
+- In the simulated benchmark, T1 held about a third of the taxa and half of the direct reads, with, before the T1 guard, 3 false positives in 463
+  T1 taxa (0 of 459 with the guard). Lower tiers are not false-positive-free either.
 - The thresholds were calibrated on simulated libraries and are provisional until validated on real data.
 - The T1 guard (on by default) caps a species-level T1 at T2 ("capped at T2: ...") when the regional table has only genus-level
   evidence for it, or when a much more abundant same-family sister (20 times the reads) has clearly longer fragments (7 nt or more),

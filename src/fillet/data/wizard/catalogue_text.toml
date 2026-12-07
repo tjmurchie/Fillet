@@ -737,6 +737,28 @@ status_note = "Only used with anchor pull, which is off by default and not valid
 risk = "Raising it adds more anchor sequences per dropped seed and grows the reference database; lowering it keeps the database smaller but gives each dropped seed less representation."
 when_to_change = "Only with anchor pull on, when the pulled sequences are too few or the database grows too much."
 
+[option."refking-locus-fix"]
+level = "advanced"
+group = "reference-db"
+page = "advanced"
+stage = 2
+status = "opt-in"
+label = "Plastid locus fix"
+status_note = "Off by default. Validated on the simulated Australia library (false-positive reads fell by 66%, no T1 false positive); the Patagonia validation is in progress, and the default is switched on only after further validation."
+risk = "Adds plastid spacer and gene marker references (psbA-trnH, trnS-trnG, rpl32-trnL, atpF-atpH, trnS-psbZ, ycf6-psbM, ndhF, rps16, rpl16, rpoB, rpoC1, rpoC2, ycf1, accD) that the default selection leaves out, so reads from those loci can find their own taxon instead of a relative. This changes which references enter the shared database and can change calls, so results will not match the validated default."
+when_to_change = "Try it for plant-rich samples where reads from short plastid spacer loci may be landing on a relative; compare against a default run first. It also writes a locus completeness report next to the database."
+
+[option."refking-locus-cap"]
+level = "advanced"
+group = "reference-db"
+page = "advanced"
+stage = 2
+status = "opt-in"
+label = "Plastid locus fix: records per locus"
+status_note = "Only used with the plastid locus fix, which is off by default and not yet validated."
+risk = "Raising it keeps more records per locus per taxon and grows the reference database; 1 keeps the database smallest but gives each locus a single representative."
+when_to_change = "Rarely. The default of 2 keeps one spare record per locus."
+
 [option."barcode-per-locus-cap"]
 level = "advanced"
 group = "reference-db"
@@ -3642,6 +3664,17 @@ summary = "Writes an editable vector PDF at the end of the run with all taxa on 
 why_default = "On. The classification results are identical with it on or off. For an existing file use fillet auth-overview."
 risk = "Off saves a little time and disk, and you lose the one-page overview of taxa by evidence tier."
 when_to_change = "Turn it off to save time on very large batches."
+
+[option."config.export.gui_cache"]
+level = "advanced"
+group = "outputs"
+page = "advanced"
+status = "validated-default"
+label = "Viewer cache (master switch)"
+summary = "Builds the precomputed viewer cache (Assembly, Alignment, Damage and Coverage tabs) as the last step of writing the .fillet file."
+why_default = "On, so every node loads near-instantly in the viewer instead of reading thousands of reads from disk. A failure to build it only warns and never fails the run. Output only: classification is identical with it on or off."
+risk = "Off keeps the result file smaller, but node loads in the viewer can take a minute or more on a large file until you run fillet add-gui-cache FILE."
+when_to_change = "Turn it off only when disk space is tight; you can build it later with fillet add-gui-cache FILE."
 
 [option."config.export.gui_cache_assembly"]
 level = "expert"

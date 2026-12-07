@@ -248,7 +248,7 @@
     "default": "'B'",
     "dest": "ac_min_tier",
     "group": "options",
-    "help": "Minimum tier to include (default: B).",
+    "help": "Minimum coverage class to include (default: B).",
     "nargs": null,
     "option_strings": [
      "--min-tier"
@@ -1446,6 +1446,34 @@
     "nargs": null,
     "option_strings": [
      "--barcode-per-locus-cap"
+    ],
+    "required": false,
+    "type": "int"
+   },
+   {
+    "action": "_StoreTrueAction",
+    "choices": null,
+    "default": "False",
+    "dest": "refking_locus_fix",
+    "group": "Stage 2: Subset LAST database",
+    "help": "RefKing locus fix (opt-in, OFF by default in 1.1.x): recognise the plastid spacer/gene marker loci the default reference selection misses (psbA-trnH, trnS-trnG, rpl32-trnL, atpF-atpH, trnS-psbZ, ycf6-psbM, ndhF, rps16, rpl16, rpoB, rpoC1/C2, ycf1, accD), keep at most --refking-locus-cap records per locus per taxon (deterministic tie-break), and write a per-locus completeness report (<shared-db-prefix>.locus_completeness.json/.tsv). Changes which references enter the shared LAST DB, so results differ from the validated v1.1.0 benchmark; leave off to reproduce it. Shared-DB build only.",
+    "nargs": 0,
+    "option_strings": [
+     "--refking-locus-fix"
+    ],
+    "required": false,
+    "type": ""
+   },
+   {
+    "action": "_StoreAction",
+    "choices": null,
+    "default": "None",
+    "dest": "refking_locus_cap",
+    "group": "Stage 2: Subset LAST database",
+    "help": "Per-taxon cap on records kept per plastid marker locus when --refking-locus-fix is on (default 2; 1 spreads selection across loci most aggressively). Ignored (error) without --refking-locus-fix.",
+    "nargs": null,
+    "option_strings": [
+     "--refking-locus-cap"
     ],
     "required": false,
     "type": "int"
@@ -11005,6 +11033,20 @@
     "nargs": null,
     "option_strings": [
      "--cells"
+    ],
+    "required": false,
+    "type": ""
+   },
+   {
+    "action": "_StoreTrueAction",
+    "choices": null,
+    "default": "False",
+    "dest": "include_controls",
+    "group": "options",
+    "help": "evidence-heatmap only: keep blank / negative-control samples as columns (labelled [blank]). Default: they are left out so they do not feed the top-N ranking.",
+    "nargs": 0,
+    "option_strings": [
+     "--include-controls"
     ],
     "required": false,
     "type": ""

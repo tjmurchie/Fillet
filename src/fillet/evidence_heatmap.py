@@ -315,10 +315,17 @@ def load_file(path: str, taxonomy: Taxonomy, user_t6: Optional[Iterable[Any]] = 
         db.close()
 
 
+CONTROL_SUFFIX = " [blank]"
+
+
 def load_columns(paths: Sequence[str], samples: Optional[Sequence[str]] = None,
-                 user_t6: Optional[Iterable[Any]] = None) -> Tuple[List[Column], Taxonomy]:
+                 user_t6: Optional[Iterable[Any]] = None, include_controls: bool = False) -> Tuple[List[Column], Taxonomy]:
     """All columns of all files (labels made unique), optionally restricted/ordered by ``samples`` (labels or ids).
-    ``user_t6``: the user's T6 marks (taxids) applied to every file read (see :func:`load_file`)."""
+    ``user_t6``: the user's T6 marks (taxids) applied to every file read (see :func:`load_file`).
+
+    ``include_controls``: blank / negative-control columns (``Column.is_control``) are left out by default, because their
+    reads would feed the top-N ranking and the summary rows; a control column named explicitly in ``samples`` is kept.
+    With True every control column is kept and its label gets a ``" [blank]"`` suffix."""
     taxonomy = Taxonomy()
     cols: List[Column] = []
     for p in collect_inputs(paths):
@@ -346,6 +353,16 @@ def load_columns(paths: Sequence[str], samples: Optional[Sequence[str]] = None,
                 if c not in pick:
                     pick.append(c)
         cols = pick
+    named = {str(s) for s in (samples or ())}
+    if not include_controls:
+        kept = [c for c in cols if not c.is_control or c.label in named or c.sample_id in named]
+        if not kept and cols:
+            raise ValueError("every sample is a blank / negative control (%s); keep them with include_controls=True "
+                             "(--include-controls)" % ", ".join(c.label for c in cols))
+        cols = kept
+    for c in cols:
+        if c.is_control and not c.label.endswith(CONTROL_SUFFIX):
+            c.label += CONTROL_SUFFIX
     if not cols:
         raise ValueError("no samples found in the input")
     return cols, taxonomy
@@ -658,8 +675,11 @@ def make_evidence_heatmap(inputs: Sequence[str], out_prefix: str, *, top_n: int 
                           taxa: Optional[Sequence[str]] = None, samples: Optional[Sequence[str]] = None,
                           title: str = "", width: Optional[float] = None, height: Optional[float] = None,
                           dpi: int = 300, formats: Sequence[str] = OUTPUT_FORMATS,
-                          user_t6: Optional[Iterable[Any]] = None) -> Dict[str, str]:
+                          user_t6: Optional[Iterable[Any]] = None, include_controls: bool = False) -> Dict[str, str]:
     """Read ``inputs`` (.fillet files or folders), build the table and write PDF + SVG + PNG + TSV.
+
+    ``include_controls``: blank / negative-control samples are excluded by default (they would feed the top-N ranking and
+    the summary rows); True keeps them, labelled ``" [blank]"``. A control named in ``samples`` is always kept.
 
     ``user_t6``: taxids the user marked T6 in the browser; they are drawn (and filtered) as T6 like on screen, and the TSV
     ``tier_stored`` column keeps the tier computed in the file. Without it the tiers are the computed ones.
@@ -670,7 +690,7 @@ def make_evidence_heatmap(inputs: Sequence[str], out_prefix: str, *, top_n: int 
     if ext.lower().lstrip(".") in OUTPUT_FORMATS:
         out_prefix = base
     tierset = tiers if (tiers is None or isinstance(tiers, frozenset)) else parse_tier_filter(tiers)
-    cols, tax = load_columns(inputs, samples, user_t6)
+    cols, tax = load_columns(inputs, samples, user_t6, include_controls=include_controls)
     table = build_table(cols, tax, top_n=top_n, rank=rank, min_reads=min_reads, tiers=tierset, metric=metric, taxa=taxa)
     if not any(r.kind == "taxon" for r in table.rows):
         raise ValueError("no taxa pass the filters (rank=%s, min reads=%d, tiers=%s)"

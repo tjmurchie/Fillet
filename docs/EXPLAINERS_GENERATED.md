@@ -79,7 +79,7 @@ Colour shows one metric at a time. Evidence tier is the default. Switch the mode
 - Support: by read count and flags. Green: 100 reads or more with no conflict flags; gold: 10 to 99 reads; orange: fewer than 10 reads, or conflicted reads present, or the taxon's family is absent from the sample's dominant groups (incongruent); red: a low-read-support flag. This is the colour mode named Support; it is different from the Evidence tier and read filter, which hides taxa (see [Evidence filter](#explainer-toolbar-evidence-filter)).
 - Damage: the node's Damage spoke itself, with the same number, thresholds and colours as the spider chart. The spoke is the lower 95% bound of the terminal C to T and G to A rate, minus the interior background (the excess), mapped to 0 to 1. The node takes the spoke's five zone colours. For whole-read alignment: green at an excess of about 5% or more, yellow-green from 3.5%, yellow from 2%, orange from 1%, red below 1%. Grey means damage cannot be assessed (fewer than 20 terminal observations, or a UDG-treated library). Grey is never drawn as red 'no damage'. With local alignment the same zones sit at lower values (green from about 1.5%); the Legend quotes the cut-offs for the open file.
 - Blank frac: green with no blank reads; gold for any; orange at 0.1 or more; red at 0.3 or more.
-- Posterior: green at 0.90 or more, gold at 0.70, orange at 0.50, red below. These are the same posterior bands as the coverage stripes and the Authentication tab.
+- Posterior: the node's Posterior spoke zones, written as raw mean posteriors: green above 0.96, yellow-green from 0.92, yellow above 0.88, orange above 0.84, red at 0.84 or below (the spoke rescales 0.80 to 0 and 1.00 to 1). These are the same colours as the spider chart's Posterior wedge and the Authentication tab's posterior plot.
 - Sample (dominant): the colour of the sample that contributes the most reads.
 - Simulation truth (pie per node) and Simulation truth (dominant outcome): only meaningful for a run scored against simulated reads. Green is correct, orange and red are false positives; the pie version splits a node into its mixed outcomes, the dominant-outcome version shows one flat colour per node. Without simulation data, nodes are grey. The Legend swatches for these modes are circles, like the tree nodes.
 
@@ -180,7 +180,7 @@ Real DNA from an organism lands all along its genome. A false positive built fro
 
 #### The rows
 
-- Blank fraction: the share of the taxon's weighted reads that are also found in the blanks (negative controls). More than 0.1 suggests laboratory contamination. See Blank control.
+- Blank fraction (now in its own Blank control section): the share of the taxon's weighted reads that are also found in the blanks (negative controls). More than 0.1 suggests laboratory contamination. The Blank ctrl spoke is built on the Blank rate ratio shown beside it, not on this share. See Blank control.
 - Best breadth / Mean breadth: the fraction of a reference covered by at least one read, for the best reference and on average. High means spread out; near zero means a pile-up.
 - Max stack depth: the largest number of reads on any single base of any reference.
 - Stack concentration: the peak stack depth divided by the evidence reads. Near 1: almost all reads pile on one spot; near 0: spread evenly.
@@ -225,17 +225,17 @@ See also: [Reading the Taxon details table](#explainer-details-table), [Reading 
 
 *Id `details.reads`*
 
-> Direct reads stop at this taxon; clade reads include everything below it; weighted reads split shared reads.
+> Direct reads stop at this taxon; clade reads include everything below it; weighted reads add each read's posterior instead of 1.
 
-Direct reads were assigned to exactly this taxon. Clade reads are the direct reads plus those of every taxon below it. Weighted reads count a read as a fraction when it could belong to several taxa.
+Direct reads were assigned to exactly this taxon. Clade reads are the direct reads plus those of every taxon below it. Weighted reads are a clade total in which each read adds its posterior (0 to 1) instead of 1; no read is split between taxa.
 
 #### The rows
 
 - Direct reads: reads whose final assignment stopped at this node. For example, a genus might show 380 direct reads: these could not be pinned to one of its species.
 - Clade reads: the direct reads plus the reads of all descendants, for example 412 for that genus. It is never smaller than the direct reads.
-- Weighted reads: every read adds its posterior instead of 1, so a read that is 70 percent sure counts as 0.7. This is usually the fairer size of a taxon.
-- Mean posterior: the average posterior over the assigned reads. 1.0 is completely sure; 0.5 means the evidence was split between two taxa.
-- Conflicted reads and Conflicted fraction: see [Conflicted reads](#explainer-details-conflicted).
+- Weighted reads: a clade total like Clade reads, but every read adds its posterior instead of 1, so a read that is 70 percent sure counts as 0.7 (at its own node and every ancestor). Reads are never split between taxa. This is usually the fairer size of a taxon.
+- Mean posterior: the plain average of the per-read posteriors over all clade reads (direct and descendants, whatever rank they stopped at). It is a score share among near-best hits, not the probability that the call is right, and nearly every taxon sits at 0.96 to 1.00. The Posterior spoke rescales it from 0.80 (empty) to 1.00 (full); the evidence tier's posterior line passes at 0.90. With several samples the highest value is shown.
+- Conflicted reads (whole clade, any conflict) and Conflicted fraction (this node's direct reads, cross-clade conflict only): see [Conflicted reads](#explainer-details-conflicted).
 
 #### Which count does the tree use?
 
@@ -288,8 +288,8 @@ A conflicted read matches taxa in different, unrelated branches. When half or mo
 
 A read is conflicted when the taxa it could belong to do not share a close home in the tree, for example one candidate is a marine mammal and another a terrestrial one. The program then assigns the read to a common ancestor and marks it. See Conflicted read.
 
-- Conflicted reads: how many of this taxon's reads carry the mark.
-- Conflicted fraction: the share of the taxon's direct reads that are conflicted. It appears when it is above zero, and a [~] marker is added at 50 percent or more.
+- Conflicted reads: how many reads of this taxon and everything below it carry any conflict mark (a clade count).
+- Conflicted fraction: the share of this node's own direct reads that carry the cross-clade conflict mark, a narrower definition. It appears when it is above zero (a dash means the node has no direct reads), and a [~] marker is added at 50 percent or more.
 - On the tree, the amber wave badge appears beside the node under the same 50 percent rule, only for taxa with direct reads. In Assembly readiness, species of one genus whose average conflicted fraction is 0.30 or more are flagged as competing. See [Assembly readiness](#explainer-assembly-readiness).
 
 Higher ranks such as family and order collect conflicted reads naturally; the badge is most informative on species and genera.
@@ -386,7 +386,7 @@ A taxon reaches tier 1 only when every line that can be assessed is met and at l
 
 See the key and glyphs on the tree in [The tier legend](#explainer-tier-legend).
 
-**Limits.** The tier thresholds are provisional scheme c6: calibrated on simulated benchmarks, not yet validated on real data. In simulated libraries tier 1 held about a third of the taxa (35.3%; 50.5% of direct reads) across the twelve simulated libraries. Across the twelve simulated libraries 1 of 361 tier-1 taxa was a false positive (a call to a sister species of the true one, with every assessable evidence line met), 0 of 190 tier-2 taxa and 3 of 467 tier-3 taxa. The nine libraries used for calibration gave 0 of 235, 0 of 147 and 1 of 308 (in-sample), and the two libraries not used for any tuning (New Zealand and East Africa) gave 1 of 88 tier-1 taxa. A tier cannot catch a call to a near-identical sister species. Tier 1 is therefore not a guarantee. Tiers describe called taxa after the classifier's gates; lower tiers (3 to 5) are not an FP-free guarantee. Always read the tier together with the spider chart, the coverage and damage plots, and your blanks.
+**Limits.** The tier thresholds are provisional scheme c6: calibrated on simulated benchmarks, not yet validated on real data. In simulated libraries tier 1 held 37.0% of the taxa (53.9% of direct reads) across the fourteen simulated libraries. Across the fourteen simulated libraries, before the tier-1 guard 3 of 463 tier-1 taxa were false positives (calls to a close relative of the true taxon, with every assessable evidence line met); with the guard (the default) 0 of 459 were, and the guard also demoted 1 true tier-1 call. With the guard, 3 of 227 tier-2 taxa and 4 of 551 tier-3 taxa were false positives. The guard was fitted after the fact on these same libraries (in-sample). A tier cannot catch a call to a near-identical sister species. Tier 1 is therefore not a guarantee. Tiers describe called taxa after the classifier's gates; lower tiers (3 to 5) are not an FP-free guarantee. Always read the tier together with the spider chart, the coverage and damage plots, and your blanks.
 
 See also: [The tier legend and badges](#explainer-tier-legend), [Evidence tier and read filter](#explainer-toolbar-evidence-filter), [Colour by](#explainer-tree-color-by), [Presets and selection shortcuts](#explainer-selection-presets)
 
@@ -427,6 +427,7 @@ The evidence heatmap shows which taxa were found in which samples and how many r
 
 - In the GUI: Analysis > Quick chart > Evidence heatmap. Analysis > Export evidence heatmap files writes a PDF with editable text, an SVG, a PNG and a TSV of the numbers.
 - On the command line: the fillet plot command with the evidence-heatmap chart type, given the files or the folder that holds them. Options choose how many taxa, the rank, a minimum read count and which tiers to mark.
+- Blank (negative-control) samples are left out by default, so their reads cannot decide which taxa are shown or fill the summary rows. In the GUI the heatmap follows the ticked samples (blanks start unticked). On the command line the include-controls option of the plot command keeps them; they are then labelled [blank].
 - Each cell holds one number, the reads assigned directly to the taxon (or the reads including descendants if you choose cumulative). Colour bins run from few reads to many.
 - The symbols are the same shapes and colours as on the tree; see [The tier legend and badges](#explainer-tier-legend). Tiers are read from the files and never recomputed.
 
@@ -717,7 +718,7 @@ Each track is one reference sequence with the reads drawn where they aligned. Re
 
 - One track per reference (for example a mitochondrion, chloroplast or chromosome). The summary strip at the top combines them.
 - A depth graph per track: read depth in each bin. The grey band is the range expected if the same reads were placed at random along the sequence (mean plus or minus two standard deviations); a dotted line marks 1x and a dashed one the mean depth. Real coverage sits inside or near the band; a tall spike far above it is a pile-up.
-- A thin coloured stripe under the summary chart shows the posterior of the reads at each position: green 0.9 or more, yellow 0.7, orange 0.5, red below. The same four posterior bands (High 0.90 or more, Moderate 0.70, Low 0.50, Weak below) colour the dots, the dashed zone lines and the legend of the Authentication tab and the tree's Posterior colour mode, so a colour always means the same posterior everywhere.
+- A thin coloured stripe under the summary chart shows the posterior of the reads at each position: green 0.9 or more, yellow 0.7, orange 0.5, red below. These stripes colour single READ posteriors. The taxon-level mean posterior, in contrast, uses the RELIC Posterior spoke's five zones (green above 0.96, yellow-green from 0.92, yellow above 0.88, orange above 0.84, red at 0.84 or below) on the Authentication tab and in the tree's Posterior colour mode, so it has the same colour as the spider chart's Posterior wedge.
 
 #### The Cov. score badge (loaded reads)
 
@@ -758,7 +759,7 @@ Pick a taxon and see its reads: the inspector's Alignment tab lists each read wi
 - Display (toolbar and View menu): dots for matches, every letter, or letters only where the read differs from the reference. Bases colours the letters (standard A green, C blue, G yellow, T red; a Clustal-like scheme; a colour-blind-safe scheme; or monochrome). Mismatch chooses how a difference is marked (highlighted cell, coloured letter, or outline box). Order stacks the reads by start, or groups them by identity, posterior, strand or damage. The View menu also sets row height, letter size, kb or bp on the ruler, shading by identity and a crosshair column with a position readout. The Tracks menu shows or hides the overview, coverage, reference, consensus (letters or sequence logo) and gene tracks. Your choices are remembered.
 - The scroll bar under the plot is the visible range of the reference: drag it, or click either side, to move along it.
 - Go to takes a position, a range, ACCESSION:start-end, or a read ID. Export saves the current view as a PNG or SVG picture on the export theme, in the style you chose. Show in coverage plot outlines the same stretch on the Coverage tab.
-- Letters need the strand of each read. New files store it. For older files the window looks it up in the reference database (the NT BLAST database): it uses the one you chose under Reference database..., else the one named by FILLET_NT_BLASTDB, else the one recorded in the file, else the standard location, and says which. It looks up only the reads on screen, in the background, once. If none is found the window says 'No reference DB configured: click to set'.
+- Letters need the strand of each read. New files store it. For older files the window looks it up in the reference database (the NT BLAST database): it uses the one you chose under Reference database..., else the one named by FILLET_NT_BLASTDB, else the one recorded in the file, and says which. It looks up only the reads on screen, in the background, once. If none is found the window says 'No reference DB configured: click to set'.
 - On a big file the window does not ask you to index the whole file. It indexes only the reads assigned to the taxon you opened (and its descendants), kept in a side file next to the .fillet, and draws them as soon as that is done (seconds, not minutes). A taxon with more than 100,000 reads asks first. The button 'Index whole file in background (streamlined, may take minutes)' completes the index while you keep working (it asks first above 1 GB); it merges with what is already indexed, can be cancelled and picks up where it stopped. Until the whole file is indexed, 'All hits on this reference' (reads assigned to other taxa) is not available. Small files are indexed completely at once.
 - The window stays responsive on a large reference. Opening the file, reading the reference list and indexing run in the background and the bottom bar names the step (Opening, Indexing taxon, Loading reads, Resolving strands, Decoding reads, Fetching reference letters) with a Cancel button. While you zoom or drag, the picture you were looking at stays on screen with a thin line and a note that it is updating, and the reads for the new view are loaded once you pause for a moment. Reads of windows you have already seen are kept, so going back is instant. A paint never reads a file or runs a lookup, and pointing at a read does not either.
 - Crowded views are sampled, not frozen. At most 3,000 read boxes are drawn at once; when more reads are in view the window draws an even subset and says so on the canvas, for example 'showing 3,000 of 17,623 reads at this zoom; zoom in'. A very big stretch is loaded as a one-in-k sample (the status line says how many of how many); zooming in loads every read. In the letter view, letters are decoded in the background for the 600 reads nearest the middle of the view, a few at a time; the rest stay plain boxes until you zoom in. When the file already holds a precomputed coverage cache, the best reference and its depth profile appear at once while the reads are still being indexed.
@@ -798,6 +799,9 @@ Click a tab and it fills in for the taxon you selected: a quick, small set of re
 
 - Progress shows in the bar at the bottom of the window (the 'Loading coverage for ...' text and percentage). The small x next to it, or the Esc key, cancels the load. Choosing another taxon while a tab is showing refreshes only that tab; the other tabs load when you first click them.
 - Each tab has a cap box: raise it to load more reads, or choose Load entire node. Very large nodes ask first.
+- The row above the tabs says whether the tab is loaded for the selected node. It holds a Load for this node button, a Stop / Start button for a load in progress, and the On node click setting.
+- Always (the default) loads the visible tab when you click a node. Ask shows a small bar asking first when a different node is clicked (Load, Not now, Always, Manual). Manual never loads on a click.
+- In Ask mode a node with more than 20,000 reads asks Load, Load capped or Cancel. The choice is remembered. Authentication follows the selection in every mode.
 
 #### Several taxa at once
 
@@ -848,8 +852,8 @@ The tab is three columns in one row: the numbers for the selected taxon on the l
 #### The two plots
 
 - Left plot and Right plot choose what each slot shows. Classification: posterior against reads. Damage: terminal C to T against coverage, Damage against Coverage, Blank control against Damage. Spokes: C against A, Posterior against Robustness, Reads against Identity, the spoke heat strip and the mini radar charts. Profiles: damage, posterior and C against A for every taxon, one panel per kingdom. The same plot can be shown in both slots.
-- Classification evidence: the mean posterior of the taxon's reads (up) against its read count (across, log scale). Dot colour is the posterior band (High at 0.90 or more, Moderate 0.70, Low 0.50, Weak below), the dashed lines mark the band edges, and dot size is the breadth of the reference covered.
-- Authentication: the pooled terminal C to T rate over the first five aligned positions (up) against a coverage measure (across; see [breadth and coverage](#explainer-authtab-coverage-measures)). The four corner labels say where a point falls; they describe where a point sits and are not a verdict on whether the DNA is ancient. Dot size is the read count. A one-line note under the plot names the measure on the x axis.
+- Classification evidence: the mean posterior of the taxon's reads (up) against its read count (across, log scale). Dot colour is the RELIC Posterior spoke's zone (the spoke rescales 0.80 to 0 and 1.00 to 1; zone edges sit at a raw posterior of 0.84, 0.88, 0.92 and 0.96), the dashed lines mark those edges, the dotted line marks the evidence tier's default 0.90 pass mark, and dot size is the breadth of the reference covered.
+- Authentication: the pooled terminal C to T rate over the first five aligned positions (up) against a coverage measure (across; see [breadth and coverage](#explainer-authtab-coverage-measures)). The four corner labels say where a point falls; they describe where a point sits and are not a verdict on whether the DNA is ancient. Dot size is the read count. A one-line note under the plot names the measure on the x axis. Dot colour is the zone of the taxon's RELIC Damage spoke, the same colour as its Damage wedge in the spider chart (grey when the Damage spoke is not judged or not available); the horizontal guide lines are raw terminal C to T rates (raw C to T 2%, 5% and 10%), not zones.
 - With one sample the sample name is not repeated beside the dot (it is in the title); with several samples each dot carries its sample name. A node with no per-sample table is drawn as one point from its own numbers.
 
 #### Header
@@ -887,7 +891,7 @@ See also: [The bottom inspector](#explainer-inspector-bottom-panel), [The authen
 
 > Grades A to D for whether a taxon's reads cover enough of a reference to try assembling a genome.
 
-Assembly readiness asks a practical question: are there enough reads, spread widely enough, to attempt a genome? It is graded A (best) to D. It is not the evidence tier: it does not say how strong the evidence for the call is.
+Assembly readiness asks a practical question: are there enough reads, spread widely enough, to attempt a genome? It is graded A (best) to D, the coverage class that the coverage plots print as 'Coverage class A'. It is not the evidence tier: it does not say how strong the evidence for the call is.
 
 #### Grades
 
@@ -1296,7 +1300,7 @@ See also: [Confusion breakdown](#explainer-sim-fp-confusion), [Origin vs Called]
 
 Each row is a TRUE (simulated) organism, not necessarily what the classifier called. The columns count its reads by outcome and then give recall, divergence and TAS. Click a row to select the taxon in the tree.
 
-- Outcome columns: TP exact, TP conservative (correct but stopped at the parent species), pTP (correct but coarser), Near TP (right genus, wrong species), TN (duplicates), FP moderate and FP severe, Unclassified.
+- Outcome columns: TP exact, TP conservative (correct but stopped at the parent species), pTP (correct but coarser), Near TP (a genus-level near miss: a sister species or subspecies, or a correct call that stopped at the genus), TN (duplicates), FP moderate and FP severe, Unclassified.
 - FP columns are split by how specific the wrong call is: a species-level wrong claim could be misread ecologically; a vague ancestor-level one is mild.
 - Recall counts any call, right or wrong. Divergence is the average distance to the truth. TAS (recall minus divergence) is the correctness measure.
 - The Sample box limits the table to one sample; Export TSV saves what you see.
@@ -1314,10 +1318,11 @@ See also: [Simulation summary tab](#explainer-sim-summary), [The Simulation Expl
 
 The Scorecard is the run-level report card. The line at the top gives the totals; the five figures show recall against divergence, the fate of every simulated read, the Taxonomic Accuracy Score (TAS) per sample, and recall against the false-positive share.
 
-- Recall vs Divergence: each point is one simulated organism. Recall is the share of its reads that got any call; divergence is how far the call landed from the truth. The diagonal lines are lines of equal TAS (TAS = recall minus divergence). The green zone is high recall with low divergence. A cross-method overlay is drawn when a classifier TAS summary file sits next to the data file.
+- Recall vs Divergence: each point is one simulated organism. The horizontal axis is its mean lineage recall (how much of the true lineage the call shares, averaged over its reads; a wrong-species call scores below 1); divergence is how far the call landed from the truth. The diagonal lines are lines of equal TAS (TAS = recall minus divergence), so a point sits on its own TAS contour. The green zone is high recall with low divergence. An orange ring marks organisms with reads that never aligned. A cross-method overlay is drawn when a classifier TAS summary file sits next to the data file (context only: its recall axis is its own).
 - Read fate by category (counts and percent): every simulated read in one stacked bar, by outcome: duplicate (TN), exact match, correct but stopped at the parent species, correct coarser ancestor, near miss (right genus, wrong species), false positives (split into vague and species-level claims, moderate and severe) and unclassified. Good outcomes sit at the base.
 - Mean TAS per sample: the read-weighted TAS of each sample.
-- Recall vs FP fraction: each point is one organism; the vertical axis is the share of its reads that were false positives.
+- Recall vs FP fraction: each point is one organism; the horizontal axis is its classification rate (any call) and the vertical axis the share of its aligned, eligible reads that were false positives.
+- Every figure covers aligned, eligible reads: duplicates (TN) and reads that never aligned are not in the denominators.
 
 A high recall with a low TAS means many calls were made but they were wrong. The outcome colours (exact match, near miss, false positive ...) describe how a call compares with the known truth. They are a different thing from the evidence tiers T1 to T6, which are drawn as shapes and describe how much evidence a call has; see [Evidence tier](#explainer-tier-evidence).
 
@@ -1332,16 +1337,17 @@ See also: [The Simulation Explorer](#explainer-sim-explorer), [Simulation summar
 
 > Run-level scores for a simulated library: how many reads were simulated and how well the calls matched the truth.
 
-This tab appears for libraries made with known (simulated) reads. It adds up every simulated organism in the run: how many reads, how many were wrongly called, and the overall recall, divergence and Taxonomic Accuracy Score (TAS).
+This tab appears for libraries made with known (simulated) reads. It adds up every simulated organism in the run: how many reads, how many were wrongly called, and the classification rate, divergence and Taxonomic Accuracy Score (TAS).
 
 #### The rows
 
 - Simulated taxa and Simulated reads: how many true organisms and reads went into the simulation.
 - TN (dedup): PCR-duplicate reads that were correctly recognised as duplicates and left out. They are not counted against recall or TAS.
 - FP (moderate+severe): reads called as the wrong lineage. Moderate is off-lineage but in the same order or class; severe is a different phylum or kingdom.
-- Overall recall: the share of eligible reads (duplicates excluded) that received any call at all. A call can be wrong and still count here, so recall alone says nothing about correctness.
+- Classification rate: the share of aligned, eligible reads (duplicates excluded; reads that never aligned are not in this denominator) that received any call at all. A call can be wrong and still count here, so the classification rate alone says nothing about correctness.
 - Mean divergence: the average taxonomic distance between the true organism and the call (0 is an exact match).
-- Mean TAS: the correctness score, the average of lineage recall minus lineage divergence per read. A wrong call lowers it.
+- Mean TAS: the correctness score, the average of lineage recall minus lineage divergence per read, over aligned, eligible reads. A wrong call lowers it.
+- Never aligned, Classification rate of input and TAS of input (only when the file knows how many reads went in): reads that produced no alignment are not in the figures above, so these rows restate the classification rate and TAS over ALL input reads. Quote the input-based numbers when many reads never aligned.
 
 #### Simulation parameters
 
@@ -1366,7 +1372,7 @@ See also: [The Simulation Explorer](#explainer-sim-explorer), [Per-Taxon table](
 
 Add other simulated .fillet files and compare them with the open one: number of taxa, reads, recall, divergence, mean TAS and the false-positive fraction.
 
-- Each added file is opened read-only and summarised with the same formula as the Scorecard.
+- Each added file is opened read-only and summarised with the same formula as the Scorecard: aligned, eligible reads only (the FP fraction is over eligible reads too, duplicates excluded).
 - Clicking here does not change the main tree: another project's taxa may not exist in it.
 - Remove selected takes a scenario off the list; the open file's own row stays.
 
@@ -1424,7 +1430,8 @@ See also: [FP magnets](#explainer-sim-fp-magnets), [Reading the read alignments]
 Not every wrong call is equally bad. This tab groups false positives into four severity bands: genus-level (a sister species), family/order/class, phylum or beyond (severe), and no shared rank.
 
 - The bar chart counts reads in each band; the table lists the biggest true-to-called pairs in each band. Click a pair to select the called taxon in the tree.
-- The bands use the same rank groups that grade each read, so a band here means what the category means for a single read.
+- The bands follow the grade each read already has (FP moderate or FP severe), so a band here never contradicts the category of a single read; a call whose common ancestor is an unranked clade is graded by its score, not by its rank name.
+- The table shows at most the 100 biggest pairs (the chart and the total count all of them; the line above says so).
 - These are severity bands, not evidence tiers: the tier symbols T1 to T6 are a different scale; see [Evidence tier](#explainer-tier-evidence).
 
 See also: [FP magnets](#explainer-sim-fp-magnets), [The Simulation Explorer](#explainer-sim-explorer), [Evidence tier](#explainer-tier-evidence)

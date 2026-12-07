@@ -470,10 +470,9 @@ max_assignment_rank_level = 0
 #            The c5 damage caps apply unchanged; c6 shares the c5_* thresholds below and adds
 #            c6_min_robustness / c6_min_identity (spoke values, chosen from the benchmark data:
 #            chosen from the simulated benchmark data). Provisional until validated on real data.
-#            Observed precision (simulated libraries, FINAL scoring): across 12 libraries 1 of 361 T1
-#            taxa was a false positive (a sister-species call with every assessable line met), 0 of 190 T2,
-#            3 of 467 T3; the 9 calibration libraries: 0 of 235 / 0 of 147 / 1 of 308 (in-sample); the 2
-#            libraries not used for tuning (NZ, EAfrica): T1 1 of 88. T1 is "strongly supported", not a guarantee.
+#            Observed precision (simulated libraries, FINAL scoring): across 14 libraries, before the T1
+#            guard 3 of 463 T1 taxa were false positives, with the guard (default) 0 of 459 (the guard was fitted post hoc
+#            on the same libraries, in-sample); with the guard 3 of 227 T2 and 4 of 551 T3. T1 is "strongly supported", not a guarantee.
 #   "c5"     the previous recalibrated tier (T0-T5, flagged = T0) (provisional: calibrated on simulated benchmark
 #            data; validate on real data with blanks, UDG and sediment). Counts only the
 #            evidence lines that are ASSESSABLE for the taxon (damage state, coverage,
@@ -964,6 +963,12 @@ batch_size = 20000
 blastdbcmd_timeout_sec = 180.0
 
 [export]
+# Master switch for the precomputed GUI cache (1.1.1: ON by default). The last step of producing the .fillet is to
+# build the Assembly / Alignment / Damage / Coverage caches below, so every node loads near-instantly in the viewer.
+# Output only: classification is identical with it on or off. A failure to build the cache only warns, it never fails
+# the run. Set false to skip ALL of them (smaller file; the viewer then shows a hint and loads nodes slowly until you
+# run `fillet add-gui-cache FILE`). The per-cache keys below switch off one cache at a time.
+gui_cache = true
 # Precompute the Assembly tab's per-taxon/per-reference coverage table (assembly_candidates +
 # gui_cache_meta) INSIDE the .fillet at export time, from the in-memory hits. Output only:
 # classification columns, summaries and gates are identical with it on or off. With it off (or for

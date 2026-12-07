@@ -6,7 +6,7 @@
   "tool_versions": {
     "python": {
       "version": "3.12.9",
-      "path": "/home/username.demo/miniforge3/bin/python3"
+      "path": "python3"
     }
   },
   "build_parameters": {
@@ -18,7 +18,7 @@
       "packrat",
       "mega14c"
     ],
-    "work_dir": "/path/to/data/Intermediary/username.demo/v1_simulation_run_setup_2026-09-21/palaeo_db_build_run/workdir + /path/to/data/Intermediary/username.demo/v1_simulation_run_setup_2026-09-21/palaeo_db_build_run/workdir_neotoma_full"
+    "work_dir": "palaeo_db_build_run/workdir + palaeo_db_build_run/workdir_neotoma_full"
   },
   "exclusions_applied": [],
   "source": {

@@ -1,15 +1,39 @@
 name: fillet
+# Only conda-forge and bioconda, in this order. Do NOT add the Anaconda `defaults` channel: it carries
+# commercial licence terms for larger organisations and mixing it with conda-forge/bioconda causes
+# solver conflicts. Create the environment with strict channel priority (see docs/INSTALLATION.md).
 channels:
-  - bioconda
   - conda-forge
-  - defaults
+  - bioconda
 dependencies:
   - python=3.11
   - pip
   # Core alignment and classification tools
-  - last=1454
+  # LAST 1650 is the version the benchmark runs used (the bundled nt_adna*.train matrices
+  # record "lastal version: 1650"). maf-convert ships with the last package.
+  - last=1650
   - blast=2.16
   - fastp>=0.23
   - krakenuniq=1.0
-  - kraken2>=2.1
+  # krakenuniq-build calls Jellyfish 1 (the `jellyfish` binary). The conda package is named
+  # `kmer-jellyfish` (plain `jellyfish` on conda-forge is an unrelated Python string-matching
+  # library). krakenuniq 1.0.4 itself requires kmer-jellyfish >=1,<2; Jellyfish 2.x is NOT
+  # compatible. Listed explicitly because `fillet build-kraken-db` stops if `jellyfish` is not on PATH.
+  - kmer-jellyfish>=1.1,<2
+  # Kraken2 is OPTIONAL (only for the advanced `--screener kraken2` choice; KrakenUniq is the default
+  # screener). Add it later with: conda install -n fillet "kraken2>=2.1"
   - samtools>=1.18
+  # `awk` is called by the LAST maf-convert step (align.py)
+  - gawk
+  # Python packages imported by core (non-GUI) Fillet modules. `pip install -e .` also
+  # declares these in pyproject.toml; listing them here keeps conda from mixing builds.
+  - numpy>=1.24
+  - scipy>=1.11
+  - matplotlib-base>=3.7
+  - pandas>=2.0
+  - biopython>=1.81
+  - zstandard>=0.21
+  - psutil>=5.9
+  # Optional at runtime: near-duplicate removal in `fillet build-db` (builddb.py) imports the
+  # sourmash Python package; if it is missing the step is skipped with a warning.
+  - sourmash>=4.8

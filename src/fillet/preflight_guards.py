@@ -66,6 +66,13 @@ def batch_guard_errors(args: argparse.Namespace) -> GuardResult:
     if (err := plausibility_input_error(args)) is not None:
         errors.append(err)
 
+    _rlc = getattr(args, "refking_locus_cap", None)
+    if _rlc is not None:
+        if not getattr(args, "refking_locus_fix", False):
+            errors.append("--refking-locus-cap requires --refking-locus-fix")
+        elif _rlc < 1:
+            errors.append("--refking-locus-cap must be >= 1")
+
     # These four are consumed only by _build_shared_db() in batch.py; the
     # --no-shared-db per-sample path never reaches it, so they would be
     # silently ignored -- same hard-error treatment as cmd_metagenome.
@@ -76,6 +83,8 @@ def batch_guard_errors(args: argparse.Namespace) -> GuardResult:
                 ("--organelle-cap", "organelle_cap_override"),
                 ("--organelle-diversity-n", "organelle_diversity_n_override"),
                 ("--barcode-per-locus-cap", "barcode_per_locus_cap_override"),
+                ("--refking-locus-fix", "refking_locus_fix"),
+                ("--refking-locus-cap", "refking_locus_cap"),
             )
             if getattr(args, dest, None) not in (None, False)
         ]

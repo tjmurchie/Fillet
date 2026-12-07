@@ -894,20 +894,30 @@ class TaxonDetailPanel(QWidget):
             "Reads assigned to this taxon plus all of its descendants (the clade total). "
             "Always at least as large as the direct reads.",
         "Hard reads":
-            "Reads counted whole (one read = one count), as opposed to weighted reads, which split a read "
-            "between candidate taxa by posterior.",
+            "Reads counted whole: one read = one count, whatever its posterior. A read is never split between "
+            "taxa: it sits at exactly one node. Weighted reads differ only in that each read adds its posterior "
+            "(0-1) instead of 1.",
         "Weighted reads":
-            "Sum of per-read posterior probabilities at this node. More reliable than hard reads — "
-            "a read assigned with 0.7 confidence contributes 0.7, not 1.",
+            "CLADE total (this taxon plus everything below it, like Clade reads) in which each read adds its whole "
+            "posterior (0-1) instead of 1: a read assigned with posterior 0.7 adds 0.7 to its node and to every "
+            "ancestor. Reads are not split between candidate taxa. Weighted below Clade reads = some reads were "
+            "assigned with less than full confidence.",
         "Mean posterior":
-            "Average posterior probability across all assigned reads. "
-            "1.0 = perfectly unambiguous; 0.5 = read evidence was split equally between two taxa.",
+            "Plain (unweighted) mean of the per-read posteriors over ALL clade reads of this taxon (direct reads "
+            "plus every descendant, pooled across the ranks where reads stopped). It is a score share among "
+            "near-best hits, not the probability that the call is right. The LCA descent already requires 0.65-0.78 "
+            "per read, so values sit high (most taxa 0.96-1.00). The Posterior spoke rescales it as (mean - 0.80) / "
+            "0.20; the evidence tier's posterior line passes at mean >= 0.90. In a multi-sample view the highest "
+            "value across the samples is shown.",
         "Conflicted reads":
-            "Reads where two or more alignment paths pointed to incompatible taxa. "
-            "Assigned to their LCA but flagged as uncertain.",
+            "CLADE count: reads of this taxon and its descendants whose status mentions any conflict between "
+            "candidate taxa. Not the same as Conflicted fraction, which counts only cross-clade conflicts among "
+            "this node's DIRECT reads.",
         "Conflicted fraction":
-            "Share of this taxon's direct reads whose candidate taxa lie in different, unrelated branches "
-            "of the tree (cross-clade conflict). At 50% or more a [~] marker is shown: treat the call as tentative.",
+            "Share of this taxon's DIRECT reads flagged conflicted_cross_clade (candidate taxa in different, "
+            "unrelated branches of the tree). Narrower than Conflicted reads (any conflict, whole clade). '-' means "
+            "the node has no direct reads, so the fraction is undefined. At 50% or more a [~] marker is shown: treat "
+            "the call as tentative. In a multi-sample view the highest value across samples is shown.",
         "Covered windows":
             "Number of distinct 50-base stretches of reference sequence (summed over all references) that "
             "received at least one read. Real genomes are hit in many places; a false positive from one "
@@ -921,8 +931,18 @@ class TaxonDetailPanel(QWidget):
             "busiest 50-base stretch than an even spread would predict (about 1 = evenly spread; large = "
             "pile-up on one spot, a classic false-positive sign).",
         "Blank fraction":
-            "Fraction of this taxon's weighted reads that also appear in negative controls "
-            "(extraction blanks, field blanks, library blanks). Values >0.1 suggest laboratory contamination.",
+            "Contamination SHARE: fraction of this taxon's weighted reads that come from negative controls "
+            "(extraction blanks, field blanks, library blanks). Values >0.1 suggest laboratory contamination. "
+            "The Blank ctrl spoke is NOT built on this number but on the Blank rate ratio.",
+        "Blank rate ratio":
+            "Blank/sample read-rate ratio: how common the taxon is per read in the blank relative to the sample. "
+            "This is the quantity the Blank ctrl spoke is built on (log scale: ratio 1 or more = as common in the "
+            "blank as in the sample = spoke 0; ratio 0.01 or less = spoke 1). Shown only when a blank control is "
+            "in the run.",
+        "Why":
+            "Why this node is not tier 1: the cap that applied (for example an undamaged library or a stacking "
+            "warning), the evidence lines that were unmet, or the T1-guard reason. For a taxon you marked T6 it is "
+            "the reason for the computed tier.",
         "Best breadth":
             "Fraction of the best-covered reference sequence covered by at least one read. "
             "Values near 1.0 = reads spread across the reference (genuine signal); "
@@ -970,8 +990,9 @@ class TaxonDetailPanel(QWidget):
         "Rel. abundance":
             "This taxon's weighted reads as a fraction of all assigned weighted reads in the sample.",
         "Eco support":
-            "Whether this taxon (or an ancestor) appears in the user-supplied regional reference database, "
-            "indicating it is ecologically plausible for this location and time period.",
+            "yes = this taxon (or an ancestor) is on the regional reference list. checked: no = the group was "
+            "checked against the list and is absent from it. not checked = no regional data covers this group, so "
+            "absence says nothing.",
         "Pal support":
             "Whether palynological evidence (pollen/spore identifications from the same core) "
             "supports this taxon's presence.",
@@ -1017,6 +1038,8 @@ class TaxonDetailPanel(QWidget):
         self._sample_colors: Dict[str, QColor] = {}
         self._tips_enabled: bool = True
         self._field_labels: Dict[str, QLabel] = {}
+        self._field_values: Dict[str, QLabel] = {}   # row name -> its value label (tests, screenshots)
+        self._row_tips: Dict[str, str] = {}          # tips of rows that are not in _FIELD_TIPS (taxon_detail_rows)
         self._settings = QSettings("TackleBox", "Fillet")
         self._notes_taxid: Optional[str] = None
         self._notes_db_hash: str = ""
@@ -1235,7 +1258,7 @@ class TaxonDetailPanel(QWidget):
         self._tips_enabled = enabled
         cursor = Qt.WhatsThisCursor if enabled else Qt.ArrowCursor
         for name, lbl in self._field_labels.items():
-            _tip = self._FIELD_TIPS.get(name, "") if enabled else ""
+            _tip = self._tip_for(name) if enabled else ""
             if isinstance(lbl, _ElidedLabel):
                 lbl.setExtraTip(_tip)      # W39: full text of an elided header is shown regardless
             else:
@@ -1251,7 +1274,7 @@ class TaxonDetailPanel(QWidget):
         lbl.setStyleSheet("color: #7890a0; font-size: 9pt;")
         lbl.setMaximumWidth(self.LABEL_MAX_W)
         if self._tips_enabled:
-            lbl.setExtraTip(self._FIELD_TIPS.get(name, ""))
+            lbl.setExtraTip(self._tip_for(name))
             lbl.setCursor(Qt.WhatsThisCursor)
         self._field_labels[name] = lbl
         return lbl
@@ -1317,14 +1340,88 @@ class TaxonDetailPanel(QWidget):
         line.setStyleSheet("color: #2c3a4a;")
         return line
 
-    def _add_metric_row(self, grid: QGridLayout, row: int, name: str, value: str) -> None:
+    def _tip_for(self, name: str) -> str:
+        return self._FIELD_TIPS.get(name) or self._row_tips.get(name, "")
+
+    def _add_metric_row(self, grid: QGridLayout, row: int, name: str, value: str, tip: str = "") -> None:
+        if tip and name not in self._FIELD_TIPS:
+            self._row_tips[name] = tip
         fl = self._make_field_label(name)
         vl = self._make_value_label(value)
-        tip = self._FIELD_TIPS.get(name, "")
+        self._field_values[name] = vl
+        tip = self._tip_for(name)
         if tip:
             vl.setToolTip(tip)
         grid.addWidget(fl, row, 0)
         grid.addWidget(vl, row, 1)
+
+    # ── collapsible group + numeric spoke strip (taxon_detail_rows) ─────────────────────────────────────────────
+
+    COLLAPSE_KEY = "taxonDetails/collapsedGroups"
+
+    def _collapsed_groups(self) -> set:
+        try:
+            v = self._settings.value(self.COLLAPSE_KEY, "")
+            return {s for s in str(v or "").split("|") if s}
+        except Exception:
+            return set()
+
+    def _add_collapsible_group(self, vbox: QVBoxLayout, title: str, tooltip: str, rows) -> None:
+        """A section header that folds its rows away (state remembered in QSettings). ``rows`` = [(label, value, tip)]."""
+        body = QWidget()
+        g = self._make_grid()
+        for i, (nm, val, tp) in enumerate(rows):
+            self._add_metric_row(g, i, nm, val, tp)
+        body.setLayout(g)
+        collapsed = title in self._collapsed_groups()
+        btn = QPushButton(("▶ " if collapsed else "▼ ") + title)
+        btn.setFlat(True)
+        btn.setFixedHeight(18)
+        btn.setCursor(Qt.PointingHandCursor)
+        btn.setStyleSheet("color: #5a7090; font-size: 8pt; text-align: left; padding: 0; margin-top: 4px;")
+        btn.setToolTip((tooltip + "\n" if tooltip else "") + "Click to fold/unfold.")
+        btn.setProperty("group_title", title)
+        body.setVisible(not collapsed)
+
+        def _toggle(_checked=False, b=btn, bd=body, t=title) -> None:
+            now = bd.isHidden()            # isHidden, not isVisible: correct even before the dock is first shown
+            bd.setVisible(now)
+            b.setText(("▼ " if now else "▶ ") + t)
+            cur = self._collapsed_groups()
+            (cur.discard if now else cur.add)(t)
+            try:
+                self._settings.setValue(self.COLLAPSE_KEY, "|".join(sorted(cur)))
+            except Exception:
+                pass
+        btn.clicked.connect(_toggle)
+        vbox.addWidget(btn)
+        vbox.addWidget(body)
+
+    def _make_spoke_strip(self, m: dict) -> QWidget:
+        """Seven small cells (Dmg Cov Post Rds Blk Rob Idn): the RELIC chart's own values and zone colours."""
+        from .taxon_detail_rows import spoke_strip
+        w = QWidget()
+        w.setObjectName("spoke_strip")
+        h = QHBoxLayout(w)
+        h.setContentsMargins(0, 0, 0, 2)
+        h.setSpacing(2)
+        for cell in spoke_strip(m, getattr(self, "_spoke_ctx", None)):
+            c = QWidget()
+            c.setToolTip(cell["tip"] if self._tips_enabled else "")
+            cl = QVBoxLayout(c)
+            cl.setContentsMargins(0, 0, 0, 0)
+            cl.setSpacing(0)
+            t = QLabel(cell["short"])
+            t.setAlignment(Qt.AlignCenter)
+            t.setStyleSheet("color: #7890a0; font-size: 7pt;")
+            v = QLabel(cell["text"])
+            v.setAlignment(Qt.AlignCenter)
+            v.setObjectName("spoke_val_" + cell["name"].replace(" ", "_"))
+            v.setStyleSheet(f"color: {cell['colour']}; font-family: Consolas, monospace; font-size: 9pt; font-weight: bold;")
+            cl.addWidget(t)
+            cl.addWidget(v)
+            h.addWidget(c, 1)
+        return w
 
     # ── main rebuild ───────────────────────────────────────────────────────────
 
@@ -1361,6 +1458,7 @@ class TaxonDetailPanel(QWidget):
 
         # Clear registered field labels — they'll be rebuilt below
         self._field_labels.clear()
+        self._field_values.clear()
 
         m = node.get("metrics") or {}
         flags = node.get("flags") or []
@@ -1386,6 +1484,14 @@ class TaxonDetailPanel(QWidget):
         vbox = QVBoxLayout(inner)
         vbox.setContentsMargins(4, 4, 4, 8)
         vbox.setSpacing(2)
+
+        # ── Spoke values (numeric strip: same values/zones as the chart below) ──
+        vbox.addWidget(self._make_section_header(
+            "Spoke values",
+            "The seven RELIC chart spokes as numbers (0-1, same values and colour zones as the chart; N/A = not "
+            "measurable for this taxon). Hover a value for its meaning.",
+        ))
+        vbox.addWidget(self._make_spoke_strip(m))
 
         # ── Classification ────────────────────────────────────────────────────
         vbox.addWidget(self._make_section_header(
@@ -1413,14 +1519,15 @@ class TaxonDetailPanel(QWidget):
         self._add_metric_row(g1, r, "Weighted reads",
                              f"{float(m.get('weighted_reads') or 0):.3f}"); r += 1
         self._add_metric_row(g1, r, "Mean posterior",
-                             f"{float(m.get('mean_posterior') or 0):.3f}"); r += 1
+                             f"{float(m.get('mean_posterior') or 0):.3f}  (clade mean)"); r += 1
         self._add_metric_row(g1, r, "Conflicted reads",
-                             str(int(m.get('conflicted_reads') or 0))); r += 1
-        dcf = float(m.get("direct_conflicted_fraction") or 0.0)
-        if dcf > 0.0:
-            dcf_label = f"{dcf:.1%}"
-            if dcf >= 0.50:
-                dcf_label += "  [~]"
+                             f"{int(m.get('conflicted_reads') or 0):,}  (clade)"); r += 1
+        from .taxon_detail_rows import (
+            conflicted_fraction_text, tier_text as _tier_row_text, tier_why as _tier_row_why,
+            extra_groups as _extra_groups, blank_rows as _blank_rows,
+        )
+        dcf_label = conflicted_fraction_text(m, direct_reads)
+        if dcf_label:
             self._add_metric_row(g1, r, "Conflicted fraction", dcf_label); r += 1
         vbox.addLayout(g1)
 
@@ -1428,13 +1535,11 @@ class TaxonDetailPanel(QWidget):
         vbox.addWidget(self._make_section_header(
             "Coverage",
             "Reference genome coverage metrics: how evenly reads spread across "
-            "the reference sequence (breadth), read pile-up depth, and contamination fraction.",
+            "the reference sequence (breadth) and read pile-up depth.",
             "details.coverage",
         ))
         g2 = self._make_grid()
         r = 0
-        self._add_metric_row(g2, r, "Blank fraction",
-                             f"{float(m.get('blank_fraction') or 0):.4f}"); r += 1
         self._add_metric_row(g2, r, "Best breadth",
                              f"{float(m.get('best_reference_breadth') or 0):.4f}"); r += 1
         self._add_metric_row(g2, r, "Mean breadth",
@@ -1452,6 +1557,25 @@ class TaxonDetailPanel(QWidget):
         self._add_metric_row(g2, r, "Max per-ref SES",
                              f"{float(m.get('max_per_ref_ses') or 0):.1f}"); r += 1
         vbox.addLayout(g2)
+
+        # ── Blank control (moved out of Coverage: it is a contamination measure, not a coverage one) ──
+        vbox.addWidget(self._make_section_header(
+            "Blank control",
+            "Contamination check against the negative controls: the blank fraction (share of this taxon's weighted "
+            "reads that come from blanks) and, when the run has a blank, the blank/sample rate ratio that the Blank "
+            "ctrl spoke is built on.",
+        ))
+        g_bl = self._make_grid()
+        for i, (nm, val, tp) in enumerate(_blank_rows(m, getattr(self, "_spoke_ctx", None))):
+            self._add_metric_row(g_bl, i, nm, val, tp)
+        vbox.addLayout(g_bl)
+
+        # ── Further measures that help interpret a call (only those present in the stored metrics) ──
+        _groups = _extra_groups(m, getattr(self, "_spoke_ctx", None))
+        for _title, _gtip, _grows in _groups:
+            if _title == "Plausibility":
+                continue                      # placed after the evidence tier below
+            self._add_collapsible_group(vbox, _title, _gtip, _grows)
 
         # ── Damage (only if > 0) ──────────────────────────────────────────────
         _raw_tier = m.get("authenticity_tier")
@@ -1503,7 +1627,8 @@ class TaxonDetailPanel(QWidget):
                     self._add_metric_row(g3, r, "Peak measured on", _tdmg["source_name"]); r += 1
             if auth_tier is not None and auth_badge:
                 self._add_metric_row(g3, r, "Evidence tier",
-                                     f"{_TIER_GLYPHS.get(auth_tier, auth_badge)}  tier {auth_tier}  ({_tier_fraction_text(m, getattr(self, '_spoke_ctx', None))} lines)"); r += 1
+                                     _tier_row_text(auth_tier, _TIER_GLYPHS.get(auth_tier, auth_badge), m,
+                                                    _tier_fraction_text(m, getattr(self, '_spoke_ctx', None)))); r += 1
                 _tt = _tier_tooltip_text(m, getattr(self, "_spoke_ctx", None))
                 _fl = self._field_labels.get("Evidence tier")
                 if _fl is not None and self._tips_enabled:
@@ -1515,9 +1640,16 @@ class TaxonDetailPanel(QWidget):
                 if _it is not None and _it.widget() is not None:
                     _it.widget().setToolTip(_tt)
                 g3.addWidget(ExplainerButton("tier.evidence"), r - 1, 2)      # W41a
+                _why = _tier_row_why(m, getattr(self, "_spoke_ctx", None))
+                if _why:
+                    self._add_metric_row(g3, r, "Why", _why); r += 1          # visible, wrapped (was tooltip-only)
             if est_dmg > 0:
                 self._add_metric_row(g3, r, "Est. damage rate", f"{est_dmg:.4f}"); r += 1
             vbox.addLayout(g3)
+
+        for _title, _gtip, _grows in _groups:
+            if _title == "Plausibility":
+                self._add_collapsible_group(vbox, _title, _gtip, _grows)
 
         # ── Simulation Ground Truth (only when this run has simulation data) ──
         sim_n = int(m.get("simulation_n_simulated") or 0)
@@ -1598,7 +1730,7 @@ class TaxonDetailPanel(QWidget):
             vbox.addLayout(g_sim)
 
         # ── Normalisation + Evidence ──────────────────────────────────────────
-        if rpm > 0 or rel_ab > 0 or eco or pal or fos or bayes_mean > 0:
+        if rpm > 0 or rel_ab > 0 or pal or fos or bayes_mean > 0:
             vbox.addWidget(self._make_section_header(
                 "Abundance",
                 "Normalised abundance metrics: reads-per-million (RPM) for cross-library "
@@ -1618,8 +1750,8 @@ class TaxonDetailPanel(QWidget):
                 ci_hi = float(m.get("proportion_ci_high") or 0)
                 self._add_metric_row(g4, r, "Bayes proportion",
                                      f"{bayes_mean:.4f}  [{ci_lo:.4f}–{ci_hi:.4f}]"); r += 1
-            if eco:
-                self._add_metric_row(g4, r, "Eco support", "yes"); r += 1
+            # Eco support now lives in the Plausibility group (tri-state: yes / checked: no / not checked).
+            # The data model records no 'checked' flag for palynology or fossils, so those stay yes-only.
             if pal:
                 self._add_metric_row(g4, r, "Pal support", "yes"); r += 1
             if fos:
@@ -3327,11 +3459,26 @@ class ColorLegendPanel(QWidget):
         from .legend_widgets import LegendText, NodeSizeLegend
         self._text = LegendText()
         self._text.setMinimumWidth(160)
-        layout.addWidget(self._text, 1)
         self._size_key = NodeSizeLegend()           # node-size key + scale slider + linear/sqrt/log selector
         self._size_key.scale_changed.connect(self.size_scale_changed)
         self._size_key.mode_changed.connect(self.size_mode_changed)
-        layout.addWidget(self._size_key)
+        # Legend entries above, Node size below, with a draggable splitter between them; the Node size block sits in
+        # its own scroll area so it can be shrunk (it used to hold a fixed minimum height and steal room from the
+        # Legend entries).  The splitter position is remembered (QSettings key legend/sizeSplitter).
+        from .legend_widgets import FitScrollArea
+        self._size_scroll = FitScrollArea(self._size_key)
+        self._legend_split = QSplitter(Qt.Vertical)
+        self._legend_split.setObjectName("LegendSizeSplitter")
+        self._legend_split.setChildrenCollapsible(False)
+        self._legend_split.setHandleWidth(6)
+        self._legend_split.setStyleSheet("QSplitter::handle { background:#2c3a4a; margin:1px 30px; border-radius:2px; }"
+                                         "QSplitter::handle:hover { background:#5588aa; }")
+        self._legend_split.addWidget(self._text)
+        self._legend_split.addWidget(self._size_scroll)
+        self._legend_split.setStretchFactor(0, 1)
+        self._legend_split.setStretchFactor(1, 0)
+        self._legend_split.splitterMoved.connect(self._save_size_splitter)
+        layout.addWidget(self._legend_split, 1)
         self._settings = None                       # QSettings (set_settings); persists legend/showAllEntries
         self._badge_counts: Optional[Dict[tuple, int]] = None   # {(family, state): nodes}; None = no file loaded
         self._show_all_cb.toggled.connect(self._on_show_all_toggled)
@@ -3353,7 +3500,21 @@ class ColorLegendPanel(QWidget):
         self._show_all_cb.blockSignals(True)
         self._show_all_cb.setChecked(on)
         self._show_all_cb.blockSignals(False)
+        try:
+            st = settings.value("legend/sizeSplitter", None)
+            if st:
+                self._legend_split.restoreState(st)
+        except Exception:
+            pass
         self._render(self._sample_colors, self._sample_types)
+
+    def _save_size_splitter(self, *_a) -> None:
+        if self._settings is None:
+            return
+        try:
+            self._settings.setValue("legend/sizeSplitter", self._legend_split.saveState())
+        except Exception:
+            pass
 
     def show_all_entries(self) -> bool:
         return self._show_all_cb.isChecked()
@@ -3476,14 +3637,15 @@ class ColorLegendPanel(QWidget):
             rows.append((col.name(), label))
         return rows
 
+    @staticmethod
+    def _posterior_legend_rows():
+        """Posterior colour mode: the RELIC Posterior spoke's zones, written as raw mean posteriors."""
+        from ..posterior_zones import POSTERIOR_BANDS, band_label
+        return [(col, "Mean posterior " + band_label(i).split(" ", 1)[1] + f" ({w.lower()})") for i, (_lo, w, col) in enumerate(POSTERIOR_BANDS)]
+
     _THRESHOLD_LEGENDS = {
         "damage": [],     # built live from the Damage spoke scale (_damage_legend_rows)
-        "posterior": [
-            ("#50b840", "Mean posterior ≥ 0.90"),
-            ("#c8a010", "Mean posterior ≥ 0.70"),
-            ("#e08028", "Mean posterior ≥ 0.50"),
-            ("#e03838", "Mean posterior < 0.50"),
-        ],
+        "posterior": [],  # built live from the Posterior spoke's zones (_posterior_legend_rows)
         "blank": [
             ("#50b840", "0% blank/negative-control fraction"),
             ("#c8a010", "Blank fraction > 0%"),
@@ -3615,7 +3777,10 @@ class ColorLegendPanel(QWidget):
             mode_rows = []
             _mode_tip = (f"Node colour when Colour by is {mode_title}. The cut-offs are display choices for quick "
                          f"scanning, not statistical tests.")
-            _rows = self._damage_legend_rows() if mode == "damage" else self._THRESHOLD_LEGENDS[mode]
+            _rows = (self._damage_legend_rows() if mode == "damage" else self._posterior_legend_rows() if mode == "posterior" else self._THRESHOLD_LEGENDS[mode])
+            if mode == "posterior":
+                mode_note = ("(the node's Posterior SPOKE zones, shown as raw mean posterior: RELIC scale, 0.80 = 0, 1.00 = 1; "
+                             "same colours as the spider chart)")
             if mode == "damage":
                 mode_note = ("(the node's Damage SPOKE value: the same quantity, thresholds and colours as the spider chart's "
                              "Damage spoke; grey = not assessable)")
@@ -6376,6 +6541,14 @@ class _BottomInspectorBar(QWidget):
         self._overlay_strip.color_changed.connect(self._on_overlay_color_changed)
         vlay.addWidget(self._overlay_strip)
 
+        # 2026-12-07: node-click loading policy (Always / Ask / Manual): inline ask bar, tab state + Load/Stop/Start
+        from .nodeclick_load import LoadStateStrip, NodeClickAskBar
+        self.ask_bar = NodeClickAskBar(self)
+        vlay.addWidget(self.ask_bar)
+        self.state_strip = LoadStateStrip(self)
+        self.state_strip.setVisible(False)
+        vlay.addWidget(self.state_strip)
+
         # content (hidden until expanded); the tab bar lives in the header above
         self._tabs = _InspectorTabs(self._tabbar)
         self._tabs.setStyleSheet("QStackedWidget { border-top: 1px solid #2c3a4a; }")
@@ -6392,6 +6565,7 @@ class _BottomInspectorBar(QWidget):
         self._reads_lbl.setText(f"· {reads:,} reads" if reads > 0 else "")
         self._large_aln_btn.setEnabled(bool(name))
         self._pending = True
+        self.ask_bar.hide()      # a question about the previous node is stale; the controller re-asks for this one
         self.selection_changed.emit()
 
     def mark_loaded(self) -> None:
@@ -6439,6 +6613,10 @@ class _BottomInspectorBar(QWidget):
             self._last_expanded_h = self.height()
         self._expanded = expanded
         self._tabs.setVisible(expanded)
+        if hasattr(self, "state_strip"):
+            self.state_strip.setVisible(expanded)
+            if not expanded:
+                self.ask_bar.hide()
         self._toggle_btn.setText("▼" if expanded else "▲")
         self._toggle_btn.setToolTip("Collapse the inspector" if expanded else "Expand the inspector")
 
@@ -6603,6 +6781,16 @@ def _open_file_with_path_bar(parent, title: str, start_dir: str, filter_str: str
 
 
 # ─── Main window ──────────────────────────────────────────────────────────────
+
+class _CappedHintTabs(QTabWidget):
+    """Tab widget whose preferred width is capped, so no tab's content (e.g. a wide table) can make the dock it sits in
+    open wide: the dock takes its width from the layout defaults / the user's drag, never from a page's sizeHint."""
+    MAX_HINT_WIDTH = 360
+
+    def sizeHint(self):
+        s = super().sizeHint()
+        return QSize(min(s.width(), self.MAX_HINT_WIDTH), s.height())
+
 
 class _DockTitleBar(QWidget):
     """Compact QDockWidget title bar with a hide-panel arrow button.
@@ -6958,7 +7146,7 @@ class FilletMainWindow(QMainWindow):
         vm.addAction(self._act_log_dock)
 
         self._act_reset_docks = QAction("Reset side-dock &widths", self)
-        self._act_reset_docks.setToolTip("Restore the compact default widths of the left and right side docks.")
+        self._act_reset_docks.setToolTip("Restore the default widths of the left and right side docks (equal, about 19.5% of the window each).")
         self._act_reset_docks.triggered.connect(lambda *_: self.reset_dock_layout())
         vm.addAction(self._act_reset_docks)
 
@@ -7677,6 +7865,8 @@ class FilletMainWindow(QMainWindow):
         self._update_filter_notes()
         mt, mr, bs = self._evidence_state
         self._top_table.set_evidence_filter(mt, mr, bs)
+        if getattr(self, "_analysis_panel", None) is not None:
+            self._analysis_panel.set_evidence_filter(mt, mr, bs)       # Community mode follows the toolbar filter
         if self._tree_data is not None:
             self._tree_widget.set_evidence_filter(mt, mr, bs)
             self._update_legend_badge_counts()
@@ -7815,6 +8005,7 @@ class FilletMainWindow(QMainWindow):
 
         from .analysis_panel import AnalysisPanel
         self._analysis_panel = AnalysisPanel()
+        self._analysis_panel.set_evidence_state_provider(lambda: self._evidence_state)
         self._analysis_panel.load_started.connect(lambda: self._loading_start("Loading…"))
         self._analysis_panel.load_finished.connect(lambda: self._loading_done())
         if getattr(self._analysis_panel, "_simulation_panel", None) is not None:
@@ -7879,7 +8070,7 @@ class FilletMainWindow(QMainWindow):
         self._assembly_panel.load_finished.connect(lambda: self._loading_done())
         self._assembly_panel.taxon_selected.connect(self._show_taxid_in_tree)
 
-        self._detail_tabs = QTabWidget()
+        self._detail_tabs = _CappedHintTabs()
         self._detail_tabs.setTabPosition(QTabWidget.North)
         self._detail_tabs.setStyleSheet(
             "QTabBar::tab { font-size: 8pt; padding: 3px 8px; }"
@@ -7923,6 +8114,7 @@ class FilletMainWindow(QMainWindow):
                                     self._auth_panel)
         self._aln_panel.load_finished.connect(lambda: self._on_panel_done("aln"))
         self._cov_panel.load_finished.connect(lambda: self._on_panel_done("cov"))
+        self._dmg_panel.load_started.connect(self._on_dmg_load_started)
         self._dmg_panel.load_finished.connect(lambda: self._on_panel_done("dmg"))
         self._dmg_panel.terminus_ready.connect(self._on_terminus_ready)
         # Panel progress → combined progress bar
@@ -7954,6 +8146,26 @@ class FilletMainWindow(QMainWindow):
         self._bottom_bar.selection_changed.connect(self._on_bottom_selection_changed)
         self._bottom_bar.reload_tab_requested.connect(self._reload_bottom_tab)
         self._bottom_bar.load_entire_requested.connect(self._load_entire_bottom_tab)
+        # 2026-12-07: node-click loading policy (Always / Ask / Manual) + Stop/Start + large-load guard
+        from . import nodeclick_load as _ncl
+        self._bottom_load_mode: str = _ncl.read_mode(self._settings)
+        self._bottom_large_reads: int = _ncl.read_large_threshold(self._settings)
+        self._bottom_declined: dict = {}      # tab idx -> key the user answered "Not now" / Cancel to
+        self._bottom_stopped: dict = {}       # tab idx -> key whose load the user stopped
+        self._bottom_bar.state_strip.set_mode(self._bottom_load_mode)
+        self._bottom_bar.state_strip.modeChanged.connect(self.set_bottom_load_mode)
+        self._bottom_bar.state_strip.loadRequested.connect(self._bottom_load_button)
+        self._bottom_bar.state_strip.startRequested.connect(self._bottom_load_button)
+        self._bottom_bar.state_strip.stopRequested.connect(self._bottom_stop_button)
+        _ab = self._bottom_bar.ask_bar
+        _ab.loadClicked.connect(lambda: self._bottom_ask_answer("load"))
+        _ab.notNowClicked.connect(lambda: self._bottom_ask_answer("not_now"))
+        _ab.alwaysClicked.connect(lambda: self._bottom_ask_answer("always"))
+        _ab.manualClicked.connect(lambda: self._bottom_ask_answer("manual"))
+        _ab.cappedClicked.connect(lambda: self._bottom_ask_answer("capped"))
+        _ab.cancelClicked.connect(lambda: self._bottom_ask_answer("cancel"))
+        self._bottom_bar.tab_shown.connect(lambda _i: self._bottom_update_state())
+        self._top_taxa_panel.set_load_policy(lambda: self._bottom_load_mode, self._bottom_large_reads)
 
         # Multi-node overlay state: [(taxid, name, hex_color)]
         self._overlay_groups: List[Tuple] = []
@@ -8078,6 +8290,11 @@ class FilletMainWindow(QMainWindow):
             "Currently loaded database — file path, number of samples, and read count."
         )
         _sb_lay.addWidget(self._status_label, 0)  # left-anchored, no stretch
+
+        # 1.1.1: unobtrusive, dismissible hint when the open file has no GUI cache (probe runs off-thread)
+        from .gui_cache_hint import GuiCacheHint
+        self._cache_hint = GuiCacheHint(self)
+        _sb_lay.addWidget(self._cache_hint, 0)
 
         _sb_lay.addStretch(1)  # equal-stretch spacer left of loading widget
 
@@ -8208,6 +8425,7 @@ class FilletMainWindow(QMainWindow):
         if not self._load_cursor_set:
             QApplication.setOverrideCursor(Qt.BusyCursor)
             self._load_cursor_set = True
+        self._bottom_update_state()
 
     def _loading_update(self, value: int, max_value: Optional[int] = None) -> None:
         """Advance progress bar to *value* out of *max_value*.
@@ -8258,6 +8476,7 @@ class FilletMainWindow(QMainWindow):
         if self._load_cursor_set:
             QApplication.restoreOverrideCursor()
             self._load_cursor_set = False
+        self._bottom_update_state()
 
     def _on_panel_done(self, name: str) -> None:
         """Called when an individual panel signals load_finished.
@@ -8596,6 +8815,9 @@ class FilletMainWindow(QMainWindow):
         if not force and self._tab_keys.get(idx) == key:
             return False
         self._tab_keys[idx] = key
+        self._bottom_stopped.pop(idx, None)
+        self._bottom_declined.pop(idx, None)
+        self._bottom_bar.ask_bar.hide()
         what, pname = self._BOTTOM_TABS[idx]
         selected = self._sample_filter.selected_samples()
         overlay = len(self._tree_widget._multi_selected_taxids) > 1 and bool(self._overlay_groups)
@@ -8621,40 +8843,243 @@ class FilletMainWindow(QMainWindow):
         self._bottom_bar.mark_loaded()
         return True
 
+    # ── 2026-12-07: node-click loading policy (Always / Ask / Manual), Load button, Stop/Start, large-load guard ──
+    _BOTTOM_TAB_TITLES = {0: "Alignment", 1: "Coverage", 2: "Damage", 3: "Authentication"}
+
+    def set_bottom_load_mode(self, mode: str, persist: bool = True) -> None:
+        """Always / Ask / Manual (remembered in QSettings)."""
+        from . import nodeclick_load as _ncl
+        self._bottom_load_mode = _ncl.normalise_mode(mode)
+        self._bottom_bar.state_strip.set_mode(self._bottom_load_mode)
+        if persist:
+            _ncl.write_mode(self._settings, self._bottom_load_mode)
+        if self._bottom_load_mode != _ncl.ASK:
+            self._bottom_bar.ask_bar.hide()
+        self._bottom_update_state()
+
+    def bottom_load_mode(self) -> str:
+        return self._bottom_load_mode
+
+    def _bottom_selection_reads(self) -> int:
+        """Reads (hard) of the current selection, from the in-memory tree metrics (no DB access)."""
+        try:
+            multi = list(self._tree_widget._multi_selected_taxids)
+            if len(multi) > 1:
+                return sum(int(((self._node_map.get(str(t)) or {}).get("metrics") or {}).get("hard_reads") or 0)
+                           for t in multi)
+            node = getattr(self, "_last_selected_node", None) or {}
+            return int((node.get("metrics") or {}).get("hard_reads") or 0)
+        except Exception:
+            return 0
+
+    def _bottom_update_state(self) -> None:
+        """Refresh the state row (tab state text, Load / Stop / Start buttons) for the visible tab."""
+        bar = getattr(self, "_bottom_bar", None)
+        if bar is None or not hasattr(bar, "state_strip") or not hasattr(self, "_bottom_stopped"):
+            return
+        idx = bar.current_tab()
+        title = self._BOTTOM_TAB_TITLES.get(idx, "")
+        strip = bar.state_strip
+        if idx not in self._BOTTOM_TABS:
+            strip.set_state(f"{title}: follows the selected node (nothing to load).", loaded=True, loadable=False)
+            return
+        taxids, name = self._get_inspector_taxids()
+        if not taxids or self._db is None:
+            strip.set_state(f"{title}: no node selected.", loadable=False)
+            return
+        what, pname = self._BOTTOM_TABS[idx]
+        key = self._bottom_key()
+        reads = self._bottom_selection_reads()
+        rtxt = f" ({reads:,} reads)" if reads else ""
+        loading = self._bottom_load_active() and pname in self._panels_expected
+        if loading:
+            strip.set_state(f"{title}: loading for {name}{rtxt}...", loading=True)
+        elif self._bottom_stopped.get(idx) == key:
+            strip.set_state(f"{title}: stopped, not loaded for {name}{rtxt}. Press Start to load.", stopped=True)
+        elif self._tab_keys.get(idx) == key:
+            strip.set_state(f"{title}: loaded for {name}{rtxt}.", loaded=True)
+        else:
+            strip.set_state(f"{title}: not loaded for {name}{rtxt}.")
+
+    def _bottom_show_ask(self, idx: int) -> None:
+        taxids, name = self._get_inspector_taxids()
+        what = self._BOTTOM_TABS[idx][0]
+        reads = self._bottom_selection_reads()
+        large = reads > self._bottom_large_reads
+        if large:
+            text = (f"{name}: {reads:,} reads (over {self._bottom_large_reads:,}). Load {what}? "
+                    f"Load = entire node, Load capped = the tab's Cap.")
+        else:
+            text = f"Load {what} for {name} ({reads:,} reads)?" if reads else f"Load {what} for {name}?"
+        self._bottom_ask_idx = idx
+        self._bottom_ask_key = self._bottom_key()
+        self._bottom_bar.ask_bar.show_prompt(text, large=large)
+
+    def _bottom_request_load(self, idx: int, explicit: bool = False) -> bool:
+        """Load tab ``idx`` for the current selection, honouring the mode: Ask mode asks first (and always asks first
+        above the large-node threshold); Always / Manual-with-button load with the tab's existing Cap."""
+        from . import nodeclick_load as _ncl
+        if idx not in self._BOTTOM_TABS or self._db is None:
+            self._bottom_update_state()
+            return False
+        taxids, _name = self._get_inspector_taxids()
+        if not taxids:
+            self._bottom_update_state()
+            return False
+        key = self._bottom_key()
+        if self._tab_keys.get(idx) == key and self._bottom_stopped.get(idx) != key:
+            self._bottom_bar.ask_bar.hide()
+            self._bottom_update_state()
+            return False
+        if self._bottom_load_mode == _ncl.ASK and self._bottom_selection_reads() > self._bottom_large_reads:
+            self._bottom_show_ask(idx)
+            self._bottom_update_state()
+            return False
+        self._bottom_bar.ask_bar.hide()
+        self._bottom_stopped.pop(idx, None)
+        return self._load_bottom_tab(idx, force=True) if explicit else self._load_bottom_tab(idx)
+
+    def _bottom_node_click(self, idx: int) -> None:
+        """A (different) node was selected and tab ``idx`` is the visible one."""
+        from . import nodeclick_load as _ncl
+        mode = self._bottom_load_mode
+        if idx not in self._BOTTOM_TABS:
+            self._bottom_update_state()
+            return
+        taxids, _name = self._get_inspector_taxids()
+        key = self._bottom_key()
+        if not taxids or self._db is None or self._tab_keys.get(idx) == key:
+            self._bottom_bar.ask_bar.hide()
+            self._bottom_update_state()
+            return
+        if mode == _ncl.MANUAL:
+            self._bottom_bar.ask_bar.hide()
+            self._bottom_update_state()
+        elif mode == _ncl.ASK:
+            if self._bottom_declined.get(idx) == key:
+                self._bottom_update_state()
+            else:
+                self._bottom_show_ask(idx)
+                self._bottom_update_state()
+        else:
+            self._load_bottom_tab(idx)
+
+    def _bottom_ask_answer(self, choice: str) -> None:
+        """Buttons of the inline ask bar: load / not_now / always / manual / capped / cancel."""
+        from . import nodeclick_load as _ncl
+        bar = self._bottom_bar
+        idx = getattr(self, "_bottom_ask_idx", bar.current_tab())
+        key = getattr(self, "_bottom_ask_key", None)
+        bar.ask_bar.hide()
+        try:
+            self._settings.setValue(_ncl.KEY_LAST_CHOICE, choice)
+        except Exception:
+            pass
+        if choice in ("not_now", "cancel"):
+            self._bottom_declined[idx] = key
+        elif choice == "manual":
+            self._bottom_declined[idx] = key
+            self.set_bottom_load_mode(_ncl.MANUAL)
+        elif choice == "always":
+            self.set_bottom_load_mode(_ncl.ALWAYS)
+            self._bottom_stopped.pop(idx, None)
+            self._load_bottom_tab(idx, force=True)
+        elif choice == "capped":
+            self._bottom_stopped.pop(idx, None)
+            self._load_bottom_tab(idx, force=True)
+        elif choice == "load":
+            self._bottom_stopped.pop(idx, None)
+            large = self._bottom_selection_reads() > self._bottom_large_reads
+            if self._load_bottom_tab(idx, force=True) and large:
+                self._load_entire_bottom_tab(idx, confirmed=True)
+        self._bottom_update_state()
+
+    def _bottom_load_button(self) -> None:
+        """'Load for this node' / Start: explicit request for the visible tab."""
+        self._bottom_request_load(self._bottom_bar.current_tab(), explicit=True)
+
+    def _bottom_stop_button(self) -> None:
+        self._cancel_bottom_loads()
+
     def _on_bottom_tab_shown(self, idx: int) -> None:
-        self._load_bottom_tab(idx)
+        self._bottom_request_load(idx)
 
     def _on_bottom_selection_changed(self) -> None:
         """Selecting another node refreshes ONLY the visible tab (debounced); the others load when first shown."""
+        self._bottom_update_state()
         self._bottom_refresh_timer.start()
 
     def _bottom_refresh_now(self) -> None:
         bar = self._bottom_bar
         if not (bar.is_expanded() and self._inspect_dock.isVisible()):
             return
-        self._load_bottom_tab(bar.current_tab())
+        self._bottom_node_click(bar.current_tab())
 
     def _reload_bottom_tab(self, idx: int) -> None:
         self._load_bottom_tab(idx, force=True)
 
-    def _load_entire_bottom_tab(self, idx: int) -> None:
-        """'...' menu -> Load entire node for the current tab (asks first for very large nodes)."""
+    def _load_entire_bottom_tab(self, idx: int, confirmed: bool = False) -> None:
+        """'...' menu -> Load entire node for the current tab (asks first for very large nodes; ``confirmed`` = the user
+        already answered the inline large-load question, so the modal confirmation is skipped)."""
         if idx == 0:
-            self._aln_panel._limit_bar.request(None)
+            lb = self._aln_panel._limit_bar
         elif idx == 1:
-            self._cov_panel._limit_bar.request(None)
+            lb = self._cov_panel._limit_bar
         elif idx == 2 and hasattr(self._dmg_panel, "_reload_full"):
-            self._dmg_panel._reload_full()
+            if not confirmed:
+                self._dmg_panel._reload_full()
+                return
+            old = getattr(self._dmg_panel, "_confirm_large", None)
+            self._dmg_panel._confirm_large = lambda *_a, **_k: True
+            try:
+                self._dmg_panel._reload_full()
+            finally:
+                if old is None:
+                    try:
+                        del self._dmg_panel._confirm_large
+                    except AttributeError:
+                        pass
+                else:
+                    self._dmg_panel._confirm_large = old
+            return
+        else:
+            return
+        if not confirmed:
+            lb.request(None)
+            return
+        old_confirm = lb.confirm
+        lb.confirm = lambda *_a, **_k: True
+        try:
+            lb.request(None)
+        finally:
+            lb.confirm = old_confirm
+
+    def _on_dmg_load_started(self) -> None:
+        """The Damage tab's own 'Load entire node' reload bypasses _loading_start; register it here so Esc / the
+        status-bar x / Stop can cancel it.  No-op when a registered bottom load is already active."""
+        if not self._bottom_load_active():
+            self._loading_start("Loading damage (entire node)…", panels={"dmg"})
 
     def _cancel_bottom_loads(self) -> None:
-        for p in (self._aln_panel, self._cov_panel, self._dmg_panel):
+        """Stop the bottom-panel loads in progress (status-bar x, Esc and the Stop button).  Only panels that are
+        actually loading are cancelled; their tabs are remembered as 'stopped' so Start / Load can restart them."""
+        expected = set(self._panels_expected) if self._bottom_load_active() else set()
+        panels = {"aln": self._aln_panel, "cov": self._cov_panel, "dmg": self._dmg_panel}
+        for pname in expected:
+            p = panels.get(pname)
             try:
-                if hasattr(p, "cancel_load"):
+                if p is not None and hasattr(p, "cancel_load"):
                     p.cancel_load()
             except Exception:
                 _gui_log.exception("cancel_load failed")
+        key = self._bottom_key() if self._db is not None else None
+        for idx, (_what, pname) in self._BOTTOM_TABS.items():
+            if pname in expected:
+                self._tab_keys.pop(idx, None)            # not loaded: the next click / Start loads it again
+                self._bottom_stopped[idx] = key
         self._loading_done()
-        self._loading_lbl.setText("Cancelled")
+        self._loading_lbl.setText("Cancelled" if expected else "Done")
+        self._bottom_update_state()
 
     # ── W41a: large alignment window (gui/alignment_window.py) ─────────────────────────────────────
     def open_large_alignment_window(self, taxid: str = "", name: str = ""):
@@ -9153,6 +9578,10 @@ class FilletMainWindow(QMainWindow):
             self._sync_sel_panel_node_map()
             self.setWindowTitle(f"Fillet — {Path(path).name}")
             self._merged_sources = [path]
+            if getattr(self, "_analysis_panel", None) is not None:
+                # the evidence-heatmap export reads this path; it must follow the file now open, not the file the
+                # Analysis view last loaded (set_db_path proper still runs when the view loads)
+                self._analysis_panel._export_db_path = path
             self._act_save_merged.setEnabled(False)
             self._act_reload.setEnabled(True)
             self._act_save_proj.setEnabled(True)
@@ -9270,8 +9699,14 @@ class FilletMainWindow(QMainWindow):
             self._cov_panel.clear()
             self._dmg_panel.clear()
             self._tab_keys.clear()
+            self._bottom_stopped.clear()
+            self._bottom_declined.clear()
             self._dmg_panel.set_sample_colors(self._sample_colors)
             self._db_path = path
+            try:
+                self._cache_hint.set_file(path)
+            except Exception:
+                pass                            # a hint must never break a file open
             self._top_taxa_needs_load = True    # loaded lazily on first "Top Taxa" tab visit
             self._assembly_needs_load = True    # loaded lazily on first "Assembly" tab visit
             if hasattr(self, "_sim_summary_panel"):
@@ -9406,11 +9841,22 @@ class FilletMainWindow(QMainWindow):
         """Refresh every view that shows a tier after the overrides changed (Krona is not touched)."""
         self._tree_widget.refresh_user_tiers()
         self._apply_tree_filters()
+        if getattr(self, "_analysis_panel", None) is not None:
+            self._analysis_panel.refresh_user_marks()                   # Community mode re-renders on a mark change
         self._top_table._render()
         self._update_legend_badge_counts()
+        win = getattr(self, "_sim_explorer_window", None)
+        if win is not None:
+            try:
+                win.set_user_t6(self._current_user_t6())            # an open FP Explorer follows the new marks
+            except Exception:
+                pass
         self._dirty_views = set(getattr(self, "_dirty_views", set())) | {"data", "analyze", "dark_taxa"}
         _idx_to_mode = {5: "data", 6: "analyze", 7: "dark_taxa"}
         _curr = _idx_to_mode.get(self._stack.currentIndex())
+        # the user's ticked samples in the Analysis panel survive this refresh (also when it loads later, on first
+        # visit; _refresh_views, i.e. a toolbar sample / filter change, clears the flag)
+        self._keep_analysis_ticks = True
         if _curr is not None:
             self._load_view(_curr)
         sel = getattr(self._tree_widget, "_selected_taxid", None)
@@ -9423,6 +9869,7 @@ class FilletMainWindow(QMainWindow):
     def _refresh_views(self) -> None:
         if self._tree_data is None:
             return
+        self._keep_analysis_ticks = False
         self._apply_user_tiers()
         rank = self._rank_combo.currentText()
         selected = self._sample_filter.selected_samples()
@@ -9517,7 +9964,9 @@ class FilletMainWindow(QMainWindow):
         elif mode == "analyze":
             self._analysis_panel.set_db_path(self._db_path)
             self._analysis_panel.set_data(self._tree_data, self._samples, effective,
-                                          active_samples=selected)
+                                          active_samples=selected,
+                                          keep_ticks=bool(getattr(self, "_keep_analysis_ticks", False)))
+            self._keep_analysis_ticks = False
         self._dirty_views.discard(mode)
 
     def _switch_view(self, mode: str) -> None:
@@ -10490,6 +10939,7 @@ class FilletMainWindow(QMainWindow):
         win = getattr(self, "_sim_explorer_window", None)
         if win is not None and win.isVisible():
             if has_sim:
+                win.set_user_t6(self._current_user_t6())
                 win.set_db(self._db, self._db_path)
             else:
                 win.hide()
@@ -10507,6 +10957,7 @@ class FilletMainWindow(QMainWindow):
             win = SimulationExplorerWindow(self)
             win.taxon_selected.connect(self._show_taxid_in_tree)
             self._sim_explorer_window = win
+        win.set_user_t6(self._current_user_t6())
         win.set_db(self._db, self._db_path)
         win.show()
         win.raise_()
@@ -11974,10 +12425,37 @@ tr:hover{{background:{_css['panel']}}}
     # W39: default side-dock widths. DOCK_LAYOUT_VERSION is stored in QSettings; when it differs from the stored
     # value (first run, or after this change shipped) the compact default widths are applied ONCE on top of any
     # restored state, then the version is recorded so later user resizes (saved by closeEvent) are respected.
-    DOCK_LAYOUT_VERSION = 2
+    # 1.1.1 (v3): both side docks default to the SAME width (~19.5% of the window, 300-420 px: 370 px on a 1910 px window) so
+    # the tree is the dominant part; the bump re-applies the defaults ONCE over any saved (e.g. wide-right) layout.
+    # v4 (1.1.1): v3 was stamped by a build whose Assembly tab (sizeHint 720 px) opened the right dock wide, and the
+    # wide width was then saved by closeEvent -- so v3 conf files carry a wide right dock; v4 resets it once.
+    DOCK_LAYOUT_VERSION = 4
     DOCK_LAYOUT_KEY = "mainWindow/dockLayoutVersion"
-    RIGHT_DOCK_FRAC, RIGHT_DOCK_MIN, RIGHT_DOCK_MAX = 0.17, 230, 290
-    LEFT_DOCK_FRAC, LEFT_DOCK_MIN, LEFT_DOCK_MAX = 0.15, 190, 230
+    RIGHT_DOCK_FRAC, RIGHT_DOCK_MIN, RIGHT_DOCK_MAX = 0.195, 300, 420
+    LEFT_DOCK_FRAC, LEFT_DOCK_MIN, LEFT_DOCK_MAX = 0.195, 300, 420
+
+    def showEvent(self, e) -> None:
+        super().showEvent(e)
+        # The window may still change size right after its first show (maximised by the window manager): when the default
+        # widths were just applied (first run / layout version bump), apply them again once the final size is known.
+        if getattr(self, "_dock_defaults_pending", False):
+            self._dock_defaults_pending = False
+            _after(self, 0, self.apply_default_dock_widths)
+            _after(self, 500, self.apply_default_dock_widths)
+            # the window manager may maximise / resize us for a moment after the first show: keep re-applying the
+            # defaults on resizes during this settle window only (a later user drag is never touched)
+            import time as _t
+            self._dock_settle_until = _t.monotonic() + 1.5
+
+    def resizeEvent(self, e) -> None:
+        super().resizeEvent(e)
+        until = getattr(self, "_dock_settle_until", 0.0)
+        if until:
+            import time as _t
+            if _t.monotonic() < until:
+                _after(self, 0, self.apply_default_dock_widths)
+            else:
+                self._dock_settle_until = 0.0
 
     def default_dock_widths(self, window_width: Optional[int] = None) -> tuple:
         """(left, right) default side-dock widths in px for a window of the given width."""
@@ -11999,7 +12477,7 @@ tr:hover{{background:{_css['panel']}}}
             pass
 
     def reset_dock_layout(self) -> None:
-        """View > Reset side-dock widths: re-apply the compact defaults now."""
+        """View > Reset side-dock widths: re-apply the default widths (left = right, ~19.5% of the window) now."""
         self.apply_default_dock_widths()
         _after(self, 0, self.apply_default_dock_widths)
 
@@ -12026,6 +12504,7 @@ tr:hover{{background:{_css['panel']}}}
             _lv = 0
         if _lv != self.DOCK_LAYOUT_VERSION or not state:
             self._settings.setValue(self.DOCK_LAYOUT_KEY, self.DOCK_LAYOUT_VERSION)
+            self._dock_defaults_pending = True
             self.apply_default_dock_widths()
             _after(self, 0, self.apply_default_dock_widths)
         # Taxon Details always starts open regardless of how the last session left

@@ -39,12 +39,14 @@ from qtpy.QtGui import QColor
 
 from .community_engine import (
     CommunityScope, SampleGroupRegistry,
-    build_kingdom_map, build_scoped_matrix,
-    compute_distance, alpha_diversity, rarefaction_curve, rarefaction_plateau,
-    run_pcoa, run_nmds, run_permanova, run_anosim, run_betadisper,
+    build_kingdom_map, build_scoped_matrix, build_scoped_matrix_ex,
+    combine_with_evidence_filter, find_blank_samples, empty_sample_mask,
+    compute_distance, compute_distance_cached, alpha_diversity, rarefaction_curve, rarefaction_curves,
+    rarefaction_plateau,
+    run_pcoa, run_nmds, run_nmds_cached, nmds_stress_band, run_permanova, run_anosim, run_betadisper,
     run_simper, species_scores, run_envfit, alpha_significance,
     KINGDOM_FILTER_LABELS, RANK_FILTER_LABELS, AUTH_FILTER_LABELS,
-    DISTANCE_METRICS, ALPHA_METRICS, SCOPE_PRESETS,
+    DISTANCE_METRICS, ALPHA_METRICS, SCOPE_PRESETS, SEDADNA_DEFAULT_METRIC,
 )
 
 # ── Matplotlib imports ────────────────────────────────────────────────────────
@@ -89,16 +91,16 @@ _TT: Dict[str, str] = {
         "<i>Genus and below</i> (default): includes genus, species, and subspecies. "
         "Removes phylum/class hits that are too broad for community analysis.<br>"
         "<i>Species only</i>: maximum specificity; may lose many aDNA assignments with insufficient resolution.<br>"
-        "<b>Leaf-priority</b> is on by default: if a species is reported, its parent genus "
-        "is suppressed to avoid double-counting."
+        "Every read is counted once, at the taxon it was assigned to (direct reads); reads of taxa "
+        "outside the scope are tallied as out of scope, never added to a parent row."
     ),
     "scope_auth": (
         "<b>Authenticity Filter</b><br>"
         "Only include taxa that meet the selected authentication threshold.<br>"
         "<i>Supported (Tier 1–3)</i> (default): authenticated taxa — sufficient evidence "
         "to be a genuine ancient DNA signal.<br>"
-        "<i>All assigned</i>: includes everything including very low-confidence hits "
-        "(not recommended for publication-grade analysis).<br>"
+        "<i>All assigned</i>: every tier except T6; Composite / Damage / Plausible add a condition on top of the "
+        "tier rule. Flagged (T6) and user-marked T6 taxa are never included.<br>"
         "<b>aDNA note:</b> For community composition, Tier 1–3 is usually the best balance "
         "between sensitivity and specificity."
     ),
@@ -133,9 +135,9 @@ _TT: Dict[str, str] = {
         "Preserves rank-order (not magnitude) of distances. More robust than PCoA for "
         "non-Euclidean, non-linear community data. No eigenvalues → axes have no "
         "absolute meaning; compare sample clusters, not individual axis values.<br>"
-        "<b>Stress:</b> <0.05 excellent · <0.10 very good · <0.20 acceptable · >0.20 suspect<br>"
-        "<b>aDNA note:</b> Run 20 starts (default); convergence check included. "
-        "NMDS is the standard ordination in plant ecology and sedaDNA meta-analyses."
+        "<b>Stress</b> (Kruskal stress-1): <0.05 excellent · <0.10 good · <0.20 acceptable · >0.20 poor<br>"
+        "<b>Method:</b> non-metric SMACOF, a PCoA start plus 20 random starts with a fixed seed; the lowest "
+        "stress wins. Needs scikit-learn; without it the slot shows PCoA axes and says so."
     ),
     "pca": (
         "<b>PCA — Principal Component Analysis</b><br>"
@@ -186,7 +188,8 @@ _TT: Dict[str, str] = {
     ),
     "betadisper": (
         "<b>betadisper — Homogeneity of Dispersion</b><br>"
-        "Tests whether groups have equal within-group spread in ordination space. "
+        "Tests whether groups have equal within-group spread (one-way ANOVA on the distances to the group "
+        "centroids, as vegan::betadisper does). "
         "p < 0.05 = unequal spread → PERMANOVA result may reflect variability "
         "differences rather than centroid differences. "
         "Always check betadisper before interpreting PERMANOVA."
@@ -221,11 +224,8 @@ _TT: Dict[str, str] = {
         "Good for high-throughput shotgun metagenomics where absolute counts are not meaningful."
     ),
     "ellipses": (
-        "<b>Group Confidence Ellipses</b><br>"
-        "95% bivariate normal confidence ellipses per group (or convex hulls). "
-        "Ellipses represent the 95% CI of the group centroid, NOT individual points. "
-        "Overlapping ellipses do not mean the groups are not significantly different — "
-        "check PERMANOVA for statistical inference."
+        "95% data ellipse per group: it covers about 95% of the group's samples (from their spread), "
+        "not a confidence interval of the group mean. Overlap proves nothing; see PERMANOVA."
     ),
     "biplot": (
         "<b>Biplot Arrows</b><br>"
@@ -695,9 +695,10 @@ class _PlotSlot(QWidget):
         self._kingdom_map: Dict[str, Dict[str, str]] = {}
         self._nodes: List[dict] = []
         self._sedadna_mode: bool = True
+        self._sedadna_applied: Optional[bool] = None   # the mode the default metric was last set for
+        self._simper_pair: Optional[Tuple[str, str]] = None   # None = the first pair
         # Per-slot options
-        self._sync_scope: bool = True
-        self._distance_metric: str = "Horn-Morisita (sedaDNA)"
+        self._distance_metric: str = SEDADNA_DEFAULT_METRIC
         self._n_arrows: int = 0   # 0 = off
         self._show_ellipses: bool = True
         self._hull_mode: str = "Ellipse"  # "Ellipse" | "Hull"
@@ -722,13 +723,6 @@ class _PlotSlot(QWidget):
         self._chart_combo.setFixedHeight(24)
         self._chart_combo.currentTextChanged.connect(self._on_chart_changed)
         title_bar.addWidget(self._chart_combo, 1)
-
-        self._sync_cb = QCheckBox("Sync")
-        self._sync_cb.setChecked(True)
-        self._sync_cb.setToolTip("Use global scope filter. Uncheck to set an independent scope for this slot.")
-        self._sync_cb.setFixedHeight(20)
-        self._sync_cb.stateChanged.connect(lambda: setattr(self, "_sync_scope", self._sync_cb.isChecked()))
-        title_bar.addWidget(self._sync_cb)
 
         btn_export = QToolButton()
         btn_export.setText("⊞")
@@ -756,29 +750,39 @@ class _PlotSlot(QWidget):
         else:
             lay.addWidget(_lbl("matplotlib not available"), 1)
 
+    #: option widgets owned by the options bar: they are deleted (deleteLater) whenever the chart changes, so the attributes
+    #: pointing at them are dropped at the same time (a stale reference raised "QComboBox has been deleted" later)
+    _OPT_WIDGET_ATTRS = ("_dist_combo", "_ellipse_cb", "_arrows_spin", "_labels_cb", "_alpha_combo", "_labels_cb2",
+                         "_simper_combo", "_strat_top_n_spin", "_strat_lr04_cb", "_strat_mis_cb", "_strat_gisp2b_cb",
+                         "_strat_gisp2d_cb", "_strat_gisp2_d18o_cb")
+
     def _clear_opts(self) -> None:
         while self._opts_lay.count():
             item = self._opts_lay.takeAt(0)
             if item.widget():
                 item.widget().deleteLater()
+        for name in self._OPT_WIDGET_ATTRS:
+            if name in self.__dict__:
+                del self.__dict__[name]
 
     def _build_opts(self) -> None:
         self._clear_opts()
         chart = self._chart
         if chart in ("PCoA", "NMDS", "PCA"):
-            self._opts_lay.addWidget(_lbl("Dist:"))
-            self._dist_combo = QComboBox()
-            for m in DISTANCE_METRICS:
-                self._dist_combo.addItem(m)
-            self._dist_combo.setCurrentText(
-                self._distance_metric if self._distance_metric in DISTANCE_METRICS
-                else DISTANCE_METRICS[0]
-            )
-            self._dist_combo.setFixedHeight(22)
-            self._dist_combo.currentTextChanged.connect(self._on_dist_changed)
-            self._opts_lay.addWidget(self._dist_combo)
+            if chart != "PCA":                # the PCA slot always uses Euclidean distance on Hellinger counts
+                self._opts_lay.addWidget(_lbl("Dist:"))
+                self._dist_combo = QComboBox()
+                for m in DISTANCE_METRICS:
+                    self._dist_combo.addItem(m)
+                self._dist_combo.setCurrentText(
+                    self._distance_metric if self._distance_metric in DISTANCE_METRICS
+                    else DISTANCE_METRICS[0]
+                )
+                self._dist_combo.setFixedHeight(22)
+                self._dist_combo.currentTextChanged.connect(self._on_dist_changed)
+                self._opts_lay.addWidget(self._dist_combo)
 
-            self._opts_lay.addWidget(_vsep())
+                self._opts_lay.addWidget(_vsep())
             self._ellipse_cb = QCheckBox("Ellipses")
             self._ellipse_cb.setChecked(self._show_ellipses)
             self._ellipse_cb.setFixedHeight(20)
@@ -822,6 +826,13 @@ class _PlotSlot(QWidget):
             self._opts_lay.addWidget(_HelpButton(_TT["rarefaction"]))
 
         elif chart == "SIMPER":
+            self._opts_lay.addWidget(_lbl("Pair:"))
+            self._simper_combo = QComboBox()
+            self._simper_combo.setFixedHeight(22)
+            self._simper_combo.setToolTip("Which pair of groups to decompose, or all pairs side by side.")
+            self._refresh_simper_pairs()
+            self._simper_combo.currentIndexChanged.connect(self._on_simper_pair_changed)
+            self._opts_lay.addWidget(self._simper_combo)
             self._opts_lay.addWidget(_HelpButton(_TT["simper"]))
 
         elif chart == "Stratigraphic":
@@ -900,6 +911,38 @@ class _PlotSlot(QWidget):
         self._alpha_metric = metric
         self.render()
 
+    def _group_pairs(self) -> List[Tuple[str, str]]:
+        groups = sorted({self._grouping.get(s, "Ungrouped") for s in self._samples})
+        return [(a, b) for i, a in enumerate(groups) for b in groups[i + 1:]]
+
+    def _refresh_simper_pairs(self) -> None:
+        """Fill the SIMPER pair selector from the current groups (keeps the selection when it still exists)."""
+        combo = self.__dict__.get("_simper_combo")
+        if combo is None:
+            return
+        pairs = self._group_pairs()
+        combo.blockSignals(True)
+        combo.clear()
+        for a, b in pairs:
+            combo.addItem(f"{a} vs {b}", (a, b))
+        if len(pairs) > 1:
+            combo.addItem("All pairs", "ALL")
+        want = self._simper_pair
+        idx = 0
+        for i in range(combo.count()):
+            d = combo.itemData(i)
+            if want is not None and (d == want or (isinstance(d, (list, tuple)) and isinstance(want, (list, tuple))
+                                                    and tuple(d) == tuple(want))):
+                idx = i
+        combo.setCurrentIndex(idx)
+        combo.blockSignals(False)
+
+    def _on_simper_pair_changed(self, _i: int) -> None:
+        combo = self.__dict__.get("_simper_combo")
+        if combo is not None:
+            self._simper_pair = combo.currentData()
+        self.render()
+
     def set_data(
         self,
         taxa_labels: List[str],
@@ -925,8 +968,17 @@ class _PlotSlot(QWidget):
         self._sedadna_mode = sedadna_mode
         self._envfit_field = envfit_field
         self._envfit_values = envfit_values
-        if sedadna_mode and not hasattr(self, "_dist_combo"):
-            self._distance_metric = "Horn-Morisita (sedaDNA)"
+        # sedaDNA mode picks the DEFAULT distance metric: apply it when the mode changes (not on every data push, which
+        # would undo a metric the user chose on purpose)
+        if self._sedadna_applied is None or self._sedadna_applied != bool(sedadna_mode):
+            self._sedadna_applied = bool(sedadna_mode)
+            self._distance_metric = SEDADNA_DEFAULT_METRIC if sedadna_mode else "Bray-Curtis"
+            combo = self.__dict__.get("_dist_combo")
+            if combo is not None:
+                combo.blockSignals(True)
+                combo.setCurrentText(self._distance_metric)
+                combo.blockSignals(False)
+        self._refresh_simper_pairs()
         self.render()
 
     def render(self) -> None:
@@ -938,7 +990,7 @@ class _PlotSlot(QWidget):
         if self._mat.size == 0 or len(self._samples) == 0:
             ax = self._fig.add_subplot(111)
             ax.set_facecolor(bg)
-            ax.text(0.5, 0.5, "No data\n(check scope / loaded file)",
+            ax.text(0.5, 0.5, "No data\n(no samples ticked, or nothing in scope)",
                     ha="center", va="center", transform=ax.transAxes,
                     color="#7890a0", fontsize=9)
             ax.set_axis_off()
@@ -1027,8 +1079,8 @@ class _PlotSlot(QWidget):
     # ── Ordination helpers ────────────────────────────────────────────────────
 
     def _get_dist_metric(self) -> str:
-        if hasattr(self, "_dist_combo"):
-            return self._dist_combo.currentText()
+        """The slot's distance metric. Always the remembered value: the options-bar combo (deleted whenever the chart
+        changes) only writes into it, so this is safe after the slot has switched to a chart without a combo."""
         return self._distance_metric
 
     def _scatter_ordination(self, ax, coords: np.ndarray, title: str,
@@ -1084,7 +1136,7 @@ class _PlotSlot(QWidget):
             try:
                 hull = ConvexHull(pts)
                 poly = Polygon(pts[hull.vertices], closed=True,
-                               fill=True, alpha=0.08, color=color,
+                               fill=True, alpha=0.08, facecolor=color,
                                edgecolor=color, linewidth=1, linestyle="--")
                 ax.add_patch(poly)
             except Exception:
@@ -1101,7 +1153,7 @@ class _PlotSlot(QWidget):
         height = 2 * math.sqrt(5.991 * max(vals[1], 0))
         angle = math.degrees(math.atan2(*vecs[:, 0][::-1]))
         ell = Ellipse(xy=mean, width=width, height=height, angle=angle,
-                      fill=True, alpha=0.10, color=color,
+                      fill=True, alpha=0.10, facecolor=color,
                       edgecolor=color, linewidth=1.2, linestyle="--", zorder=2)
         ax.add_patch(ell)
 
@@ -1166,7 +1218,7 @@ class _PlotSlot(QWidget):
 
     def _render_pcoa(self) -> None:
         metric = self._get_dist_metric()
-        D = compute_distance(self._mat, metric)
+        D = compute_distance_cached(self._mat, metric)
         coords, var_exp = run_pcoa(D)
         if coords.shape[1] < 2:
             return
@@ -1181,25 +1233,26 @@ class _PlotSlot(QWidget):
 
     def _render_nmds(self) -> None:
         metric = self._get_dist_metric()
-        D = compute_distance(self._mat, metric)
+        D = compute_distance_cached(self._mat, metric)
         n = D.shape[0]
         if n < 3:
             return
-        coords, stress = run_nmds(D)
+        res = run_nmds_cached(D)
+        coords, stress = res["coords"], res["stress"]
         ax = self._fig.add_subplot(111)
         self._ax_style(ax)
-        # Stress badge — stress is None when scikit-learn is unavailable and
-        # run_nmds() fell back to PCoA; that must read as a warning, not a
+        # Stress badge. ``stress`` is Kruskal stress-1 (0.05 / 0.10 / 0.20 bands). It is None when no real NMDS was
+        # computed (scikit-learn missing -> PCoA axes; or too few distinct samples): that must read as a warning, not as a
         # fabricated "perfect fit" (see run_nmds()'s docstring).
         if stress is None:
             stress_color = "#e74c3c"
-            stress_label = "PCoA fallback (scikit-learn unavailable) ⚠ not true NMDS"
-            title = f"NMDS fallback — {metric}"
+            stress_label = (res.get("message") or "no NMDS stress") + " ⚠"
+            title = f"NMDS unavailable — {metric}" if res.get("method") == "degenerate" else f"NMDS fallback — {metric}"
         else:
-            stress_color = ("#27ae60" if stress < 0.1 else
-                            "#f39c12" if stress < 0.2 else "#e74c3c")
-            stress_label = (f"Stress = {stress:.3f} ✓" if stress < 0.2
-                            else f"Stress = {stress:.3f} ⚠")
+            band = nmds_stress_band(stress)
+            stress_color = {"excellent": "#27ae60", "good": "#27ae60", "acceptable": "#f39c12"}.get(band, "#e74c3c")
+            stress_label = (f"Stress-1 = {stress:.3f} ({band}) ✓" if stress < 0.2
+                            else f"Stress-1 = {stress:.3f} ({band}) ⚠")
             title = f"NMDS — {metric}"
         ax.text(0.98, 0.02, stress_label, transform=ax.transAxes,
                 ha="right", va="bottom", fontsize=7, color=stress_color,
@@ -1236,7 +1289,7 @@ class _PlotSlot(QWidget):
         self._ax_style(ax)
 
         # Group data
-        g_data = {g: [float(vals[i]) for i, gg in enumerate(groups_list) if gg == g]
+        g_data = {g: [float(vals[i]) for i, gg in enumerate(groups_list) if gg == g and np.isfinite(vals[i])]
                   for g in unique_g}
 
         x_pos = range(len(unique_g))
@@ -1287,11 +1340,10 @@ class _PlotSlot(QWidget):
         self._ax_style(ax)
         show_labels = getattr(self, "_labels_cb2", None)
         show_labels = show_labels.isChecked() if show_labels else True
-        rng = np.random.default_rng(42)
+        curves = rarefaction_curves(self._mat, steps=25)       # vectorised + cached: a redraw of the same matrix is free
 
         for j, sid in enumerate(self._samples):
-            col = self._mat[:, j]
-            depths, richness = rarefaction_curve(col, steps=25, rng=rng)
+            depths, richness = curves[j]
             g = self._grouping.get(sid, "Ungrouped")
             c = self._group_colors.get(g, "#4e79a7")
             at_plateau = rarefaction_plateau(depths, richness)
@@ -1328,15 +1380,25 @@ class _PlotSlot(QWidget):
         if not results:
             return
 
-        # Show first pair
-        pair = list(results.keys())[0]
-        entries = results[pair]
+        sel = self._simper_pair
+        if sel == "ALL":
+            pairs = list(results.keys())[:6]
+        else:
+            pair = tuple(sel) if sel is not None else None
+            pairs = [pair if pair in results else list(results.keys())[0]]
+
+        n = len(pairs)
+        for k, pair in enumerate(pairs):
+            ax = self._fig.add_subplot(n, 1, k + 1)
+            self._ax_style(ax)
+            self._draw_simper_pair(ax, results[pair], pair, compact=n > 1)
+        if sel == "ALL" and len(results) > 6:
+            self._fig.text(0.99, 0.01, f"first 6 of {len(results)} pairs", ha="right", va="bottom", fontsize=6)
+
+    def _draw_simper_pair(self, ax, entries, pair, compact: bool = False) -> None:
         g1, g2 = pair
-
-        ax = self._fig.add_subplot(111)
-        self._ax_style(ax)
-
-        names = [e["taxon"] for e in entries]
+        names = [e["taxon"] for e in entries][: (8 if compact else 15)]
+        entries = entries[: len(names)]
         pcts = [e["pct"] for e in entries]
         ratios = [min(e["ratio"], 5.0) for e in entries]
 
@@ -1348,23 +1410,25 @@ class _PlotSlot(QWidget):
             bar.set_alpha(alpha)
 
         ax.set_yticks(list(y))
-        ax.set_yticklabels(names, fontsize=7)
+        ax.set_yticklabels(names, fontsize=6 if compact else 7)
         ax.set_xlabel("Contribution to dissimilarity (%)", fontsize=8)
         # SIMPER always decomposes Bray-Curtis dissimilarity specifically (the standard
         # method has no equivalent per-taxon decomposition for other metrics) -- name it
         # explicitly in the chart itself, not just the tab label/tooltip, since a metric
         # other than Bray-Curtis (e.g. sedaDNA mode's Horn-Morisita default) may be
         # selected for PERMANOVA/ordination elsewhere in this same panel.
-        ax.set_title(f"SIMPER (Bray-Curtis): {g1} vs {g2}", fontsize=9)
+        ax.set_title(f"SIMPER (Bray-Curtis): {g1} vs {g2}", fontsize=8 if compact else 9)
         ax.invert_yaxis()
 
-        # Cumulative line
-        cum = np.cumsum(pcts)
-        ax2 = ax.twiny()
-        ax2.plot(cum, list(y), color="#f5c518", lw=1.2, ls="--", alpha=0.8)
-        ax2.set_xlabel("Cumulative %", fontsize=7, color="#f5c518")
-        ax2.tick_params(colors="#f5c518", labelsize=6)
-        ax2.axvline(50, color="#f5c518", lw=0.8, alpha=0.5)
+        if not compact:
+            # Cumulative line
+            cum = np.cumsum(pcts)
+            ax2 = ax.twiny()
+            ax2.plot(cum, list(y), color="#f5c518", lw=1.2, ls="--", alpha=0.8)
+            ax2.set_xlabel("Cumulative %", fontsize=7, color="#f5c518")
+            ax2.tick_params(colors="#f5c518", labelsize=6)
+            ax2.axvline(50, color="#f5c518", lw=0.8, alpha=0.5)
+
 
     def _render_stacked_bar(self) -> None:
         ax = self._fig.add_subplot(111)
@@ -1388,15 +1452,20 @@ class _PlotSlot(QWidget):
                    color=c, label=self._taxa_labels[ti] if ti < len(self._taxa_labels) else str(ti))
             bottom += props[ti]
 
+        # everything below the top taxa goes into an "Other" band, so every bar reaches 1
+        other = np.clip(np.where(mat.sum(axis=0) > 0, 1.0 - bottom, 0.0), 0.0, 1.0)
+        has_other = bool((other > 1e-9).any())
+        if has_other:
+            ax.bar(range(props.shape[1]), other, bottom=bottom, color="#9e9e9e", label="Other taxa")
+
         ax.set_xticks(range(props.shape[1]))
         ax.set_xticklabels(self._samples, rotation=40, ha="right", fontsize=7)
         ax.set_ylabel("Proportion", fontsize=8)
-        ax.set_title("Stacked Bar (proportions, top 20 taxa)", fontsize=9)
+        ax.set_title("Stacked Bar (proportions, top 20 taxa + Other)" if has_other
+                     else "Stacked Bar (proportions, top 20 taxa)", fontsize=9)
         ax.set_ylim(0, 1)
-        if n_taxa <= 12:
-            ax.legend(fontsize=6, bbox_to_anchor=(1.01, 1), loc="upper left",
-                      framealpha=0.5,
-                      facecolor="#1a2233" if not self._pub_mode else "white")
+        ax.legend(fontsize=6 if n_taxa <= 12 else 5, bbox_to_anchor=(1.01, 1), loc="upper left",
+                  framealpha=0.5, facecolor="#1a2233" if not self._pub_mode else "white")
 
     def _render_heatmap(self) -> None:
         ax = self._fig.add_subplot(111)
@@ -1666,6 +1735,13 @@ class CommunityAnalysisPanel(QWidget):
         self._kingdom_map: Dict[str, Dict[str, str]] = {}
         self._scope = CommunityScope()
         self._registry = SampleGroupRegistry()
+        # blanks / negative controls (never analysed unless "Include blanks" is ticked), the toolbar's evidence filter
+        # (max tier, min reads, basis; None = no filter) and the samples that actually entered the matrix
+        self._blank_samples: set = set()
+        self._evidence_state: Optional[tuple] = None
+        self._matrix_samples: List[str] = []
+        self._empty_dropped: List[str] = []
+        self._scoped = None
         self._grouping_field: str = "None"
         self._grouping: Dict[str, str] = {}
         self._group_colors: Dict[str, str] = {}
@@ -1754,14 +1830,52 @@ class CommunityAnalysisPanel(QWidget):
             _walk_tree_all(tree_data, self._all_nodes)
         self._kingdom_map = build_kingdom_map(tree_data)
         self._registry.set_samples(self._all_samples)
-        # Update sample selector
-        self._sample_list.clear()
-        for sid in self._all_samples:
-            it = QListWidgetItem(sid)
-            it.setCheckState(Qt.Checked)
-            self._sample_list.addItem(it)
+        # Negative controls: the same detection Analysis mode uses; they start unticked, badged, and are not analysed
+        self._blank_samples = find_blank_samples(self._all_nodes, self._all_samples)
+        self._fill_sample_list()
         # Refresh grouping field dropdown
         self._refresh_grouping_fields()
+        self._on_scope_changed()
+
+    def _fill_sample_list(self, keep_ticks: bool = False) -> None:
+        """(Re)build the sample list. ``keep_ticks`` keeps the user's ticks of the samples that are still listed."""
+        ticks = {}
+        if keep_ticks:
+            for i in range(self._sample_list.count()):
+                it = self._sample_list.item(i)
+                ticks[it.data(Qt.UserRole)] = it.checkState()
+        self._sample_list.blockSignals(True)
+        self._sample_list.clear()
+        include_blanks = self._include_blanks_cb.isChecked()
+        for sid in self._all_samples:
+            is_blank = sid in self._blank_samples
+            it = QListWidgetItem(f"{sid} [blank]" if is_blank else sid)
+            it.setData(Qt.UserRole, sid)
+            if is_blank:
+                it.setCheckState(Qt.Unchecked)
+                if not include_blanks:
+                    it.setFlags(it.flags() & ~Qt.ItemIsUserCheckable)       # shown, but not analysable
+                it.setToolTip("Negative control (blank)."
+                              + ("" if include_blanks else " Shown, not analysed: tick 'Include blanks' to analyse it."))
+            else:
+                it.setCheckState(ticks.get(sid, Qt.Checked))
+            if is_blank and include_blanks and ticks.get(sid) == Qt.Checked:
+                it.setCheckState(Qt.Checked)
+            self._sample_list.addItem(it)
+        self._sample_list.blockSignals(False)
+
+    # ── Filters that live outside the panel ───────────────────────────────────
+
+    def set_evidence_filter(self, max_tier: int = 6, min_reads: int = 0, basis: str = "direct") -> None:
+        """The main window's evidence-tier / read-count filter changed: re-render (when 'Follow toolbar filter' is on)."""
+        from .evidence_filter import clean_basis, clean_max_tier, clean_min_reads, is_active
+        mt, mr, bs = clean_max_tier(max_tier), clean_min_reads(min_reads), clean_basis(basis)
+        self._evidence_state = (mt, mr, bs) if is_active(mt, mr) else None
+        if self._follow_cb.isChecked():
+            self._on_scope_changed()
+
+    def refresh_user_marks(self) -> None:
+        """User T6 marks changed (they are applied to the shared in-memory tree): rebuild the matrix and the plots."""
         self._on_scope_changed()
 
     # ── UI construction ───────────────────────────────────────────────────────
@@ -1773,6 +1887,11 @@ class CommunityAnalysisPanel(QWidget):
 
         # Scope bar
         root.addWidget(self._build_scope_bar())
+        # one-line account of what entered the matrix: reads in / out of scope, blanks and empty samples left out
+        self._status_note = QLabel("")
+        self._status_note.setWordWrap(True)
+        self._status_note.setAccessibleName("Community scope status")
+        root.addWidget(self._status_note)
         root.addWidget(_hsep())
 
         # Grouping bar + metadata
@@ -1858,12 +1977,18 @@ class CommunityAnalysisPanel(QWidget):
         self._min_reads_spin.setValue(self._scope.min_reads)
         self._min_reads_spin.setFixedSize(52, 24)
         self._min_reads_spin.setToolTip(
-            "Minimum direct reads a taxon must have, summed across ALL loaded "
-            "samples (not a per-sample minimum -- e.g. 1 read in each of 5 "
-            "samples passes a filter of 5)."
+            "Minimum DIRECT reads a taxon needs, summed over the ticked, non-blank samples (not per sample). "
+            "The toolbar filter's read limit replaces it when set."
         )
         self._min_reads_spin.valueChanged.connect(self._on_scope_changed)
         lay.addWidget(self._min_reads_spin)
+
+        self._follow_cb = QCheckBox("Follow toolbar filter")
+        self._follow_cb.setChecked(True)
+        self._follow_cb.setToolTip(
+            "Also apply the main window's evidence-tier and read-count filter (the stricter tier limit wins).")
+        self._follow_cb.stateChanged.connect(self._on_scope_changed)
+        lay.addWidget(self._follow_cb)
 
         lay.addWidget(_vsep())
 
@@ -1942,6 +2067,14 @@ class CommunityAnalysisPanel(QWidget):
         self._sample_list.setFixedWidth(140)
         self._sample_list.itemChanged.connect(self._on_samples_changed)
         lay.addWidget(self._sample_list)
+
+        self._include_blanks_cb = QCheckBox("Include blanks")
+        self._include_blanks_cb.setChecked(False)
+        self._include_blanks_cb.setToolTip(
+            "Negative controls are shown but not analysed. Tick to allow ticking them (not recommended: they "
+            "would enter the matrix, diversity, ordinations and groups).")
+        self._include_blanks_cb.stateChanged.connect(self._on_include_blanks_changed)
+        lay.addWidget(self._include_blanks_cb)
 
         lay.addStretch()
         return w
@@ -2087,6 +2220,7 @@ class CommunityAnalysisPanel(QWidget):
     # ── Scope and grouping management ─────────────────────────────────────────
 
     def _current_scope(self) -> CommunityScope:
+        """The scope shown in the bar, combined with the toolbar's evidence filter when 'Follow toolbar filter' is on."""
         scope = CommunityScope(
             kingdom_filter=self._kingdom_combo.currentText(),
             rank_filter=self._rank_combo.currentData() or "genus_below",
@@ -2095,20 +2229,32 @@ class CommunityAnalysisPanel(QWidget):
             sedadna_mode=self._sedadna_cb.isChecked(),
             leaf_priority=True,
         )
+        if self._follow_cb.isChecked():
+            scope = combine_with_evidence_filter(scope, self._evidence_state)
         return scope
 
     def _active_samples(self) -> List[str]:
+        """The ticked samples, in list order. Blanks never count unless 'Include blanks' is on. NO fallback: unticking
+        every sample means no samples (the panel then says so), it must not silently analyse all of them."""
+        include_blanks = self._include_blanks_cb.isChecked()
         result = []
         for i in range(self._sample_list.count()):
             it = self._sample_list.item(i)
             if it and it.checkState() == Qt.Checked:
-                result.append(it.data(Qt.UserRole) or it.text())
-        return result or self._all_samples
+                sid = it.data(Qt.UserRole) or it.text()
+                if sid in self._blank_samples and not include_blanks:
+                    continue
+                result.append(sid)
+        return result
 
     def _on_scope_changed(self) -> None:
         self._debounce.start(300)
 
     def _on_samples_changed(self) -> None:
+        self._debounce.start(300)
+
+    def _on_include_blanks_changed(self) -> None:
+        self._fill_sample_list(keep_ticks=True)
         self._debounce.start(300)
 
     def _on_preset_selected(self) -> None:
@@ -2139,13 +2285,42 @@ class CommunityAnalysisPanel(QWidget):
     def _rebuild_matrix(self) -> None:
         scope = self._current_scope()
         samples = self._active_samples()
-        taxa_labels, mat, nodes = build_scoped_matrix(
-            self._tree_data, samples, scope, self._kingdom_map
-        )
-        self._taxa_labels = taxa_labels
+        sm = build_scoped_matrix_ex(self._tree_data, samples, scope, self._kingdom_map)
+        mat = sm.matrix
+        # a sample with no reads in scope has no community: leave it out of every analysis, and say so
+        empty = empty_sample_mask(mat)        # no taxa at all (zero rows): nothing is dropped, "no data" shows instead
+        self._empty_dropped = [s for s, e in zip(samples, empty) if e]
+        self._matrix_samples = [s for s, e in zip(samples, empty) if not e]
+        if empty.any():
+            mat = mat[:, ~empty]
+        self._scoped = sm
+        self._taxa_labels = sm.labels
         self._mat = mat
-        self._filtered_nodes = nodes
-        self._scope_badge.setText(f"{len(taxa_labels)} taxa")
+        self._filtered_nodes = sm.nodes
+        self._scope_badge.setText(f"{len(sm.labels)} taxa")
+        self._status_note.setText(self._status_text(sm, scope))
+
+    def _status_text(self, sm, scope: CommunityScope) -> str:
+        """What entered the matrix and what did not (reads out of scope, blanks, empty samples)."""
+        if not self._all_samples:
+            return ""
+        parts = []
+        if not sm.samples:
+            return "No samples selected: tick at least one sample."
+        parts.append(f"{len(self._matrix_samples)} sample(s), {len(sm.labels)} taxa, "
+                     f"{sm.in_scope_reads():,} direct reads in scope")
+        out = sm.out_of_scope_reads()
+        parts.append(f"{out:,} of {sm.total_reads():,} classified reads out of scope"
+                     + (f" ({int(sm.flagged.sum()):,} in T6 taxa)" if int(sm.flagged.sum()) else ""))
+        if self._blank_samples and not self._include_blanks_cb.isChecked():
+            parts.append(f"{len(self._blank_samples)} blank(s) excluded: " + ", ".join(sorted(self._blank_samples)))
+        elif self._blank_samples:
+            parts.append("blanks INCLUDED in the analysis: " + ", ".join(sorted(self._blank_samples)))
+        if self._empty_dropped:
+            parts.append(f"{len(self._empty_dropped)} sample(s) with no reads in scope left out: "
+                         + ", ".join(self._empty_dropped))
+        return "; ".join(parts) + "."
+
 
     def _refresh_grouping_fields(self) -> None:
         current = self._group_combo.currentData() or "None"
@@ -2192,19 +2367,13 @@ class CommunityAnalysisPanel(QWidget):
     def _on_envfit_changed(self) -> None:
         field = self._envfit_combo.currentData() or "None"
         self._envfit_field = field
-        if field != "None":
-            samples = self._active_samples()
-            self._registry.set_samples(samples)
-            self._envfit_values = self._registry.get_continuous_metadata(field)
-        else:
-            self._envfit_values = None
-        self._update_all_slots()
+        self._update_all_slots()          # the values are read for the samples that entered the matrix, there
 
     # ── Slot data push ────────────────────────────────────────────────────────
 
     def _update_all_slots(self) -> None:
         self._rebuild_matrix()
-        samples = self._active_samples()
+        samples = list(self._matrix_samples)        # the samples that actually entered the matrix (columns, in order)
         # Rebuild grouping for active samples
         if self._grouping_field and self._grouping_field != "None":
             self._registry.set_samples(samples)
@@ -2247,7 +2416,7 @@ class CommunityAnalysisPanel(QWidget):
             self._stats_betadisper.setText("betadisper: —")
             return
 
-        samples = self._active_samples()
+        samples = list(self._matrix_samples)         # blanks and empty samples are not in the matrix, so not in the groups
         groups = [self._grouping.get(s, "Ungrouped") for s in samples]
         if len(set(groups)) < 2:
             self._stats_permanova.setText("PERMANOVA: need ≥ 2 groups")
@@ -2257,7 +2426,7 @@ class CommunityAnalysisPanel(QWidget):
         metric = self._slots[0]._get_dist_metric() if self._slots else "Bray-Curtis"
         self._stats_metric = metric
         try:
-            D = compute_distance(self._mat, metric)
+            D = compute_distance_cached(self._mat, metric)
         except Exception:
             return
 
@@ -2306,8 +2475,9 @@ class CommunityAnalysisPanel(QWidget):
             F = perm.get("F", 0)
             p = perm.get("p", 1)
             sig = "***" if p < 0.001 else "**" if p < 0.01 else "*" if p < 0.05 else "ns"
+            f_txt = "∞ (perfect separation)" if perm.get("perfect_separation") or math.isinf(F) else f"{F:.2f}"
             self._stats_permanova.setText(
-                f"PERMANOVA{metric_tag}: R²={R2:.3f}  F={F:.2f}  p={p:.4f} {sig}"
+                f"PERMANOVA{metric_tag}: R²={R2:.3f}  F={f_txt}  p={p:.4f} {sig}"
             )
             # Color code by significance
             color = "#27ae60" if p < 0.05 else "#7890a0"
@@ -2373,22 +2543,36 @@ class CommunityAnalysisPanel(QWidget):
 
     # ── Export ────────────────────────────────────────────────────────────────
 
+    def _choose_export_format(self) -> Optional[str]:
+        """Ask for the batch export format (png / svg / pdf); None when cancelled."""
+        from qtpy.QtWidgets import QInputDialog
+        label, ok = QInputDialog.getItem(self, "Export all plots", "File format:",
+                                         ["PNG (300 dpi)", "SVG (editable vector)", "PDF (editable vector)"], 0, False)
+        if not ok or not label:
+            return None
+        return label.split()[0].lower()
+
     def _export_all(self) -> None:
         folder = QFileDialog.getExistingDirectory(self, "Export plots to folder")
         if not folder:
             return
-        fmt_choices = {"PNG (*.png)": "png", "SVG (*.svg)": "svg", "PDF (*.pdf)": "pdf"}
-        fmt = "png"
+        fmt = self._choose_export_format()
+        if fmt not in ("png", "svg", "pdf"):
+            return
         from ..figure_export import apply_vector_defaults
         apply_vector_defaults()
+        failed = []
         for slot_idx, slot in enumerate(self._slots):
             chart_name = slot._chart.lower().replace(" ", "_")
             path = os.path.join(folder, f"community_{slot_idx+1}_{chart_name}.{fmt}")
             try:
-                slot.save_themed(path, dpi=300 if fmt == "png" else None)
-            except Exception:
-                pass
-        QMessageBox.information(self, "Exported", f"Saved {len(self._slots)} plots to:\n{folder}")
+                slot.save_themed(path, fmt=fmt, dpi=300 if fmt == "png" else None)
+            except Exception as exc:
+                failed.append(f"{os.path.basename(path)}: {exc}")
+        msg = f"Saved {len(self._slots) - len(failed)} of {len(self._slots)} plots ({fmt.upper()}) to:\n{folder}"
+        if failed:
+            msg += "\n\nNot saved:\n" + "\n".join(failed)
+        QMessageBox.information(self, "Exported", msg)
 
     def _export_matrix(self) -> None:
         if self._mat.size == 0:
@@ -2401,13 +2585,22 @@ class CommunityAnalysisPanel(QWidget):
         if not path:
             return
         scope = self._current_scope()
-        samples = self._active_samples()
+        samples = list(self._matrix_samples)
         with open(path, "w", newline="", encoding="utf-8") as f:
             writer = csv.writer(f, delimiter="\t")
             # Header comment
-            f.write("# Fillet community count matrix\n")
+            f.write("# Fillet community count matrix (DIRECT reads: every read is counted once)\n")
             f.write(f"# Scope: kingdom={scope.kingdom_filter}, rank={scope.rank_filter}, "
-                    f"auth={scope.auth_filter}, min_reads={scope.min_reads}\n")
+                    f"auth={scope.auth_filter}, max_tier=T{scope.effective_max_tier}, min_reads={scope.min_reads} "
+                    f"({scope.min_reads_basis})\n")
+            f.write("# Taxa flagged T6 (computed or user-marked) are never included\n")
+            f.write("# Blanks excluded: " + (", ".join(sorted(self._blank_samples)) if self._blank_samples
+                                             and not self._include_blanks_cb.isChecked() else "none") + "\n")
+            if self._empty_dropped:
+                f.write("# Samples with no reads in scope, left out: " + ", ".join(self._empty_dropped) + "\n")
+            if self._scoped is not None:
+                f.write(f"# Reads in matrix: {self._scoped.in_scope_reads()}; out of scope: "
+                        f"{self._scoped.out_of_scope_reads()} of {self._scoped.total_reads()} classified\n")
             writer.writerow(["taxon"] + list(samples))
             for i, label in enumerate(self._taxa_labels):
                 writer.writerow([label] + self._mat[i].tolist())

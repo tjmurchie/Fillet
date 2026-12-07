@@ -681,7 +681,7 @@ class Preset:
 
 @lru_cache(maxsize=1)
 def load_presets() -> Tuple[Preset, ...]:
-    with resources.files("fillet.data").joinpath("wizard", "presets.toml").open("rb") as fh:
+    with resources.files("fillet.data").joinpath("wizard").joinpath("presets.toml").open("rb") as fh:
         data = _toml.load(fh)
     out = []
     for item in data.get("preset", []):

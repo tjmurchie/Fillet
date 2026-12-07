@@ -7,6 +7,9 @@ Thank you for your interest in contributing. Fillet is research software in acti
 ```bash
 git clone https://github.com/tjmurchie/Fillet.git
 cd Fillet
+conda config --set channel_priority strict    # environment.yml uses only conda-forge + bioconda (not "defaults")
+conda env create -f environment.yml           # Python 3.11 and the external programs (see docs/INSTALLATION.md)
+conda activate fillet
 pip install -e '.[dev,gui]'
 pytest -q --ignore=tests/test_mini_db_scalability.py
 ```
@@ -90,7 +93,7 @@ Fillet uses **semantic versioning**: `MAJOR.MINOR.PATCH`.
 The version lives in **one place only**: `src/fillet/__init__.py`:
 
 ```python
-__version__ = "1.1.0"
+__version__ = "1.1.1"
 ```
 
 `pyproject.toml` must be kept in sync manually. Everything else (`cli.py`, `gui/app.py`,

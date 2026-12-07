@@ -1911,6 +1911,7 @@ class TestSimulationExplorerGateAndOpen:
             def __init__(self, parent=None):
                 self.taxon_selected = MagicMock()
                 self.set_db = MagicMock()
+                self.set_user_t6 = MagicMock()
                 self.show = MagicMock()
                 self.raise_ = MagicMock()
                 self.activateWindow = MagicMock()

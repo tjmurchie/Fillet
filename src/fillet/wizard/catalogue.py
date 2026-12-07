@@ -356,12 +356,12 @@ class Catalogue:
 
 
 def _read_json(name: str) -> Dict[str, Any]:
-    with resources.files("fillet.data").joinpath("wizard", name).open("rb") as fh:
+    with resources.files("fillet.data").joinpath("wizard").joinpath(name).open("rb") as fh:
         return json.loads(fh.read().decode("utf-8"))
 
 
 def _read_text_toml() -> Dict[str, Any]:
-    with resources.files("fillet.data").joinpath("wizard", "catalogue_text.toml").open("rb") as fh:
+    with resources.files("fillet.data").joinpath("wizard").joinpath("catalogue_text.toml").open("rb") as fh:
         return _toml.load(fh)
 
 

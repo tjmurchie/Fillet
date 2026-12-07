@@ -267,9 +267,9 @@ register(Explainer(
         "along the sequence (mean plus or minus two standard deviations); a dotted line marks 1x and a dashed one the mean depth. "
         "Real coverage sits inside or near the band; a tall spike far above it is a pile-up.",
         "- A thin coloured stripe under the summary chart shows the posterior of the reads at each position: green 0.9 or more, "
-        "yellow 0.7, orange 0.5, red below. The same four posterior bands (High 0.90 or more, Moderate 0.70, Low 0.50, Weak below) "
-        "colour the dots, the dashed zone lines and the legend of the Authentication tab and the tree's Posterior colour mode, so a "
-        "colour always means the same posterior everywhere.",
+        "yellow 0.7, orange 0.5, red below. These stripes colour single READ posteriors. The taxon-level mean posterior, in contrast, "
+        "uses the RELIC Posterior spoke's five zones (green above 0.96, yellow-green from 0.92, yellow above 0.88, orange above 0.84, red at 0.84 or below) on the "
+        "Authentication tab and in the tree's Posterior colour mode, so it has the same colour as the spider chart's Posterior wedge.",
         "## The Cov. score badge (loaded reads)",
         "Cov. score = breadth times evenness over 1,000 bins of the reference, computed from the reads this tab has loaded. Breadth is the "
         "fraction of bins hit by at least one read; evenness is one minus the {{gini|Gini coefficient}} of the bin depths. Green is 0.70 or "
@@ -331,7 +331,7 @@ register(Explainer(
         "export theme, in the style you chose. Show in coverage plot outlines the same stretch on the Coverage tab.",
         "- Letters need the strand of each read. New files store it. For older files the window looks it up in the reference database "
         "(the NT BLAST database): it uses the one you chose under Reference database..., else the one named by FILLET_NT_BLASTDB, else "
-        "the one recorded in the file, else the standard location, and says which. It looks up only the reads on screen, in the "
+        "the one recorded in the file, and says which. It looks up only the reads on screen, in the "
         "background, once. If none is found the window says 'No reference DB configured: click to set'.",
         "- On a big file the window does not ask you to index the whole file. It indexes only the reads assigned to the taxon you opened "
         "(and its descendants), kept in a side file next to the .fillet, and draws them as soon as that is done (seconds, not minutes). A "
@@ -405,6 +405,12 @@ register(Explainer(
         "to it, or the Esc key, cancels the load. Choosing another taxon while a tab is showing refreshes only that tab; the other tabs "
         "load when you first click them.",
         "- Each tab has a cap box: raise it to load more reads, or choose Load entire node. Very large nodes ask first.",
+        "- The row above the tabs says whether the tab is loaded for the selected node. It holds a Load for this node button, a "
+        "Stop / Start button for a load in progress, and the On node click setting.",
+        "- Always (the default) loads the visible tab when you click a node. Ask shows a small bar asking first when a different "
+        "node is clicked (Load, Not now, Always, Manual). Manual never loads on a click.",
+        "- In Ask mode a node with more than 20,000 reads asks Load, Load capped or Cancel. The choice is remembered. "
+        "Authentication follows the selection in every mode.",
         "## Several taxa at once",
         "Hold Ctrl and click several nodes. The Coverage and Damage tabs then draw one set of curves per taxon, each in its own colour, "
         "with a legend. The Damage tab's Style button changes the colours, line widths, fill, grid, fonts and legend of that plot, with "
@@ -434,12 +440,15 @@ register(Explainer(
         "Reads against Identity, the spoke heat strip and the mini radar charts. Profiles: damage, posterior and C against A for every "
         "taxon, one panel per kingdom. The same plot can be shown in both slots.",
         "- Classification evidence: the mean posterior of the taxon's reads (up) against its read count (across, log scale). Dot colour "
-        "is the posterior band (High at 0.90 or more, Moderate 0.70, Low 0.50, Weak below), the dashed lines mark the band edges, and "
+        "is the RELIC Posterior spoke's zone (the spoke rescales 0.80 to 0 and 1.00 to 1; zone edges sit at a raw posterior of 0.84, 0.88, "
+        "0.92 and 0.96), the dashed lines mark those edges, the dotted line marks the evidence tier's default 0.90 pass mark, and "
         "dot size is the breadth of the reference covered.",
         "- Authentication: the pooled terminal C to T rate over the first five aligned positions (up) against a coverage measure "
         "(across; see {{#authtab.coverage_measures|breadth and coverage}}). The four corner labels say where a point falls; they "
         "describe where a point sits and are not a verdict on whether the DNA is ancient. Dot size is the read count. A one-line note "
-        "under the plot names the measure on the x axis.",
+        "under the plot names the measure on the x axis. Dot colour is the zone of the taxon's RELIC Damage spoke, the same colour as its "
+        "Damage wedge in the spider chart (grey when the Damage spoke is not judged or not available); the horizontal guide lines are "
+        "raw terminal C to T rates (raw C to T 2%, 5% and 10%), not zones.",
         "- With one sample the sample name is not repeated beside the dot (it is in the title); with several samples each dot carries its "
         "sample name. A node with no per-sample table is drawn as one point from its own numbers.",
         "## Header",
@@ -558,7 +567,7 @@ register(Explainer(
     title="Assembly readiness",
     tooltip="Grades A to D for whether a taxon's reads cover enough of a reference to try assembling a genome.",
     short=("Assembly readiness asks a practical question: are there enough reads, spread widely enough, to attempt a genome? "
-           "It is graded A (best) to D. It is not the evidence tier: it does not say how strong the evidence for the call is."),
+           "It is graded A (best) to D, the coverage class that the coverage plots print as 'Coverage class A'. It is not the evidence tier: it does not say how strong the evidence for the call is."),
     learn_more=(
         "## Grades",
         _readiness_table,
@@ -716,6 +725,9 @@ register(Explainer(
         "text, an SVG, a PNG and a TSV of the numbers.",
         "- On the command line: the fillet plot command with the evidence-heatmap chart type, given the files or the folder that holds them. Options choose how "
         "many taxa, the rank, a minimum read count and which tiers to mark.",
+        "- Blank (negative-control) samples are left out by default, so their reads cannot decide which taxa are shown or fill the "
+        "summary rows. In the GUI the heatmap follows the ticked samples (blanks start unticked). On the command line the "
+        "include-controls option of the plot command keeps them; they are then labelled [blank].",
         "- Each cell holds one number, the reads assigned directly to the taxon (or the reads including descendants if you choose "
         "cumulative). Colour bins run from few reads to many.",
         "- The symbols are the same shapes and colours as on the tree; see {{#tier.legend|The tier legend and badges}}. Tiers are read "

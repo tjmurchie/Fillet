@@ -27,17 +27,21 @@ register(Explainer(
     title="Simulation summary tab",
     tooltip="Run-level scores for a simulated library: how many reads were simulated and how well the calls matched the truth.",
     short=("This tab appears for libraries made with known (simulated) reads. It adds up every simulated organism in the run: how "
-           "many reads, how many were wrongly called, and the overall recall, divergence and Taxonomic Accuracy Score (TAS)."),
+           "many reads, how many were wrongly called, and the classification rate, divergence and Taxonomic Accuracy Score (TAS)."),
     learn_more=(
         "## The rows",
         "- Simulated taxa and Simulated reads: how many true organisms and reads went into the simulation.",
         "- TN (dedup): PCR-duplicate reads that were correctly recognised as duplicates and left out. They are not counted against recall or TAS.",
         "- FP (moderate+severe): reads called as the wrong lineage. Moderate is off-lineage but in the same order or class; severe is a "
         "different phylum or kingdom.",
-        "- Overall recall: the share of eligible reads (duplicates excluded) that received any call at all. A call can be wrong and still "
-        "count here, so recall alone says nothing about correctness.",
+        "- Classification rate: the share of aligned, eligible reads (duplicates excluded; reads that never aligned are not in this "
+        "denominator) that received any call at all. A call can be wrong and still count here, so the classification rate alone says nothing about correctness.",
         "- Mean divergence: the average taxonomic distance between the true organism and the call (0 is an exact match).",
-        "- Mean TAS: the correctness score, the average of lineage recall minus lineage divergence per read. A wrong call lowers it.",
+        "- Mean TAS: the correctness score, the average of lineage recall minus lineage divergence per read, over aligned, eligible reads. "
+        "A wrong call lowers it.",
+        "- Never aligned, Classification rate of input and TAS of input (only when the file knows how many reads went in): reads that produced no "
+        "alignment are not in the figures above, so these rows restate the classification rate and TAS over ALL input reads. Quote the input-based "
+        "numbers when many reads never aligned.",
         "## Simulation parameters",
         "When the run recorded how the reads were simulated (read length, damage, mixture and so on) they are listed under the numbers.",
         "## On the tree",
@@ -81,14 +85,18 @@ register(Explainer(
            "divergence, the fate of every simulated read, the Taxonomic Accuracy Score (TAS) per sample, and recall against the "
            "false-positive share."),
     learn_more=(
-        "- Recall vs Divergence: each point is one simulated organism. Recall is the share of its reads that got any call; divergence is how "
-        "far the call landed from the truth. The diagonal lines are lines of equal TAS (TAS = recall minus divergence). The green zone is "
-        "high recall with low divergence. A cross-method overlay is drawn when a classifier TAS summary file sits next to the data file.",
+        "- Recall vs Divergence: each point is one simulated organism. The horizontal axis is its mean lineage recall (how much of the true "
+        "lineage the call shares, averaged over its reads; a wrong-species call scores below 1); divergence is how far the call landed "
+        "from the truth. The diagonal lines are lines of equal TAS (TAS = recall minus divergence), so a point sits on its own TAS contour. "
+        "The green zone is high recall with low divergence. An orange ring marks organisms with reads that never aligned. A cross-method "
+        "overlay is drawn when a classifier TAS summary file sits next to the data file (context only: its recall axis is its own).",
         "- Read fate by category (counts and percent): every simulated read in one stacked bar, by outcome: duplicate (TN), exact match, "
         "correct but stopped at the parent species, correct coarser ancestor, near miss (right genus, wrong species), false positives (split "
         "into vague and species-level claims, moderate and severe) and unclassified. Good outcomes sit at the base.",
         "- Mean TAS per sample: the read-weighted TAS of each sample.",
-        "- Recall vs FP fraction: each point is one organism; the vertical axis is the share of its reads that were false positives.",
+        "- Recall vs FP fraction: each point is one organism; the horizontal axis is its classification rate (any call) and the vertical axis "
+        "the share of its aligned, eligible reads that were false positives.",
+        "- Every figure covers aligned, eligible reads: duplicates (TN) and reads that never aligned are not in the denominators.",
         "A high recall with a low TAS means many calls were made but they were wrong. " + _NOT_TIER,
     ),
     limits="Figures describe the simulated reads only; real libraries add things a simulation does not contain.",
@@ -103,8 +111,8 @@ register(Explainer(
     short=("Each row is a TRUE (simulated) organism, not necessarily what the classifier called. The columns count its reads by "
            "outcome and then give recall, divergence and TAS. Click a row to select the taxon in the tree."),
     learn_more=(
-        "- Outcome columns: TP exact, TP conservative (correct but stopped at the parent species), pTP (correct but coarser), Near TP (right "
-        "genus, wrong species), TN (duplicates), FP moderate and FP severe, Unclassified.",
+        "- Outcome columns: TP exact, TP conservative (correct but stopped at the parent species), pTP (correct but coarser), Near TP (a genus-level "
+        "near miss: a sister species or subspecies, or a correct call that stopped at the genus), TN (duplicates), FP moderate and FP severe, Unclassified.",
         "- FP columns are split by how specific the wrong call is: a species-level wrong claim could be misread ecologically; a vague "
         "ancestor-level one is mild.",
         "- Recall counts any call, right or wrong. Divergence is the average distance to the truth. TAS (recall minus divergence) is the "
@@ -185,7 +193,9 @@ register(Explainer(
     learn_more=(
         "- The bar chart counts reads in each band; the table lists the biggest true-to-called pairs in each band. Click a pair to select the "
         "called taxon in the tree.",
-        "- The bands use the same rank groups that grade each read, so a band here means what the category means for a single read.",
+        "- The bands follow the grade each read already has (FP moderate or FP severe), so a band here never contradicts the category of a "
+        "single read; a call whose common ancestor is an unranked clade is graded by its score, not by its rank name.",
+        "- The table shows at most the 100 biggest pairs (the chart and the total count all of them; the line above says so).",
         "- These are severity bands, not evidence tiers: the tier symbols T1 to T6 are a different scale; see {{#tier.evidence|Evidence tier}}.",
     ),
     related=("sim.fp_magnets", "sim.explorer", "tier.evidence"),
@@ -199,7 +209,8 @@ register(Explainer(
     short=("Add other simulated .fillet files and compare them with the open one: number of taxa, reads, recall, divergence, "
            "mean TAS and the false-positive fraction."),
     learn_more=(
-        "- Each added file is opened read-only and summarised with the same formula as the Scorecard.",
+        "- Each added file is opened read-only and summarised with the same formula as the Scorecard: aligned, eligible reads only "
+        "(the FP fraction is over eligible reads too, duplicates excluded).",
         "- Clicking here does not change the main tree: another project's taxa may not exist in it.",
         "- Remove selected takes a scenario off the list; the open file's own row stays.",
     ),

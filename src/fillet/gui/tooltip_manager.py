@@ -72,6 +72,30 @@ def place_tooltip(size: QSize, cursor: QPoint, avail: QRect, window: Optional[QR
     return _clamp_all(QRect(x, y, w, h), area, avail)
 
 
+def monitor_rect_for_point(point: QPoint, rects) -> Optional[QRect]:
+    """The monitor rectangle holding ``point`` (the nearest one by centre distance when the point is in the unused gap
+    or outside every monitor).  ``rects`` is a sequence of QRect, one per physical monitor.  None without monitors."""
+    rects = list(rects or [])
+    if not rects:
+        return None
+    for r in rects:
+        if r.contains(point):
+            return QRect(r)
+    return QRect(min(rects, key=lambda r: (r.center().x() - point.x()) ** 2 + (r.center().y() - point.y()) ** 2))
+
+
+def place_tooltip_on_monitors(size: QSize, cursor: QPoint, rects, window: Optional[QRect] = None) -> QRect:
+    """Monitor-aware placement for a display whose single Qt screen spans several physical monitors: the popup sits next
+    to the pointer as in :func:`place_tooltip`, but is clamped COMPLETELY inside the rectangle of the monitor that holds
+    the pointer (with the EDGE margin), so it never straddles or hops to a neighbouring monitor.  A popup larger than
+    the monitor is shrunk to it."""
+    mon = monitor_rect_for_point(cursor, rects)
+    if mon is None:
+        return place_tooltip(size, cursor, QRect(cursor.x(), cursor.y(), size.width() + 2 * EDGE, size.height() + 2 * EDGE), window)
+    r = place_tooltip(size, cursor, mon, window)
+    return placement.clamp_rect(r, mon, EDGE)
+
+
 def _clamp_all(r: QRect, area: QRect, avail: QRect) -> QRect:
     r = placement.clamp_rect(r, area, 0)
     return placement.clamp_rect(r, avail, 0)
@@ -208,14 +232,16 @@ class TooltipManager(QObject):
             pass
         win = source.window() if source is not None else QApplication.activeWindow()
         wrect = win.frameGeometry() if win is not None and win.isVisible() else None
-        avail = placement.available_geometry(global_pos)
+        mon_rects = _monitor_rects()
+        avail = (monitor_rect_for_point(global_pos, mon_rects) if mon_rects else None) or placement.available_geometry(global_pos)
         if self._tip is None:
             self._tip = TipPopup()
         tip = self._tip
         tip.apply_palette()
         max_w = max_popup_width(wrect.width() if wrect is not None else avail.width(), avail.width())
         size = tip.measure(text, max_w, avail.height() - 2 * EDGE)
-        rect = place_tooltip(size, global_pos, avail, wrect)
+        rect = place_tooltip_on_monitors(size, global_pos, mon_rects, wrect) if mon_rects \
+            else place_tooltip(size, global_pos, avail, wrect)
         tip.setGeometry(rect)
         tip.show()
         tip.raise_()
@@ -238,7 +264,9 @@ class TooltipManager(QObject):
             t = ev.type()
             if t == QEvent.ToolTip and isinstance(obj, QWidget):
                 text = self.text_for(obj, ev)
-                if needs_custom_popup(text):
+                # With several physical monitors (one wide Qt screen on Xinerama / remote displays) Qt's own tooltip can
+                # straddle or hop to the neighbouring monitor, so EVERY tip goes through the monitor-aware popup there.
+                if needs_custom_popup(text) or (text and text.strip() and len(_monitor_rects()) > 1):
                     self.show_tip(text, ev.globalPos(), obj)
                     ev.accept()
                     return True
@@ -270,6 +298,15 @@ class TooltipManager(QObject):
         return False
 
 
+def _monitor_rects() -> list:
+    """Full rectangles of the real monitors (fillet.gui.monitors); empty when unknown.  Tests patch this."""
+    try:
+        from . import monitors as _m
+        return [m.availableGeometry() for m in _m.monitors()]
+    except Exception:
+        return []
+
+
 def _cursor_pos() -> QPoint:
     from qtpy.QtGui import QCursor
     return QCursor.pos()
@@ -286,6 +323,29 @@ def install_tooltip_manager(app: Optional[QApplication] = None) -> Optional[Tool
         app.installEventFilter(m)
         setattr(app, _ATTR, m)
     return m
+
+
+def show_text(pos: QPoint, text: str, widget: Optional[QWidget] = None) -> None:
+    """Drop-in for ``QToolTip.showText`` that shows long / rich text through the bounded-width, monitor-aware popup
+    (when the manager is installed); otherwise falls back to Qt's own tooltip.  Qt's own tooltip never wraps rich text
+    that has ``white-space:nowrap`` or a long line, so it can span monitors."""
+    m = tooltip_manager()
+    if m is not None and text and text.strip():
+        try:
+            m.show_tip(text, QPoint(pos), widget)
+            return
+        except Exception:      # pragma: no cover
+            pass
+    from qtpy.QtWidgets import QToolTip
+    QToolTip.showText(pos, text, widget)
+
+
+def hide_text() -> None:
+    m = tooltip_manager()
+    if m is not None:
+        m.hide()
+    from qtpy.QtWidgets import QToolTip
+    QToolTip.hideText()
 
 
 def tooltip_manager() -> Optional[TooltipManager]:

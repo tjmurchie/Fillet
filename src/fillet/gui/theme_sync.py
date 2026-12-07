@@ -307,6 +307,8 @@ def install_style_sync(app=None):
             from .placement import install_window_guard
             install_tooltip_manager(app)
             install_window_guard(app)
+            from .combo_popup import install_combo_popup_fit     # combo popups widen to their widest item
+            install_combo_popup_fit(app)
             from .manual_window import install_manual_hotkey
             install_manual_hotkey(app)
         except Exception:

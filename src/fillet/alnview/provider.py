@@ -80,7 +80,7 @@ class AlignmentProvider:
         self.sidecar_path = Path(sidecar_path) if sidecar_path else default_sidecar_path(fillet_path)
         if refseq is None:
             if auto_db and not os.environ.get("FILLET_ALN_NO_AUTODB"):
-                # W61: settings value -> $FILLET_NT_BLASTDB -> db recorded in the file -> standard location
+                # W61: settings value -> $FILLET_NT_BLASTDB -> db recorded in the file -> none
                 choice = detect_blast_db(fillet_path, blast_db, con=self.db.con, lock=self.db._lock)
                 refseq = RefSeqProvider(choice.path or "", timeout=20.0)
                 refseq.blast_db = choice.path

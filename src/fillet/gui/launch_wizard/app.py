@@ -88,6 +88,8 @@ def launch(profile_path: Optional[str] = None, resume: Any = None) -> int:
         from fillet.gui.tooltip_manager import install_tooltip_manager
         install_tooltip_manager(app)
         install_window_guard(app)
+        from fillet.gui.combo_popup import install_combo_popup_fit
+        install_combo_popup_fit(app)
     except Exception:       # noqa: BLE001 - never stop the wizard for a tooltip problem
         pass
     splash = make_splash(app)

@@ -980,6 +980,28 @@ def blank_veto_cap(info: Optional[Mapping[str, Any]], blank_value: float) -> Opt
     return A_BLANK_VETO_CAP + (1.0 - A_BLANK_VETO_CAP) * (1.0 - w)
 
 
+def posterior_spoke_value(p: float) -> float:
+    """The Posterior spoke value (0-1) for a raw mean posterior ``p``: (p - POST_FLOOR) / (1 - POST_FLOOR), clamped.
+    NaN stays NaN.  Pure helper shared by every display that colours or bands by posterior."""
+    try:
+        pf = float(p)
+    except (TypeError, ValueError):
+        return NAN
+    if math.isnan(pf):
+        return NAN
+    return _clamp((pf - POST_FLOOR) / (1.0 - POST_FLOOR))
+
+
+def posterior_from_spoke_value(v: float) -> float:
+    """Inverse of :func:`posterior_spoke_value`: the raw mean posterior that sits at spoke value ``v``."""
+    return POST_FLOOR + (1.0 - POST_FLOOR) * float(v)
+
+
+#: (zone name, lower bound on the 0-1 spoke scale), highest first -- the same cuts as :func:`zone_for`.
+ZONE_LOWER_BOUNDS: Tuple[Tuple[str, float], ...] = (
+    ("green", 0.8), ("yellow_green", 0.6), ("yellow", 0.4), ("orange", 0.2), ("red", 0.0))
+
+
 def _posterior_value(m: Mapping[str, Any]) -> float:
     return _clamp((_best(m, "mean_posterior") - POST_FLOOR) / (1.0 - POST_FLOOR))
 
@@ -2047,20 +2069,20 @@ TIER_SHORT: Dict[int, str] = {
     6: "flagged as likely contamination / blank-associated",
     0: "flagged (contaminant flag or blank enrichment)",
 }
-#: Size of tier 1 in the benchmark, used by every text that describes how selective tier 1 is. FINAL gated outputs (W70/W72):
-#: W74: T1 = 361 of 1,023 taxa (35.3%) and 50.5% of direct reads over the twelve simulated libraries (the share depends on
+#: Size of tier 1 in the benchmark, used by every text that describes how selective tier 1 is, as in the preprint (v1.1.0, T1 guard on):
+#: T1 = 459 of 1,242 taxon calls (37.0%) and 53.9% of direct reads over the 14 simulated libraries (the share depends on
 #: the data and thresholds). Percentages live only in this constant (the explainer-page tests allow no other tier percentages).
-C6_T1_SHARE_PHRASE = "about a third of the taxa (35.3%; 50.5% of direct reads) across the twelve simulated libraries"
-#: W74: observed per-tier precision (counts only, no percentages). FINAL scoring, 12 libraries: 1 of 361 T1 taxa was a false
-#: positive (EAfrica Elephas maximus, a sister species of the true Loxodonta africana, all six assessable lines met), 0 of 190 T2,
-#: 3 of 467 T3 (NZ Emeus, NZ Emeus crassus, Patagonia Camelidae sp. PDM-2021). The nine libraries used for calibration
-#: (in-sample): 0 of 235 / 0 of 147 / 1 of 308; New Zealand and East Africa were not used for any tuning (out-of-sample): T1 1 of 88.
-#: (W91: the stacking-warning rule above species rank moved 117 true taxa from T3 to T2; T1 is unchanged.)
+C6_T1_SHARE_PHRASE = "37.0% of the taxa (53.9% of direct reads) across the fourteen simulated libraries"
+#: Observed per-tier precision (counts only, no percentages), as in the preprint: 14 simulated libraries; before the T1 guard
+#: 3 of 463 T1 taxa were false positives (EAfrica Elephas maximus, Australia Albizia odoratissima and Lasiorhinus krefftii);
+#: with the guard (v1.1.0 default) 0 of 459 (the guard also demoted 1 true T1 call, Yukon_varlen Carex gibba); with the guard
+#: T2 3 of 227 and T3 4 of 551. The guard thresholds were fitted post hoc on the same 14 libraries (in-sample).
 C6_TIER_PRECISION_PHRASE = (
-    "Across the twelve simulated libraries 1 of 361 tier-1 taxa was a false positive (a call to a sister species of the true one, "
-    "with every assessable evidence line met), 0 of 190 tier-2 taxa and 3 of 467 tier-3 taxa. The nine libraries used for "
-    "calibration gave 0 of 235, 0 of 147 and 1 of 308 (in-sample), and the two libraries not used for any tuning (New Zealand "
-    "and East Africa) gave 1 of 88 tier-1 taxa. A tier cannot catch a call to a near-identical sister species.")
+    "Across the fourteen simulated libraries, before the tier-1 guard 3 of 463 tier-1 taxa were false positives (calls to a close "
+    "relative of the true taxon, with every assessable evidence line met); with the guard (the default) 0 of 459 were, and the "
+    "guard also demoted 1 true tier-1 call. With the guard, 3 of 227 tier-2 taxa and 4 of 551 tier-3 taxa were false positives. "
+    "The guard was fitted after the fact on these same libraries (in-sample). A tier cannot catch a call to a near-identical "
+    "sister species.")
 #: the same phrases for files made with the c5 scheme (flagged = tier 0)
 TIER_SHORT_C5: Dict[int, str] = {
     1: "every assessable evidence line met",

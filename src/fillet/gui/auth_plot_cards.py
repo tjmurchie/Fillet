@@ -26,6 +26,7 @@ except ImportError:           # pragma: no cover - older qtpy keeps it in QtGui
     from qtpy.QtGui import QActionGroup
 
 from .. import auth_plots as ap
+from .tooltip_manager import hide_text as _hide_text
 
 CARD_W = 440
 CARD_H = 210
@@ -106,9 +107,10 @@ class CanvasTipOwner(QObject):
         if obj is self.canvas and ev.type() == QEvent.ToolTip:
             _kind, text = self.tip_at(ev.pos())
             if text:
-                QToolTip.showText(ev.globalPos(), text, self.canvas)
+                from .tooltip_manager import show_text as _show_text
+                _show_text(ev.globalPos(), text, self.canvas)
             else:
-                QToolTip.hideText()
+                _hide_text()
             return True                           # consumed: Qt does not also show a widget tooltip
         return False
 
@@ -120,7 +122,8 @@ def plot_help_text(spec: ap.CardSpec, cfg: ap.ViewConfig) -> str:
     if key == "posterior_reads":
         from ..posterior_zones import zones_text
         lines.append("Posterior probability (y) against the clade read count (x, log scale); dot size follows breadth. "
-                     "Dot colours and the dashed lines use the posterior bands: " + zones_text() + ".")
+                     "Dot colours and the dashed lines are the RELIC Posterior spoke's zones (0.80 = 0, 1.00 = 1), drawn at raw posteriors: "
+                     + zones_text() + ". The dotted line is the evidence tier's default 0.90 pass mark (a run that sets its own posterior threshold is not reflected here), a rule rather than a colour zone.")
     elif key == "damage_breadth":
         xm = ap.xmetric_for(cfg)
         lines += ["Terminal C→T damage (pooled over the first 5 aligned positions) against " + xm.short + ".",
@@ -128,6 +131,10 @@ def plot_help_text(spec: ap.CardSpec, cfg: ap.ViewConfig) -> str:
                   "Base-level breadth and evidence-based coverage differ: breadth is the fraction of bases hit "
                   "(small for a big genome at modest read counts, expectation 1 - e^-depth); the Coverage spoke asks "
                   "whether the reads are spread as random placement predicts and are not stacked.",
+                  "Dot colour is the zone of the taxon's RELIC Damage spoke, the same value and colour as its Damage wedge in the "
+                  "spider chart (grey = Damage spoke not judged or N/A, for example a library without damage). The dashed and "
+                  "dotted horizontal lines are RAW terminal C→T rates (2%, 5%, 10%), not zones, so a dot can sit above a raw line "
+                  "and still have a different zone colour.",
                   "Zones describe where a point falls; they are not a verdict that the DNA is ancient."]
     elif spec.group == "Profiles":
         lines.append("Every taxon of the file, one panel per kingdom.")
@@ -250,6 +257,11 @@ class AuthPlotCard(QFrame):
         if "x_metric" in uses:
             group("X axis (coverage measure)", "x_metric", tuple((k, x.label) for k, x in ap.XMETRICS.items()),
                   {k: x.tip for k, x in ap.XMETRICS.items()})
+        if "post_scale" in uses:
+            group("Posterior axis", "posterior_scale", ap.POSTERIOR_SCALES, {
+                "linear": "Posterior from 0.78 to 1.03 on a linear axis.",
+                "log_error": "1 - posterior on an inverted log axis: spreads out the 0.99-1.00 band where most taxa sit. "
+                             "Zone edges and the tier pass mark are converted; posterior 1.000 is drawn at error 1e-4."})
         if "density" in uses:
             group("Density layer", "density", ap.DENSITY)
         if "layout" in uses:
@@ -356,12 +368,13 @@ class AuthPlotCard(QFrame):
     def _on_motion(self, event) -> None:
         hit = self._hit(event)
         if hit is None:
-            QToolTip.hideText()
+            _hide_text()
             self._canvas.setCursor(QCursor(Qt.ArrowCursor))
             return
         self._canvas.setCursor(QCursor(Qt.PointingHandCursor if self.click_enabled else Qt.ArrowCursor))
-        QToolTip.showText(QCursor.pos(), hit[1] + ("\n(click to select this taxon)" if self.click_enabled else ""),
-                          self._canvas)
+        from .tooltip_manager import show_text as _show_text
+        _show_text(QCursor.pos(), hit[1] + ("\n(click to select this taxon)" if self.click_enabled else ""),
+                   self._canvas)
 
     def _on_press(self, event) -> None:
         if getattr(event, "button", 1) != 1 or not self.click_enabled:

@@ -13,7 +13,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 from qtpy.QtCore import QEvent, QPointF, QRectF, QSize, Qt, QTimer, Signal
 from qtpy.QtGui import QColor, QFont, QFontMetrics, QImage, QPainter, QPen, QTextCursor
 from qtpy.QtWidgets import (
-    QComboBox, QHBoxLayout, QLabel, QSizePolicy, QSlider, QTextEdit, QToolTip, QVBoxLayout, QWidget,
+    QComboBox, QFrame, QHBoxLayout, QLabel, QScrollArea, QSizePolicy, QSlider, QTextEdit, QToolTip, QVBoxLayout, QWidget,
 )
 
 from .explainer_widgets import ExplainerButton
@@ -249,6 +249,29 @@ class _SizeCanvas(QWidget):
                        Qt.AlignVCenter | Qt.AlignLeft, f"{reads:,} reads")
             y += h
         p.end()
+
+
+class FitScrollArea(QScrollArea):
+    """A scroll area that asks for its content's full height (so the default layout is unchanged) but can be shrunk by
+    a splitter, showing its own vertical scroll bar when the content no longer fits."""
+
+    def __init__(self, content: QWidget, parent=None):
+        super().__init__(parent)
+        self.setWidget(content)
+        self.setWidgetResizable(True)
+        self.setFrameShape(QFrame.NoFrame)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        self.setMinimumHeight(48)
+        self.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Preferred)
+
+    def sizeHint(self) -> QSize:
+        w = self.widget()
+        h = w.sizeHint().height() if w is not None else 0
+        return QSize(super().sizeHint().width(), h + 2 * self.frameWidth())
+
+    def minimumSizeHint(self) -> QSize:
+        return QSize(60, 48)
 
 
 class NodeSizeLegend(QWidget):

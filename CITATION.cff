@@ -2,13 +2,13 @@ cff-version: 1.2.0
 message: "If you use Fillet, please cite it using the metadata below. If you use the Fillet KrakenUniq NT database, please also cite the reference in references below."
 type: software
 title: Fillet
-version: 1.1.0
-date-released: "2026-12-01"
+version: 1.1.1
+date-released: "2026-12-07"
 authors:
   - given-names: Tyler
     family-names: Murchie
     email: tyler.murchie@hakai.org
-repository-code: "https://github.com/tjmurchie/fillet"
+repository-code: "https://github.com/tjmurchie/Fillet"
 license: AGPL-3.0-or-later
 keywords:
   - ancient DNA

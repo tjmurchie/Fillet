@@ -6,7 +6,10 @@ Resolution order (first one that exists wins):
 2. environment variable ``FILLET_NT_BLASTDB``,
 3. the database recorded in the ``.fillet`` file itself (``pipeline_params``: ``blast_db_dir`` /
    ``blast_db`` / ``nt_blast_db`` ... any ``stage=classify`` key with blast + db in its name),
-4. the standard location :data:`DEFAULT_NT_DB`.
+
+There is no built-in default location: when none of these resolves, :func:`detect_blast_db` returns
+``DbChoice(None, "none")`` and callers show :data:`NO_DB_MESSAGE` (reference letters / strands are then simply
+unavailable; nothing crashes).
 
 A "BLAST database prefix" is the path without the volume/extension suffix (``.../2026-07-20/nt``).  A directory
 is accepted and mapped to ``<dir>/nt`` (or the single ``*.nin``/``*.nal`` prefix found in it).  Existence is
@@ -22,15 +25,17 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
 
-DEFAULT_NT_DB = "/path/to/data/Working/databases/ncbi-nt-aDNA/blastdb/2026-07-20/nt"
 ENV_VAR = "FILLET_NT_BLASTDB"
 SETTINGS_KEY = "alignment/blastdb"
+NO_DB_MESSAGE = ("No NT BLAST database is configured. Set the FILLET_NT_BLASTDB environment variable to the "
+                 "database prefix (e.g. /path/to/blastdb/nt) or choose it via 'Reference database...' in the "
+                 "alignment window.")
 
 
 @dataclass(frozen=True)
 class DbChoice:
     path: Optional[str]          # BLAST db prefix, or None
-    source: str                  # 'settings' | 'env' | 'file' | 'default' | 'none'
+    source: str                  # 'settings' | 'env' | 'file' | 'none'
 
 
 def db_prefix_exists(prefix: str) -> bool:
@@ -115,6 +120,4 @@ def detect_blast_db(fillet_path: Optional[str | Path] = None, explicit: Optional
         got = db_from_fillet_file(fillet_path or "", con, lock)
         if got:
             return DbChoice(got, "file")
-    if db_prefix_exists(DEFAULT_NT_DB):
-        return DbChoice(DEFAULT_NT_DB, "default")
     return DbChoice(None, "none")

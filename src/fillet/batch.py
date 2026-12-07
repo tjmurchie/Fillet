@@ -499,6 +499,8 @@ def _build_shared_db(
     organelle_cap_override: Optional[int] = None,
     organelle_diversity_n_override: Optional[int] = None,
     barcode_per_locus_cap_override: Optional[int] = None,
+    refking_locus_fix: bool = False,
+    refking_locus_cap: Optional[int] = None,
     substage_cb=None,  # optional callable(label: str) to update TUI footer substage
 ) -> Dict[str, Any]:
     """Expand taxids from all samples, run kingdom-aware tiered extraction once, build shared lastdb.
@@ -570,6 +572,14 @@ def _build_shared_db(
         "anchor_pull_max_per_seed": anchor_pull_max_per_seed if anchor_pull else None,
         "anchor_pull_max_descendants": anchor_pull_max_descendants if anchor_pull else None,
     }
+    if refking_locus_fix:
+        # Only added when on, so the marker (and resume behaviour) of every
+        # default build is byte-identical to v1.1.0.
+        from .builddb import REFKING_LOCUS_CAP_DEFAULT as _RLC_DEFAULT
+        _extraction_metadata["refking_locus_fix"] = True
+        _extraction_metadata["refking_locus_cap"] = (
+            refking_locus_cap if refking_locus_cap is not None else _RLC_DEFAULT
+        )
     _reuse_extraction = (
         not _lastdb_already_built
         and skip_build_if_exists
@@ -577,6 +587,8 @@ def _build_shared_db(
     )
 
     n_expanded = n_nt_seqs = n_custom_seqs = 0
+    _locus_report = None  # LocusCompletenessReport, set only when --refking-locus-fix is on
+    _locus_report_paths: Dict[str, Any] = {}
     try:
         if _lastdb_already_built:
             if verbose:
@@ -785,6 +797,7 @@ def _build_shared_db(
                     organelle_cap_override is not None
                     or organelle_diversity_n_override is not None
                     or barcode_per_locus_cap_override is not None
+                    or refking_locus_fix
                 ):
                     _base_for_override = _REF_MODES.get(ref_mode, _REF_MODES["full"]) if ref_mode else _REF_MODES["full"]
                     _ref_mode_override = dataclasses.replace(
@@ -793,6 +806,22 @@ def _build_shared_db(
                         organelle_diversity_n_override=organelle_diversity_n_override,
                         barcode_per_locus_cap_override=barcode_per_locus_cap_override,
                     )
+                    if refking_locus_fix:
+                        # RefKing locus fix (opt-in; see RefModeConfig.refking_locus_fix).
+                        from .builddb import REFKING_LOCUS_CAP_DEFAULT
+                        _ref_mode_override = dataclasses.replace(
+                            _ref_mode_override,
+                            refking_locus_fix=True,
+                            refking_locus_cap=(
+                                refking_locus_cap if refking_locus_cap is not None
+                                else REFKING_LOCUS_CAP_DEFAULT
+                            ),
+                        )
+                # Per-locus completeness report (only when the locus fix is on).
+                _locus_report = None
+                if refking_locus_fix:
+                    from .builddb import LocusCompletenessReport
+                    _locus_report = LocusCompletenessReport(_ref_mode_override.refking_locus_cap)
 
                 if verbose:
                     print("     Extracting tier-sorted references (this is the slow step) ...", flush=True)
@@ -818,6 +847,7 @@ def _build_shared_db(
                     index_path=_nt_index_path,
                     taxon_kingdoms=taxon_kingdoms,
                     subtype_out=_subtype_map,
+                    locus_report=_locus_report,
                 )
 
                 # Kingdom-aware tiering already excludes eukaryote nuclear chromosomes
@@ -848,6 +878,9 @@ def _build_shared_db(
                         # accession subset than the discarded first attempt -- reset
                         # the subtype map rather than accumulating stale entries.
                         _subtype_map.clear()
+                        if _locus_report is not None:
+                            # Fresh report: the discarded first pass must not leak in.
+                            _locus_report = LocusCompletenessReport(_locus_report.locus_cap)
                         n_nt_seqs, _dark_taxids = extract_sequences_tier_sorted(
                             taxids=expanded,
                             blast_db_dir=str(blast_db_dir),
@@ -859,6 +892,7 @@ def _build_shared_db(
                             index_path=_nt_index_path,
                             taxon_kingdoms=taxon_kingdoms,
                             subtype_out=_subtype_map,
+                            locus_report=_locus_report,
                         )
                         _effective_cap = auto_cap
 
@@ -968,6 +1002,24 @@ def _build_shared_db(
                         flush=True,
                     )
                 n_nt_seqs = _curate_stats["n_out"]
+
+            if _locus_report is not None:
+                # RefKing locus fix: persist the per-locus completeness report
+                # (loci requested, records kept/dropped per locus, loci with zero
+                # records) next to the LAST DB as a build manifest + TSV.
+                from .builddb import write_locus_completeness_report
+                _locus_report_paths = write_locus_completeness_report(
+                    _locus_report, shared_db_prefix, n_sequences=n_nt_seqs + n_custom_seqs,
+                )
+                if verbose:
+                    _lr = _locus_report.to_dict()
+                    print(
+                        f"     Locus completeness: {len(_lr['loci_requested'])} plastid loci requested, "
+                        f"{len(_lr['loci_with_zero_records'])} with zero records, "
+                        f"{len(_lr['loci_with_zero_kept'])} with candidates but none kept "
+                        f"-> {_locus_report_paths['json'].name}",
+                        flush=True,
+                    )
 
             _write_step_marker(
                 fasta_path, _extraction_metadata,
@@ -1205,6 +1257,10 @@ def _build_shared_db(
         "taxids_expanded": n_expanded if not _lastdb_already_built else None,
         "n_sequences": (n_nt_seqs + n_custom_seqs) if not _lastdb_already_built else None,
         "shared_db_prefix": str(shared_db_prefix),
+        **(
+            {"locus_completeness_report": str(_locus_report_paths["json"])}
+            if _locus_report_paths else {}
+        ),
     }
 
 
@@ -1407,6 +1463,8 @@ def run_pipeline(
     organelle_cap_override: Optional[int] = None,
     organelle_diversity_n_override: Optional[int] = None,
     barcode_per_locus_cap_override: Optional[int] = None,
+    refking_locus_fix: bool = False,
+    refking_locus_cap: Optional[int] = None,
     mode: str = "auto",
     em_iterations: int = 1,
     dirichlet_alpha: float = 0.0,
@@ -2138,6 +2196,8 @@ def run_pipeline(
             organelle_cap_override=organelle_cap_override,
             organelle_diversity_n_override=organelle_diversity_n_override,
             barcode_per_locus_cap_override=barcode_per_locus_cap_override,
+            refking_locus_fix=refking_locus_fix,
+            refking_locus_cap=refking_locus_cap,
             substage_cb=functools.partial(_bench_substage_cb, display, tracker),
         )
 
@@ -2916,6 +2976,8 @@ def run_batch_pipeline(
     organelle_cap_override: Optional[int] = None,
     organelle_diversity_n_override: Optional[int] = None,
     barcode_per_locus_cap_override: Optional[int] = None,
+    refking_locus_fix: bool = False,
+    refking_locus_cap: Optional[int] = None,
     mode: str = "auto",
     em_iterations: int = 1,
     dirichlet_alpha: float = 0.0,
@@ -3046,6 +3108,8 @@ def run_batch_pipeline(
         organelle_cap_override=organelle_cap_override,
         organelle_diversity_n_override=organelle_diversity_n_override,
         barcode_per_locus_cap_override=barcode_per_locus_cap_override,
+        refking_locus_fix=refking_locus_fix,
+        refking_locus_cap=refking_locus_cap,
         mode=mode,
         em_iterations=em_iterations,
         dirichlet_alpha=dirichlet_alpha,

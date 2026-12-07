@@ -175,7 +175,7 @@ def test_toml_only_live_count_is_consistent(tool, records):
     joined_live = sum(1 for r in records if r["cli"] and r["config"] and r["config"]["live"])
     only_live = sum(1 for r in records if r["cli"] is None and r["config"] and r["config"]["live"])
     assert joined_live + only_live == live_total
-    assert only_live == 134        # 128 + the two [runtime] keys of follow-up 1 + the four T1-guard keys (W210)
+    assert only_live == 135        # 128 + the two [runtime] keys of follow-up 1 + the four T1-guard keys (W210) + export.gui_cache (1.1.1)
 
 
 def test_sheet_columns(tool, records):
@@ -386,7 +386,7 @@ def _raw_pair():
 
 
 def test_merged_catalogue_loads_all_records(merged, records):
-    assert len(merged) == len(records) == 431      # 419 + 4 follow-up-1 + 4 T1-guard keys + --no-t1-guard + gbif-basis, site.gbif-basis, plausibility-region
+    assert len(merged) == len(records) == 434      # +export.gui_cache (1.1.1); 419 + 4 follow-up-1 + 4 T1-guard keys + --no-t1-guard + gbif-basis, site.gbif-basis, plausibility-region + refking-locus-fix, refking-locus-cap
     assert merged.get("ref-mode").level == "key"
     assert merged.find("ref-mode") is merged.get("ref-mode")
     assert merged.get("min-bitscore").emit == "cli" and merged.get("min-bitscore").is_quick_lca

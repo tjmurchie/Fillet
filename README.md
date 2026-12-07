@@ -10,7 +10,7 @@
 
 [![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL--3.0-blue.svg)](LICENSE)
 [![Python ≥3.10](https://img.shields.io/badge/python-%E2%89%A53.10-blue)](https://www.python.org)
-[![Version](https://img.shields.io/badge/version-1.1.0-orange)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-1.1.1-orange)](CHANGELOG.md)
 
 Fillet is part of the [TackleBox](https://github.com/tjmurchie/TackleBox) suite of targeted
 ancient DNA research tools developed at the [Hakai Institute](https://www.hakai.org/).
@@ -103,13 +103,21 @@ build) is the [Resources table](docs/INSTALLATION.md#resources).
 ```bash
 git clone https://github.com/tjmurchie/Fillet.git
 cd Fillet
-conda env create -f environment.yml      # LAST, BLAST+, fastp, KrakenUniq, samtools
+conda config --set channel_priority strict   # one time; environment.yml uses only conda-forge + bioconda
+conda env create -f environment.yml      # LAST, BLAST+, fastp, KrakenUniq, Jellyfish, samtools
 conda activate fillet
 pip install -e ".[gui]"                  # Qt GUI + core (use pip install -e . for the pipeline only)
-fillet --version
+fillet --version                         # Fillet 1.1.1
 ```
 
-Requires Python 3.10 or newer. Full details, including the GUI on servers, are in [docs/INSTALLATION.md](docs/INSTALLATION.md).
+Requires Python 3.10 or newer (the environment installs 3.11) and a conda-style installer such as
+[Miniforge](https://github.com/conda-forge/miniforge) or micromamba. Do not use Anaconda's `defaults` channel. Full details,
+the list of programs and which are optional, and the GUI fix for RHEL/Rocky 9 are in [docs/INSTALLATION.md](docs/INSTALLATION.md).
+
+**New in 1.1.1:** the viewer cache is now built by default at export (`[export] gui_cache`, display only; classification is
+unchanged), the viewer offers to build it for older files, bottom panels follow a node-click loading policy, the Coverage tab
+is redesigned, and an opt-in RefKing locus fix is available (`--refking-locus-fix`, off by default). See
+[CHANGELOG.md](CHANGELOG.md).
 
 ## Your first ten minutes
 
@@ -287,7 +295,7 @@ Every option, with its default and the reason for it, is in [docs/OPTIONS_REFERE
 
 If you use Fillet, please cite the software while the paper is in preparation:
 
-> Murchie TJ et al. Fillet v1.1.0. https://github.com/tjmurchie/Fillet
+> Murchie TJ et al. Fillet v1.1.1. https://github.com/tjmurchie/Fillet
 
 ## License
 

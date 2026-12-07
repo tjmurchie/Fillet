@@ -88,7 +88,7 @@ def test_outline_constants_are_shared_between_tree_and_legend():
 def test_threshold_labels_with_a_less_than_sign_are_shown_in_full():
     panel = ColorLegendPanel()
     panel.set_color_mode("posterior")
-    assert "Mean posterior < 0.50" in panel._text.toPlainText()
+    assert "Mean posterior ≤ 0.84 (red)" in panel._text.toPlainText()
     from fillet.gui import tree_graphics as tg
     tg.set_spoke_context(None)
     panel.set_color_mode("damage")

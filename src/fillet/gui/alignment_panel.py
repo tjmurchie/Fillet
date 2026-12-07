@@ -969,7 +969,7 @@ def _read_color(posterior: float, damage: float, status: str) -> QColor:
     # fixed in tree_graphics.py/main_window.py).
     if "conflicted" in status or "incongruent" in status or "chimeric" in status:
         return QColor("#f0883e")  # C_ORANGE
-    from ..posterior_zones import HIGH_MIN, LOW_MIN   # W57: the one posterior scheme (was literal 0.9 / 0.5)
+    from ..posterior_zones import READ_HIGH_MIN as HIGH_MIN, READ_LOW_MIN as LOW_MIN   # per-READ posterior cut-offs (not the taxon spoke scale)
     if posterior >= HIGH_MIN and damage >= 0.1:
         return C_GREEN
     if posterior >= HIGH_MIN:

@@ -7,7 +7,9 @@ Public API:
     CommunityScope     — dataclass describing which taxa to include
     SampleGroupRegistry — manages sample groupings from metadata
     build_kingdom_map  — walk tree and record each taxon's kingdom lineage
-    build_scoped_matrix — filter and aggregate tree nodes into a count matrix
+    build_scoped_matrix — DIRECT-read count matrix of the in-scope taxa (disjoint partition of the reads)
+    build_scoped_matrix_ex — same, plus the explicit out-of-scope tally (ScopedMatrix)
+    find_blank_samples — negative-control / blank sample detection (shared with Analysis mode)
     compute_distance   — distance matrix from a count matrix
     alpha_diversity    — vector of per-sample diversity values
     rarefaction_curve  — per-sample rarefaction for one alpha metric
@@ -22,11 +24,16 @@ Public API:
 """
 from __future__ import annotations
 
+import collections
 import dataclasses
+import hashlib
 import math
 from typing import Dict, List, Optional, Tuple, Any
 
 import numpy as np
+
+from .. import user_tier as _user_tier
+from .evidence_filter import clean_basis, clean_max_tier, clean_min_reads, node_passes_evidence
 
 # ── Rank sets for filtering ────────────────────────────────────────────────────
 
@@ -43,24 +50,51 @@ _RANK_SETS: Dict[str, set] = {
 }
 
 # ── Kingdom filter catalogue ───────────────────────────────────────────────────
-
-# Each entry: label → (field, values_or_none)
-#   field = "superkingdom" | "kingdom" | None (no filter)
-#   values = string | list[string] | None
-_KINGDOM_FILTER_DEFS: Dict[str, Tuple[Optional[str], Optional[Any]]] = {
-    "All organisms":        (None,            None),
-    "Bacteria":             ("superkingdom",  "Bacteria"),
-    "Archaea":              ("superkingdom",  "Archaea"),
-    "Prokaryotes":          ("superkingdom",  ["Bacteria", "Archaea"]),
-    "Eukaryotes":           ("superkingdom",  "Eukaryota"),
-    "Animals (Metazoa)":    ("kingdom",       ["Metazoa", "Animalia"]),
-    "Vertebrates":          ("phylum_parent", ["Chordata"]),
-    "Plants (Viridiplantae)": ("kingdom",     ["Viridiplantae"]),
-    "Fungi":                ("kingdom",       ["Fungi"]),
-    "Protists":             ("kingdom",       ["Protozoa", "Chromista"]),
-    "Viruses":              ("superkingdom",  ["Viruses", "Riboviria"]),
+#
+# Every taxon carries a set of clade tags (see build_kingdom_map): "Bacteria", "Archaea", "Eukaryota", "Viruses",
+# "Metazoa", "Viridiplantae", "Fungi", "Vertebrata", "Chordata", "Tunicata", "Cephalochordata".  The tags come from the
+# node's taxid (authoritative) or, for the top-level clade ranks only, its name, and are inherited by every descendant.
+# This does not depend on the RANK NAME NCBI uses (the 2026-06-11 dump ranks Bacteria / Archaea / Eukaryota "domain",
+# Viruses "acellular root" and Vertebrata "clade"; older dumps said "superkingdom").
+#
+# Each entry: label -> (tags_any, tags_none).  A taxon passes when it carries ANY tag of tags_any (or tags_any is
+# None) and NONE of tags_none.
+_KINGDOM_FILTER_DEFS: Dict[str, Tuple[Optional[Tuple[str, ...]], Tuple[str, ...]]] = {
+    "All organisms":          (None, ()),
+    "Bacteria":               (("Bacteria",), ()),
+    "Archaea":                (("Archaea",), ()),
+    "Prokaryotes":            (("Bacteria", "Archaea"), ()),
+    "Eukaryotes":             (("Eukaryota",), ()),
+    "Animals (Metazoa)":      (("Metazoa",), ()),
+    "Vertebrates":            (("Vertebrata",), ()),
+    "Plants (Viridiplantae)": (("Viridiplantae",), ()),
+    "Fungi":                  (("Fungi",), ()),
+    # Protists = Eukaryota that are not animals, plants or fungi (NCBI has no Protozoa / Chromista kingdoms).
+    "Protists":               (("Eukaryota",), ("Metazoa", "Viridiplantae", "Fungi")),
+    "Viruses":                (("Viruses",), ()),
 }
 KINGDOM_FILTER_LABELS = list(_KINGDOM_FILTER_DEFS.keys())
+
+# taxid -> clade tag (authoritative)
+_CLADE_TAXIDS: Dict[str, str] = {
+    "2": "Bacteria", "2157": "Archaea", "2759": "Eukaryota", "10239": "Viruses",
+    "33208": "Metazoa", "33090": "Viridiplantae", "4751": "Fungi",
+    "7742": "Vertebrata", "89593": "Vertebrata",     # Vertebrata, Craniata
+    "7711": "Chordata", "7712": "Tunicata", "7735": "Cephalochordata",
+}
+# name -> clade tag, used only when the taxid is not in the table and the rank is a top-level clade rank
+_CLADE_NAMES: Dict[str, str] = {
+    "bacteria": "Bacteria", "archaea": "Archaea", "eukaryota": "Eukaryota", "viruses": "Viruses",
+    "riboviria": "Viruses", "duplodnaviria": "Viruses", "monodnaviria": "Viruses", "varidnaviria": "Viruses",
+    "ribozyviria": "Viruses", "adnaviria": "Viruses",
+    "metazoa": "Metazoa", "animalia": "Metazoa", "viridiplantae": "Viridiplantae", "fungi": "Fungi",
+    "vertebrata": "Vertebrata", "craniata": "Vertebrata", "chordata": "Chordata", "tunicata": "Tunicata",
+    "urochordata": "Tunicata", "cephalochordata": "Cephalochordata",
+}
+_CLADE_NAME_RANKS = {"superkingdom", "domain", "kingdom", "realm", "acellular root", "clade", "phylum", "subphylum",
+                     "no rank", "", "subkingdom", "superphylum", "infrakingdom"}
+# ranks that open the top level of the tree of life (the old code only knew "superkingdom")
+_TOP_LEVEL_RANKS = {"superkingdom", "domain", "acellular root", "realm"}
 
 # ── Authentication filter catalogue ───────────────────────────────────────────
 
@@ -130,18 +164,31 @@ class CommunityScope:
     auth_filter:
         One of the values in AUTH_FILTER_LABELS. Default "Supported (Tier 1–3)".
     min_reads:
-        Minimum direct reads (hard_reads) a taxon must have to be included.
-        This is a CUMULATIVE total across every loaded sample (hard_reads is
-        cumulative_hard_reads, already rolled up cross-sample), NOT a
-        per-sample minimum -- a taxon with 1 read in each of 5 samples
-        passes a min_reads=5 filter. Default 1.
+        Minimum reads a taxon must have, summed over the samples that are
+        analysed (the ticked, non-blank samples) -- NOT per sample. The basis
+        is ``min_reads_basis``: "direct" (default) counts the reads assigned
+        to the taxon itself, "cumulative" the taxon plus everything below it.
+        Default 1.
     sedadna_mode:
         When True, changes default distance metric to Horn-Morisita.
     leaf_priority:
-        When True (default), suppress parent-rank taxa that have child taxa
-        present (avoids double-counting genus when species are reported).
+        Kept for backward compatibility; ignored. The matrix is always built
+        from direct reads, which are a disjoint partition of the classified
+        reads, so no read can be counted twice whatever ranks sit between an
+        included parent and an included child.
     name:
         Optional preset name for display.
+    max_tier:
+        Weakest evidence tier admitted (1..6). ``None`` derives it from
+        ``auth_filter`` ("Supported" = 3, "High confidence" = 2, "Strictest"
+        = 1, everything else 6). T6 (flagged, user-marked or tier 0 of old
+        files) is NEVER admitted, whatever else is chosen.
+    min_reads_basis:
+        "direct" (default) or "cumulative" (see min_reads).
+    assign_to_ancestor:
+        False (default): the direct reads of a node that is out of scope are
+        tallied as out-of-scope reads. True: they are rolled up to the nearest
+        INCLUDED ancestor. Reads of T6 / user-T6 taxa are never rolled up.
     """
     kingdom_filter: str = "All organisms"
     rank_filter: str = "genus_below"
@@ -150,10 +197,44 @@ class CommunityScope:
     sedadna_mode: bool = True
     leaf_priority: bool = True
     name: str = ""
+    max_tier: Optional[int] = None
+    min_reads_basis: str = "direct"
+    assign_to_ancestor: bool = False
 
     @property
     def default_distance_metric(self) -> str:
         return SEDADNA_DEFAULT_METRIC if self.sedadna_mode else "Bray-Curtis"
+
+    @property
+    def effective_max_tier(self) -> int:
+        """Weakest tier admitted (explicit ``max_tier`` or the one implied by ``auth_filter``)."""
+        if self.max_tier is not None:
+            return clean_max_tier(self.max_tier)
+        return _AUTH_MAX_TIER.get(self.auth_filter, 6)
+
+
+#: auth_filter label -> weakest tier admitted
+_AUTH_MAX_TIER: Dict[str, int] = {
+    "Supported (Tier 1–3)": 3,
+    "High confidence (Tier 1–2)": 2,
+    "Strictest (Tier 1 only)": 1,
+}
+
+
+def combine_with_evidence_filter(scope: "CommunityScope", evidence_state: Optional[tuple]) -> "CommunityScope":
+    """Scope that also obeys the toolbar's evidence filter ``(max_tier, min_reads, basis)`` (None = no toolbar filter).
+
+    The stricter (smaller) tier limit of the two applies; when the toolbar sets a minimum read count it replaces the
+    panel's own (and brings its direct / cumulative basis)."""
+    if not evidence_state:
+        return scope
+    mt, mr, bs = evidence_state
+    out = dataclasses.replace(scope)
+    out.max_tier = min(scope.effective_max_tier, clean_max_tier(mt))
+    if clean_min_reads(mr) > 0:
+        out.min_reads = clean_min_reads(mr)
+        out.min_reads_basis = clean_basis(bs)
+    return out
 
 
 # Preset scope configurations
@@ -363,34 +444,44 @@ class SampleGroupRegistry:
 # Kingdom lineage mapping
 # ─────────────────────────────────────────────────────────────────────────────
 
-def build_kingdom_map(tree_data: Optional[dict]) -> Dict[str, Dict[str, str]]:
+def build_kingdom_map(tree_data: Optional[dict]) -> Dict[str, Dict[str, Any]]:
     """Walk the full tree (with internal nodes) and return a dict
-    taxid → {superkingdom, kingdom, phylum} for each node.
+    taxid -> {superkingdom, kingdom, phylum, clades} for each node.
 
-    Unknown levels are stored as empty strings.
+    ``superkingdom`` is the name of the top-level clade (rank superkingdom, domain, realm or acellular root: the
+    2026-06-11 NCBI dump says "domain" for Bacteria / Archaea / Eukaryota and "acellular root" for Viruses); ``kingdom``
+    and ``phylum`` are the nearest kingdom / phylum ancestors; ``clades`` is the frozenset of clade tags the taxon sits
+    in (see ``_KINGDOM_FILTER_DEFS``), inherited by every descendant. Unknown levels are empty strings.
     """
-    result: Dict[str, Dict[str, str]] = {}
+    result: Dict[str, Dict[str, Any]] = {}
     if tree_data is None:
         return result
-
-    def _walk(node: dict, sk: str, k: str, ph: str) -> None:
+    empty: frozenset = frozenset()
+    stack = [(tree_data, "", "", "", empty)]
+    while stack:
+        node, sk, k, ph, clades = stack.pop()
         rank = (node.get("rank") or "").lower()
         name = node.get("name") or ""
         taxid = str(node.get("taxid", ""))
-        if rank == "superkingdom":
-            sk = name
-            k = ""
-            ph = ""
+        if rank in _TOP_LEVEL_RANKS:
+            # a realm below an acellular root (Riboviria below Viruses) must not replace the top-level name
+            if not (rank == "realm" and sk):
+                sk = name
+                k = ""
+                ph = ""
         elif rank == "kingdom":
             k = name
             ph = ""
         elif rank == "phylum":
             ph = name
-        result[taxid] = {"superkingdom": sk, "kingdom": k, "phylum": ph}
+        tag = _CLADE_TAXIDS.get(taxid)
+        if tag is None and rank in _CLADE_NAME_RANKS:
+            tag = _CLADE_NAMES.get(name.strip().lower())
+        if tag is not None and tag not in clades:
+            clades = clades | {tag}
+        result[taxid] = {"superkingdom": sk, "kingdom": k, "phylum": ph, "clades": clades}
         for child in node.get("children") or []:
-            _walk(child, sk, k, ph)
-
-    _walk(tree_data, "", "", "")
+            stack.append((child, sk, k, ph, clades))
     return result
 
 
@@ -399,11 +490,14 @@ def build_kingdom_map(tree_data: Optional[dict]) -> Dict[str, Dict[str, str]]:
 # ─────────────────────────────────────────────────────────────────────────────
 
 def _node_auth_tier(node: dict) -> Optional[int]:
-    t = (node.get("metrics") or {}).get("authenticity_tier")
-    try:
-        return int(t)
-    except (TypeError, ValueError):
-        return None
+    """EFFECTIVE tier of a node (the user's T6 marks, applied to the in-memory tree by user_tier, are already in it)."""
+    t = _user_tier.effective_tier(node.get("metrics"))
+    return None if t is None else int(t)
+
+
+def _is_t6(tier: Optional[int]) -> bool:
+    """T6 = flagged / blank-associated / user-marked; tier 0 in files made by older versions means the same."""
+    return tier is not None and int(tier) in (0, 6)
 
 
 def _node_composite(node: dict) -> float:
@@ -443,21 +537,18 @@ def _node_eco_support(node: dict) -> bool:
     return bool(v)
 
 
-def _passes_auth(node: dict, auth_filter: str) -> bool:
-    if auth_filter == "All assigned":
-        return True
+def _passes_auth(node: dict, auth_filter: str, max_tier: Optional[int] = None) -> bool:
+    """Evidence rule of one taxon for an ``auth_filter`` label (and, optionally, an explicit weakest tier).
+
+    T6 (flagged, user-marked, or tier 0 of older files) NEVER passes, whichever label is chosen: Composite, Damage and
+    Plausible are extra conditions on top of the tier rule, not ways around it. Tier rules use the effective tier and the
+    evidence filter's semantics (a taxon with no tier at all is not hidden by the tier limit)."""
     tier = _node_auth_tier(node)
-    # Flagged (tier 6 under scheme c6, tier 0 in older files) is assigned specifically to flagged contaminants /
-    # high-blank-fraction taxa (relic_lca.py) -- it is NOT "better than tier
-    # 1" numerically-lower-is-better sense the other tiers use, so every
-    # named filter below except "All assigned" must explicitly exclude it,
-    # not just check `tier <= N` (0 <= 3 and 0 <= 2 both evaluate True).
-    if auth_filter == "Supported (Tier 1–3)":
-        return tier is not None and 1 <= tier <= 3
-    if auth_filter == "High confidence (Tier 1–2)":
-        return tier is not None and 1 <= tier <= 2
-    if auth_filter == "Strictest (Tier 1 only)":
-        return tier is not None and tier == 1
+    if _is_t6(tier):
+        return False
+    mt = max_tier if max_tier is not None else _AUTH_MAX_TIER.get(auth_filter, 6)
+    if not node_passes_evidence(tier, 0, 0, max_tier=mt, min_reads=0):
+        return False
     if auth_filter == "Composite ≥ 0.4":
         return _node_composite(node) >= 0.4
     if auth_filter == "Composite ≥ 0.6":
@@ -470,20 +561,26 @@ def _passes_auth(node: dict, auth_filter: str) -> bool:
 
 
 def _passes_kingdom(taxid: str, kingdom_filter: str,
-                    kmap: Dict[str, Dict[str, str]]) -> bool:
+                    kmap: Dict[str, Dict[str, Any]]) -> bool:
     if kingdom_filter == "All organisms":
         return True
     fdef = _KINGDOM_FILTER_DEFS.get(kingdom_filter)
     if fdef is None:
         return True
-    field, values = fdef
-    if field is None:
+    any_of, none_of = fdef
+    if any_of is None:
         return True
-    info = kmap.get(taxid) or {}
-    node_val = info.get(field, "")
-    if isinstance(values, list):
-        return node_val in values
-    return node_val == values
+    clades = (kmap.get(taxid) or {}).get("clades") or frozenset()
+    if not any(t in clades for t in any_of):
+        # pruned trees may lack the Vertebrata clade node: chordates that are not tunicates / lancelets count
+        if kingdom_filter == "Vertebrates":
+            return ("Chordata" in clades and "Tunicata" not in clades and "Cephalochordata" not in clades)
+        return False
+    if any(t in clades for t in none_of):
+        return False
+    if kingdom_filter == "Protists" and taxid == "2759":
+        return False          # the Eukaryota node itself is not a protist
+    return True
 
 
 def _passes_rank(node: dict, rank_filter: str) -> bool:
@@ -500,13 +597,194 @@ def _walk_tree_all(node: dict, out: list) -> None:
         _walk_tree_all(child, out)
 
 
+def find_blank_samples(nodes: List[dict], samples: List[str]) -> set:
+    """Samples flagged as negative controls / blanks (``is_negative_control`` on any taxon's per-sample metrics).
+
+    Shared by Analysis mode (``AnalysisPanel._find_blank_samples``) and Community mode, so both agree on what a blank is."""
+    want = set(samples)
+    found: set = set()
+    for n in nodes:
+        by_s = (n.get("metrics") or {}).get("by_sample") or {}
+        for sid, sm in by_s.items():
+            if sid in want and sid not in found and (sm or {}).get("is_negative_control"):
+                found.add(sid)
+        if len(found) == len(want):
+            break
+    return found
+
+
+@dataclasses.dataclass
+class ScopedMatrix:
+    """Result of :func:`build_scoped_matrix_ex`.
+
+    ``matrix`` rows are taxa, columns ``samples``; every cell is a count of DIRECT reads. For every sample the invariant is
+    ``matrix[:, j].sum() + out_of_scope[j] == total_direct[j]`` (equality: nothing is counted twice or lost).
+    ``flagged`` (reads of T6 / user-T6 taxa) and ``rolled`` (reads moved to an included ancestor) are parts of
+    ``out_of_scope`` and of ``matrix`` respectively, reported for the status line."""
+    labels: List[str]
+    matrix: np.ndarray
+    nodes: List[dict]
+    samples: List[str]
+    out_of_scope: np.ndarray
+    flagged: np.ndarray
+    rolled: np.ndarray
+    total_direct: np.ndarray
+
+    def in_scope_reads(self) -> int:
+        return int(self.matrix.sum())
+
+    def out_of_scope_reads(self) -> int:
+        return int(self.out_of_scope.sum())
+
+    def total_reads(self) -> int:
+        return int(self.total_direct.sum())
+
+
+def _direct_vector(node: dict, samples: List[str]) -> np.ndarray:
+    """Per-sample DIRECT read counts of a node (reads assigned to the taxon itself).
+
+    Files without ``direct_hard_reads`` fall back to cumulative minus the children's cumulative reads."""
+    by_s = (node.get("metrics") or {}).get("by_sample") or {}
+    out = np.zeros(len(samples), dtype=np.int64)
+    kids = [c for c in (node.get("children") or []) if c.get("rank") != "virtual" and not c.get("is_virtual_node")]
+    for j, sid in enumerate(samples):
+        e = by_s.get(sid) or {}
+        v = e.get("direct_hard_reads")
+        try:
+            out[j] = int(v)
+            continue
+        except (TypeError, ValueError):
+            pass
+        try:
+            cum = int(e.get("hard_reads"))
+        except (TypeError, ValueError):
+            continue
+        sub = 0
+        for c in kids:
+            ce_ = ((c.get("metrics") or {}).get("by_sample") or {}).get(sid) or {}
+            try:
+                sub += int(ce_.get("hard_reads"))
+            except (TypeError, ValueError):
+                pass
+        out[j] = max(0, cum - sub)
+    return out
+
+
+def _cumulative_vector(node: dict, samples: List[str]) -> np.ndarray:
+    by_s = (node.get("metrics") or {}).get("by_sample") or {}
+    out = np.zeros(len(samples), dtype=np.int64)
+    for j, sid in enumerate(samples):
+        try:
+            out[j] = int((by_s.get(sid) or {}).get("hard_reads"))
+        except (TypeError, ValueError):
+            pass
+    return out
+
+
+def build_scoped_matrix_ex(
+    tree_data: Optional[dict],
+    samples: List[str],
+    scope: CommunityScope,
+    kingdom_map: Optional[Dict[str, Dict[str, Any]]] = None,
+) -> ScopedMatrix:
+    """Build the taxa x samples DIRECT-read matrix of the in-scope taxa, with an explicit out-of-scope tally.
+
+    Direct reads (reads assigned to a taxon itself) are a disjoint partition of the classified reads, so a taxon's row
+    never contains the reads of any descendant, whatever ranks lie between included nodes (subfamily, subgenus, clade, no
+    rank, ...). A node is IN scope when its rank, kingdom, effective evidence tier (T6 never), extra authenticity
+    condition and read count (over ``samples`` only, direct or cumulative per ``scope.min_reads_basis``) all pass. The
+    direct reads of every other node are tallied as out of scope, or, with ``scope.assign_to_ancestor``, rolled up to the
+    nearest included ancestor -- except the reads of T6 / user-T6 taxa, which are never rolled up into anything."""
+    samples = list(samples)
+    n_s = len(samples)
+    if tree_data is None or not samples:
+        z = np.zeros(n_s, dtype=np.int64)
+        return ScopedMatrix([], np.zeros((0, n_s), dtype=np.int64), [], samples, z.copy(), z.copy(), z.copy(), z.copy())
+    if kingdom_map is None:
+        kingdom_map = build_kingdom_map(tree_data)
+
+    mt = scope.effective_max_tier
+    min_reads = clean_min_reads(scope.min_reads)
+    basis = clean_basis(scope.min_reads_basis)
+
+    rows_direct: List[np.ndarray] = []
+    row_nodes: List[dict] = []
+    row_has_child: List[bool] = []
+    out_of_scope = np.zeros(n_s, dtype=np.int64)
+    flagged = np.zeros(n_s, dtype=np.int64)
+    rolled = np.zeros(n_s, dtype=np.int64)
+    total = np.zeros(n_s, dtype=np.int64)
+
+    stack: List[Tuple[dict, Optional[int]]] = [(tree_data, None)]
+    while stack:
+        node, anc = stack.pop()
+        if node.get("rank") == "virtual" or node.get("is_virtual_node"):
+            continue                       # the virtual Unclassified branch holds no classified reads
+        taxid = str(node.get("taxid", ""))
+        direct = _direct_vector(node, samples)
+        total += direct
+        tier = _node_auth_tier(node)
+        t6 = _is_t6(tier)
+        include = (
+            taxid not in ("1", "")
+            and _passes_rank(node, scope.rank_filter)
+            and _passes_kingdom(taxid, scope.kingdom_filter, kingdom_map)
+            and not t6
+            and _passes_auth(node, scope.auth_filter, max_tier=mt)
+            and node_passes_evidence(
+                tier, int(direct.sum()), int(_cumulative_vector(node, samples).sum()) if basis == "cumulative" else 0,
+                max_tier=6, min_reads=min_reads, basis=basis)
+        )
+        here = anc
+        if include:
+            here = len(rows_direct)
+            rows_direct.append(direct.copy())
+            row_nodes.append(node)
+            row_has_child.append(False)
+            if anc is not None:
+                row_has_child[anc] = True
+        elif t6:
+            out_of_scope += direct
+            flagged += direct
+        elif scope.assign_to_ancestor and anc is not None:
+            rows_direct[anc] += direct
+            rolled += direct
+        else:
+            out_of_scope += direct
+        for child in reversed(node.get("children") or []):
+            stack.append((child, here))     # reversed: rows come out in depth-first, top-down order
+
+    if not rows_direct:
+        return ScopedMatrix([], np.zeros((0, n_s), dtype=np.int64), [], samples, out_of_scope, flagged, rolled, total)
+
+    mat = np.vstack(rows_direct)
+    labels: List[str] = []
+    for node, has_child in zip(row_nodes, row_has_child):
+        label = node.get("name") or str(node.get("taxid", "?"))
+        if has_child:
+            rank = (node.get("rank") or "").lower()
+            label = (f"{label} (unresolved below {rank})" if rank not in ("", "no rank", "clade")
+                     else f"{label} (direct reads)")
+        labels.append(label)
+
+    keep = mat.sum(axis=1) > 0
+    if not keep.all():
+        # reads of a dropped row are zero by construction, so the partition invariant is unaffected
+        mat = mat[keep]
+        labels = [l for l, k in zip(labels, keep) if k]
+        row_nodes = [n for n, k in zip(row_nodes, keep) if k]
+    return ScopedMatrix(labels, mat.astype(np.int64), row_nodes, samples, out_of_scope, flagged, rolled, total)
+
+
 def build_scoped_matrix(
     tree_data: Optional[dict],
     samples: List[str],
     scope: CommunityScope,
-    kingdom_map: Optional[Dict[str, Dict[str, str]]] = None,
+    kingdom_map: Optional[Dict[str, Dict[str, Any]]] = None,
 ) -> Tuple[List[str], np.ndarray, List[dict]]:
-    """Filter tree nodes by scope and build a taxa × samples count matrix.
+    """Filter tree nodes by scope and build a taxa × samples DIRECT-read count matrix.
+
+    See :func:`build_scoped_matrix_ex` (which also returns the out-of-scope tally) for the semantics.
 
     Returns
     -------
@@ -517,95 +795,8 @@ def build_scoped_matrix(
     nodes : List[dict]
         The filtered node dicts corresponding to each row.
     """
-    if tree_data is None or not samples:
-        return [], np.zeros((0, 0), dtype=np.int64), []
-
-    if kingdom_map is None:
-        kingdom_map = build_kingdom_map(tree_data)
-
-    # Collect all nodes (including internal)
-    all_nodes: List[dict] = []
-    _walk_tree_all(tree_data, all_nodes)
-
-    # First pass: identify which taxids pass all filters (ignoring leaf_priority)
-    passing: List[dict] = []
-    passing_tids: set = set()
-    for node in all_nodes:
-        taxid = str(node.get("taxid", ""))
-        if taxid in ("1", ""):  # skip root
-            continue
-        if node.get("rank") == "virtual":
-            continue
-        if not _passes_rank(node, scope.rank_filter):
-            continue
-        if not _passes_kingdom(taxid, scope.kingdom_filter, kingdom_map):
-            continue
-        if not _passes_auth(node, scope.auth_filter):
-            continue
-        reads = _node_hard_reads(node)
-        if reads < scope.min_reads:
-            continue
-        passing.append(node)
-        passing_tids.add(taxid)
-
-    # Leaf-priority: suppress parent taxa whose children are already in the set --
-    # UNLESS the parent itself has real direct-to-this-rank reads (reads that
-    # resolved no further than this rank -- distinct from, and never counted by,
-    # its children's own direct reads). Dropping those entirely silently loses
-    # real read counts from rarefaction/alpha-diversity totals for any
-    # mixed-resolution lineage. A suppressed parent WITH direct reads is kept as
-    # a separate row using ONLY its direct count (never the cumulative rollup,
-    # which would double-count its already-included children).
-    direct_only_tids: set = set()
-    if scope.leaf_priority and passing:
-        has_passing_child: set = set()
-        for node in all_nodes:
-            for child in node.get("children") or []:
-                ctid = str(child.get("taxid", ""))
-                if ctid in passing_tids:
-                    has_passing_child.add(str(node.get("taxid", "")))
-        kept: List[dict] = []
-        for n in passing:
-            tid = str(n.get("taxid", ""))
-            if tid not in has_passing_child:
-                kept.append(n)
-                continue
-            if _node_direct_hard_reads(n) > 0:
-                direct_only_tids.add(tid)
-                kept.append(n)
-        passing = kept
-
-    if not passing:
-        return [], np.zeros((0, len(samples)), dtype=np.int64), []
-
-    # Build matrix
-    taxa_labels = []
-    for n in passing:
-        label = n.get("name") or str(n.get("taxid", "?"))
-        if str(n.get("taxid", "")) in direct_only_tids:
-            label = f"{label} (unresolved to species)"
-        taxa_labels.append(label)
-
-    mat = np.zeros((len(passing), len(samples)), dtype=np.int64)
-    for i, node in enumerate(passing):
-        tid = str(node.get("taxid", ""))
-        by_s = (node.get("metrics") or {}).get("by_sample") or {}
-        field = "direct_hard_reads" if tid in direct_only_tids else "hard_reads"
-        for j, sid in enumerate(samples):
-            v = (by_s.get(sid) or {}).get(field)
-            try:
-                mat[i, j] = int(v)
-            except (TypeError, ValueError):
-                mat[i, j] = 0
-
-    # Drop taxa that are all-zero after filtering
-    row_sums = mat.sum(axis=1)
-    keep = row_sums > 0
-    passing = [n for n, k in zip(passing, keep) if k]
-    taxa_labels = [l for l, k in zip(taxa_labels, keep) if k]
-    mat = mat[keep]
-
-    return taxa_labels, mat, passing
+    sm = build_scoped_matrix_ex(tree_data, samples, scope, kingdom_map)
+    return sm.labels, sm.matrix, sm.nodes
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -660,6 +851,7 @@ def _hellinger_d(mat: np.ndarray) -> np.ndarray:
     D = np.zeros((n, n))
     for i in range(n):
         for j in range(i + 1, n):
+            # vegan's "hellinger" distance divided by sqrt(2), so the range is [0, 1] like the other metrics
             d = np.sqrt(((h[:, i] - h[:, j]) ** 2).sum()) / math.sqrt(2)
             D[i, j] = D[j, i] = d
     return D
@@ -676,7 +868,9 @@ def _horn_d(mat: np.ndarray) -> np.ndarray:
             si = pi.sum()
             sj = pj.sum()
             if si == 0 or sj == 0:
-                D[i, j] = D[j, i] = 1.0
+                # empty vs non-empty: maximal; empty vs empty: identical (the same convention as Bray-Curtis,
+                # Jaccard and Hellinger, so a sample with no reads in scope behaves the same under every metric)
+                D[i, j] = D[j, i] = 0.0 if (si == 0 and sj == 0) else 1.0
                 continue
             pi = pi / si
             pj = pj / sj
@@ -688,13 +882,26 @@ def _horn_d(mat: np.ndarray) -> np.ndarray:
 
 
 def _pearson_d(mat: np.ndarray) -> np.ndarray:
-    """Pearson correlation dissimilarity. Good sedaDNA alternative to Bray-Curtis."""
-    from scipy.spatial.distance import pdist, squareform
+    """Pearson correlation dissimilarity (1 - r of the proportion profiles). Good sedaDNA alternative to Bray-Curtis.
+
+    r is undefined for a profile with no variance (an empty sample, or equal proportions of every taxon): such a pair
+    is given the maximal distance 1.0 (r = 0), unless the two profiles are identical (distance 0). Never NaN, so the
+    ordination downstream cannot be broken by it."""
     totals = mat.sum(axis=0, keepdims=True).astype(float)
     totals[totals == 0] = 1
-    props = mat.astype(float) / totals
-    D = squareform(pdist(props.T, metric="correlation"))
-    D = np.clip(D, 0, None)
+    props = (mat.astype(float) / totals).T                 # samples x taxa
+    n = props.shape[0]
+    D = np.zeros((n, n))
+    centred = props - props.mean(axis=1, keepdims=True)
+    norms = np.sqrt((centred ** 2).sum(axis=1))
+    flat = norms < 1e-12
+    for i in range(n):
+        for j in range(i + 1, n):
+            if flat[i] or flat[j]:
+                d = 0.0 if np.allclose(props[i], props[j], rtol=0, atol=1e-12) else 1.0
+            else:
+                d = 1.0 - float(centred[i] @ centred[j]) / (norms[i] * norms[j])
+            D[i, j] = D[j, i] = min(max(d, 0.0), 2.0)
     return D
 
 
@@ -713,6 +920,47 @@ def compute_distance(mat: np.ndarray, metric: str) -> np.ndarray:
     if metric == "Hellinger":
         return _hellinger_d(mat)
     return _bray_curtis_d(mat)
+
+
+# ── small results cache (the four plot slots and the stats bar all ask for the same distances / curves) ──────────
+
+_CACHE_SIZE = 16
+_CACHE: "collections.OrderedDict[tuple, Any]" = collections.OrderedDict()
+
+
+def matrix_key(mat: np.ndarray) -> tuple:
+    """Hashable identity of a count matrix (shape + content digest)."""
+    a = np.ascontiguousarray(mat)
+    return (a.shape, str(a.dtype), hashlib.blake2b(a.tobytes(), digest_size=16).hexdigest())
+
+
+def _cache_get(key: tuple):
+    if key in _CACHE:
+        _CACHE.move_to_end(key)
+        return _CACHE[key]
+    return None
+
+
+def _cache_put(key: tuple, value: Any) -> None:
+    _CACHE[key] = value
+    _CACHE.move_to_end(key)
+    while len(_CACHE) > _CACHE_SIZE:
+        _CACHE.popitem(last=False)
+
+
+def clear_cache() -> None:
+    _CACHE.clear()
+
+
+def compute_distance_cached(mat: np.ndarray, metric: str) -> np.ndarray:
+    """:func:`compute_distance` memoised on (metric, matrix content). The returned array must not be modified."""
+    key = ("dist", metric, matrix_key(mat))
+    hit = _cache_get(key)
+    if hit is None:
+        hit = compute_distance(mat, metric)
+        hit.setflags(write=False)
+        _cache_put(key, hit)
+    return hit
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -816,9 +1064,56 @@ _ALPHA_FN = {
 
 
 def alpha_diversity(mat: np.ndarray, metric: str) -> np.ndarray:
-    """Return a 1-D array of diversity values, one per column (sample)."""
+    """Return a 1-D array of diversity values, one per column (sample).
+
+    A sample with no reads in scope (all-zero column) has NO defined diversity: every index is NaN for it, except
+    "Observed richness" (0). Callers drop such samples with a notice (see :func:`empty_sample_mask`) rather than plot a
+    made-up value (the old Simpson of an empty sample was the maximum, 1.0)."""
     fn = _ALPHA_FN.get(metric, _shannon)
-    return np.array([fn(mat[:, j]) for j in range(mat.shape[1])])
+    out = np.empty(mat.shape[1], dtype=float)
+    for j in range(mat.shape[1]):
+        col = mat[:, j]
+        if not (col > 0).any():
+            out[j] = 0.0 if fn is _observed else float("nan")
+        else:
+            out[j] = fn(col)
+    return out
+
+
+def empty_sample_mask(mat: np.ndarray) -> np.ndarray:
+    """Boolean array, True for every sample (column) with no reads in scope."""
+    if mat.size == 0:
+        return np.zeros(mat.shape[1] if mat.ndim == 2 else 0, dtype=bool)
+    return ~(mat > 0).any(axis=0)
+
+
+def _expected_richness_many(total: int, counts: np.ndarray, depths) -> np.ndarray:
+    """Vectorised Hurlbert expected richness at several depths at once (see :func:`_expected_richness`).
+
+    Species with the same count contribute identically, so the work is (distinct counts) x (depths) log-gamma
+    evaluations, not (species) x (depths): 10 000 taxa need a few hundred, not 260 000."""
+    from scipy.special import gammaln
+
+    depths = np.asarray(depths, dtype=np.int64)
+    out = np.zeros(len(depths), dtype=float)
+    counts = np.asarray(counts, dtype=np.int64)
+    counts = counts[counts > 0]
+    s_obs = float(len(counts))
+    if s_obs == 0:
+        return out
+    uniq, mult = np.unique(counts, return_counts=True)
+    d = np.minimum(depths, total)
+    log_base = gammaln(total + 1.0) - gammaln(total - d + 1.0)                       # (D,)
+    rem = (total - uniq).astype(float)[:, None]                                       # (U, 1)
+    dd = d.astype(float)[None, :]                                                     # (1, D)
+    valid = rem >= dd                                                                 # species surely present otherwise
+    with np.errstate(invalid="ignore"):
+        log_ratio = gammaln(rem + 1.0) - gammaln(np.where(valid, rem - dd, 0.0) + 1.0) - log_base[None, :]
+    absent = np.where(valid, np.exp(log_ratio), 0.0)                                  # (U, D)
+    out = s_obs - (mult[:, None] * absent).sum(axis=0)
+    out = np.where(d <= 0, 0.0, out)
+    out = np.where(d >= total, s_obs, out)
+    return out
 
 
 def _expected_richness(total: int, counts: np.ndarray, d: int) -> float:
@@ -835,20 +1130,7 @@ def _expected_richness(total: int, counts: np.ndarray, d: int) -> float:
     """
     if d <= 0:
         return 0.0
-    d = min(d, total)
-    if d == total:
-        return float(len(counts))
-    # log C(N, d) minus the common d! term (cancels against each species'
-    # own C(N - n_i, d), which shares the same d! denominator).
-    log_base = math.lgamma(total + 1) - math.lgamma(total - d + 1)
-    expected_absent = 0.0
-    for n_i in counts:
-        n_i = int(n_i)
-        if total - n_i < d:
-            continue  # C(N - n_i, d) = 0 -- species i is guaranteed present at this depth
-        log_ratio = (math.lgamma(total - n_i + 1) - math.lgamma(total - n_i - d + 1)) - log_base
-        expected_absent += math.exp(log_ratio)
-    return float(len(counts)) - expected_absent
+    return float(_expected_richness_many(total, counts, [d])[0])
 
 
 def rarefaction_curve(
@@ -871,10 +1153,19 @@ def rarefaction_curve(
         return [0], [0.0]
     depths_f = [i * total / steps for i in range(steps + 1)]
     depths = sorted(set(int(x) for x in depths_f))
-    counts = col.astype(np.int64)
-    counts_nonzero = counts[counts > 0]
-    richness = [_expected_richness(total, counts_nonzero, d) for d in depths]
-    return depths, richness
+    counts = np.asarray(col, dtype=np.int64)
+    richness = _expected_richness_many(total, counts[counts > 0], depths)
+    return depths, [float(v) for v in richness]
+
+
+def rarefaction_curves(mat: np.ndarray, steps: int = 25) -> List[Tuple[List[int], List[float]]]:
+    """:func:`rarefaction_curve` of every column, memoised on the matrix content (a redraw of an unchanged matrix is free)."""
+    key = ("rare", int(steps), matrix_key(mat))
+    hit = _cache_get(key)
+    if hit is None:
+        hit = [rarefaction_curve(mat[:, j], steps=steps) for j in range(mat.shape[1])]
+        _cache_put(key, hit)
+    return hit
 
 
 def rarefaction_plateau(depths: List[int], richness: List[float]) -> bool:
@@ -924,49 +1215,158 @@ def run_pcoa(D: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
     return coords, var_exp
 
 
+#: Kruskal stress-1 bands (Clarke 1993): < 0.05 excellent, < 0.10 good, < 0.20 acceptable (usable with care), above: poor.
+NMDS_STRESS_BANDS = ((0.05, "excellent"), (0.10, "good"), (0.20, "acceptable"))
+#: fixed seed of the random starts, so the same distances always give the same ordination
+NMDS_SEED = 42
+
+
+def nmds_stress_band(stress: Optional[float]) -> str:
+    """'excellent' / 'good' / 'acceptable' / 'poor' for a Kruskal stress-1 value ('' when there is no stress)."""
+    if stress is None or not np.isfinite(stress):
+        return ""
+    for limit, name in NMDS_STRESS_BANDS:
+        if stress < limit:
+            return name
+    return "poor"
+
+
+def nmds_available() -> bool:
+    """True when scikit-learn (its SMACOF solver) can be imported."""
+    try:
+        from sklearn.manifold import smacof  # noqa: F401
+        return True
+    except ImportError:
+        return False
+
+
+def _isotonic_increasing(y: np.ndarray) -> np.ndarray:
+    """Monotone non-decreasing least-squares fit (pool adjacent violators)."""
+    try:
+        from scipy.optimize import isotonic_regression      # scipy >= 1.12
+        return np.asarray(isotonic_regression(y, increasing=True).x, dtype=float)
+    except ImportError:
+        pass
+    vals: List[float] = []
+    wts: List[int] = []
+    for v in np.asarray(y, dtype=float):
+        vals.append(float(v))
+        wts.append(1)
+        while len(vals) > 1 and vals[-2] > vals[-1]:
+            w = wts[-2] + wts[-1]
+            vals[-2] = (vals[-2] * wts[-2] + vals[-1] * wts[-1]) / w
+            wts[-2] = w
+            vals.pop()
+            wts.pop()
+    return np.repeat(vals, wts)
+
+
+def kruskal_stress1(D: np.ndarray, coords: np.ndarray) -> float:
+    """Kruskal's stress-1 of an ordination: sqrt(sum (d - dhat)^2 / sum d^2), where d are the ordination distances and
+    dhat the monotone (isotonic) regression of d on the original dissimilarities (non-metric fit). 0 = perfect rank
+    agreement; the usual 0.05 / 0.10 / 0.20 bands apply (:func:`nmds_stress_band`). Independent of any library's
+    normalisation, so it is the same number whichever scikit-learn version produced the configuration."""
+    from scipy.spatial.distance import pdist
+
+    D = np.asarray(D, dtype=float)
+    iu = np.triu_indices(D.shape[0], k=1)
+    diss = D[iu]
+    dist = pdist(np.asarray(coords, dtype=float))
+    order = np.argsort(diss, kind="stable")
+    dhat = np.empty_like(dist)
+    dhat[order] = _isotonic_increasing(dist[order])
+    denom = float((dist ** 2).sum())
+    if denom <= 0:
+        return float("nan")
+    return float(math.sqrt(((dist - dhat) ** 2).sum() / denom))
+
+
+def run_nmds_ex(
+    D: np.ndarray,
+    n_components: int = 2,
+    n_init: int = 20,
+    max_iter: int = 300,
+    seed: int = NMDS_SEED,
+) -> Dict[str, Any]:
+    """Non-metric MDS (SMACOF on the precomputed dissimilarities) with a PCoA start plus ``n_init`` seeded random starts;
+    the configuration with the lowest Kruskal stress-1 wins. Deterministic for a given ``seed``.
+
+    Returns a dict: ``coords`` (n x n_components, centred, rotated to principal axes), ``stress`` (Kruskal stress-1, or
+    None), ``method`` ("smacof", "pcoa-fallback" when scikit-learn is missing, or "degenerate" when there is nothing to
+    ordinate: fewer than 3 samples or all distances zero), ``n_starts``, ``seed`` and ``message`` (what to tell the user
+    when the result is not a real NMDS, else "")."""
+    D = np.array(D, dtype=float)
+    n = D.shape[0]
+    if n < 3 or not np.isfinite(D).all() or float(D.max()) <= 0:
+        return {"coords": np.zeros((n, n_components)), "stress": None, "method": "degenerate", "n_starts": 0,
+                "seed": seed, "message": "NMDS needs at least 3 samples with non-identical communities."}
+    pc, _ = run_pcoa(D)
+    if pc.shape[1] >= n_components:
+        start = pc[:, :n_components].copy()
+    else:
+        start = np.zeros((n, n_components))
+        start[:, :pc.shape[1]] = pc
+    try:
+        from sklearn.manifold import smacof
+    except ImportError:
+        return {"coords": start, "stress": None, "method": "pcoa-fallback", "n_starts": 0, "seed": seed,
+                "message": "scikit-learn is not installed: showing PCoA axes, not a true NMDS (no stress)."}
+
+    rng = np.random.default_rng(seed)
+    scale = float(np.sqrt((start ** 2).sum() / max(n, 1))) or float(D.mean()) or 1.0
+    inits = [start] + [rng.standard_normal((n, n_components)) * scale for _ in range(max(int(n_init), 0))]
+    best = None
+    for init in inits:
+        X = smacof(D, metric=False, n_components=n_components, init=init, n_init=1,
+                   max_iter=max_iter, random_state=int(seed))[0]
+        s1 = kruskal_stress1(D, X)
+        if np.isfinite(s1) and (best is None or s1 < best[0]):
+            best = (s1, X)
+    if best is None:
+        return {"coords": start, "stress": None, "method": "degenerate", "n_starts": len(inits), "seed": seed,
+                "message": "NMDS did not converge to a usable configuration."}
+    s1, X = best
+    X = X - X.mean(axis=0, keepdims=True)
+    # principal-axis rotation: a stable orientation (NMDS axes are arbitrary)
+    _u, _s, vt = np.linalg.svd(X, full_matrices=False)
+    X = X @ vt.T
+    return {"coords": X, "stress": float(s1), "method": "smacof", "n_starts": len(inits), "seed": seed, "message": ""}
+
+
 def run_nmds(
     D: np.ndarray,
     n_components: int = 2,
     n_init: int = 20,
     max_iter: int = 300,
 ) -> Tuple[np.ndarray, Optional[float]]:
-    """Non-metric MDS ordination.
+    """Non-metric MDS ordination (see :func:`run_nmds_ex`).
 
-    Returns (coords, stress). Stress < 0.10 is good; < 0.20 is acceptable.
-    stress is None when scikit-learn is unavailable: the returned coords are
-    then a PCoA fallback, not a true non-metric MDS solution, and there is no
-    real stress value to report — callers must not treat None as a stress of 0.
-    """
-    try:
-        from sklearn.manifold import MDS
-    except ImportError:
-        # Fall back to PCoA if sklearn missing. None (not 0.0) signals that no
-        # real NMDS stress was computed, so callers can't mistake this for a
-        # perfect-fit NMDS solution.
-        coords, _ = run_pcoa(D)
-        return coords[:, :n_components] if coords.shape[1] >= n_components else coords, None
+    Returns (coords, stress). ``stress`` is Kruskal's stress-1 (< 0.05 excellent, < 0.10 good, < 0.20 acceptable) or
+    None when no real NMDS was computed (scikit-learn missing -> the coords are a PCoA fallback; fewer than 3 samples):
+    callers must not treat None as a stress of 0."""
+    r = run_nmds_ex(D, n_components=n_components, n_init=n_init, max_iter=max_iter)
+    return r["coords"], r["stress"]
 
-    n = D.shape[0]
-    if n < 3:
-        return np.zeros((n, n_components)), 0.0
 
-    mds = MDS(
-        n_components=n_components,
-        metric=False,
-        dissimilarity="precomputed",
-        n_init=n_init,
-        max_iter=max_iter,
-        random_state=42,
-        normalized_stress=False,
-    )
-    coords = mds.fit_transform(D)
-    stress = float(mds.stress_)
-    return coords, stress
+def run_nmds_cached(D: np.ndarray, n_components: int = 2, n_init: int = 20) -> Dict[str, Any]:
+    """:func:`run_nmds_ex` memoised on the distance matrix content (a redraw of an unchanged ordination is free)."""
+    key = ("nmds", int(n_components), int(n_init), matrix_key(np.asarray(D)))
+    hit = _cache_get(key)
+    if hit is None:
+        hit = run_nmds_ex(D, n_components=n_components, n_init=n_init)
+        _cache_put(key, hit)
+    return hit
 
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Beta diversity statistics
 # ─────────────────────────────────────────────────────────────────────────────
+
+def _group_codes(groups: List[str]) -> Tuple[np.ndarray, List[str]]:
+    uniq = sorted(set(groups))
+    lookup = {g: i for i, g in enumerate(uniq)}
+    return np.array([lookup[g] for g in groups], dtype=np.int64), uniq
+
 
 def run_permanova(
     D: np.ndarray,
@@ -976,48 +1376,49 @@ def run_permanova(
 ) -> Dict[str, Any]:
     """PERMANOVA (Anderson 2001). Tests centroid differences between groups.
 
-    Returns dict with keys: F, R2, p, n_perm, n_groups, n_samples.
-    """
+    Returns dict with keys: F, R2, p, n_perm, n_groups, n_samples (plus ``perfect_separation``).
+    Perfectly separated groups (no within-group dissimilarity at all, e.g. identical replicates in two distinct
+    communities) give F = inf and R2 = 1; the p-value is then the share of permutations that separate the groups just as
+    perfectly (it cannot be smaller than that: with 3 + 3 samples it is 0.1)."""
     rng = np.random.default_rng(seed)
     n = len(groups)
-    unique_groups = sorted(set(groups))
+    codes, unique_groups = _group_codes(list(groups))
     n_groups = len(unique_groups)
-    if n_groups < 2 or n < 4:
+    if n_groups < 2 or n < 4 or n - n_groups <= 0:
         return {"F": 0.0, "R2": 0.0, "p": 1.0, "n_perm": n_perm,
-                "n_groups": n_groups, "n_samples": n}
+                "n_groups": n_groups, "n_samples": n, "perfect_separation": False}
 
-    D2 = (D ** 2).astype(float)
+    D2 = (np.asarray(D, dtype=float) ** 2)
+    SS_T = D2.sum() / (2 * n)
+    df_a = n_groups - 1
+    df_w = n - n_groups
+    tol = 1e-12 * max(SS_T, 1e-300)
 
-    def _f_stat(g: List[str]) -> Tuple[float, float]:
-        SS_T = D2.sum() / (2 * n)
-        SS_W = 0.0
-        for grp in unique_groups:
-            idx = [i for i, x in enumerate(g) if x == grp]
-            if len(idx) < 2:
-                continue
-            sub = D2[np.ix_(idx, idx)]
-            SS_W += sub.sum() / (2 * len(idx))
+    def _f_stat(code: np.ndarray) -> Tuple[float, float]:
+        H = np.zeros((n, n_groups))
+        H[np.arange(n), code] = 1.0
+        sizes = H.sum(axis=0)
+        block = np.einsum("ik,ij,jk->k", H, D2, H)         # sum of squared distances inside each group (ordered pairs)
+        SS_W = float((block / (2.0 * np.maximum(sizes, 1.0))).sum())
         SS_A = SS_T - SS_W
-        df_a = n_groups - 1
-        df_w = n - n_groups
-        if SS_W <= 0 or df_w <= 0:
+        if SS_T <= 0:
             return 0.0, 0.0
+        if SS_W <= tol:
+            return float("inf"), 1.0
         F = (SS_A / df_a) / (SS_W / df_w)
-        R2 = SS_A / SS_T if SS_T > 0 else 0.0
-        return float(F), float(R2)
+        return float(F), float(SS_A / SS_T)
 
-    F_obs, R2_obs = _f_stat(groups)
-    garr = np.array(groups)
+    F_obs, R2_obs = _f_stat(codes)
     count = 0
+    cut = F_obs if not np.isfinite(F_obs) else F_obs * (1.0 - 1e-10)
     for _ in range(n_perm):
-        perm = rng.permutation(n)
-        F_p, _ = _f_stat(garr[perm].tolist())
-        if F_p >= F_obs:
+        F_p, _ = _f_stat(codes[rng.permutation(n)])
+        if F_p >= cut:
             count += 1
 
     p = (count + 1) / (n_perm + 1)
-    return {"F": F_obs, "R2": R2_obs, "p": p,
-            "n_perm": n_perm, "n_groups": n_groups, "n_samples": n}
+    return {"F": F_obs, "R2": R2_obs, "p": p, "n_perm": n_perm, "n_groups": n_groups, "n_samples": n,
+            "perfect_separation": bool(np.isinf(F_obs))}
 
 
 def run_anosim(
@@ -1026,35 +1427,30 @@ def run_anosim(
     n_perm: int = 999,
     seed: int = 42,
 ) -> Dict[str, Any]:
-    """ANOSIM (Clarke 1993). R statistic ranges −1 to 1; >0.25 is meaningful."""
+    """ANOSIM (Clarke 1993). R statistic ranges −1 to 1; >0.25 is meaningful.
+
+    The dissimilarities are ranked with tied values sharing their AVERAGE rank (as vegan::anosim does); presence /
+    absence data and sparse communities are full of ties."""
+    from scipy.stats import rankdata
+
     rng = np.random.default_rng(seed)
     n = len(groups)
-    unique_groups = sorted(set(groups))
+    codes, unique_groups = _group_codes(list(groups))
     if len(unique_groups) < 2:
         return {"R": 0.0, "p": 1.0, "n_perm": n_perm}
 
-    # Rank the upper-triangle distances
-    upper = [(i, j) for i in range(n) for j in range(i + 1, n)]
-    d_vals = np.array([D[i, j] for i, j in upper])
-    ranks = np.argsort(np.argsort(d_vals)) + 1.0
+    iu, ju = np.triu_indices(n, k=1)
+    ranks = rankdata(np.asarray(D, dtype=float)[iu, ju], method="average")
+    M = n * (n - 1) / 4.0
 
-    rank_mat = np.zeros((n, n))
-    for k, (i, j) in enumerate(upper):
-        rank_mat[i, j] = rank_mat[j, i] = ranks[k]
-
-    def _R(g: List[str]) -> float:
-        w, b = [], []
-        for i in range(n):
-            for j in range(i + 1, n):
-                (w if g[i] == g[j] else b).append(rank_mat[i, j])
-        if not w or not b:
+    def _R(code: np.ndarray) -> float:
+        same = code[iu] == code[ju]
+        if not same.any() or same.all():
             return 0.0
-        M = n * (n - 1) / 4.0
-        return (float(np.mean(b)) - float(np.mean(w))) / M
+        return (float(ranks[~same].mean()) - float(ranks[same].mean())) / M
 
-    R_obs = _R(groups)
-    garr = np.array(groups)
-    count = sum(1 for _ in range(n_perm) if _R(garr[rng.permutation(n)].tolist()) >= R_obs)
+    R_obs = _R(codes)
+    count = sum(1 for _ in range(n_perm) if _R(codes[rng.permutation(n)]) >= R_obs - 1e-12)
     p = (count + 1) / (n_perm + 1)
     return {"R": R_obs, "p": p, "n_perm": n_perm}
 
@@ -1063,51 +1459,62 @@ def run_betadisper(
     D: np.ndarray,
     groups: List[str],
 ) -> Optional[Dict[str, Any]]:
-    """Multivariate dispersion test (Anderson 2006).
+    """Multivariate dispersion test (Anderson 2006), following vegan::betadisper + anova.
 
     Tests whether groups differ in within-group spread, not just centroids.
     A significant result (p < 0.05) means PERMANOVA results are ambiguous.
 
-    Distance-to-centroid is computed over ALL positive-eigenvalue PCoA axes
-    (matching R's vegan::betadisper default), not just the first 2 -- a
-    two-axis truncation here would only be a display convenience, and using
-    it for the actual statistical test can hide a real dispersion difference
-    that shows up mainly on a lower-variance-but-real axis (confirmed: a
-    synthetic case where 2 axes gives p=0.32 "no difference" while the true,
-    all-axes result is p<0.0001 "highly significant" -- see
-    tests/test_community_engine.py's regression test for this function).
-    """
+    Every point's distance to its group centroid is computed in the full PCoA space (all axes, as vegan does), with the
+    negative-eigenvalue axes SUBTRACTED from the squared distance (z = sign(d+^2 - d-^2) sqrt|d+^2 - d-^2|) rather than
+    dropped. The test is then a one-way ANOVA (F test) of those distances among the groups -- NOT Levene's test, which
+    asks whether the variance of the distances differs and can call a 5x difference in spread "homogeneous".
+
+    Returns {F, p, group_dispersions (mean distance to centroid per group), df, distances} or None when the test
+    cannot be run (fewer than 2 groups, or no replication)."""
     from scipy import stats as scipy_stats
 
-    unique_groups = sorted(set(groups))
-    if len(unique_groups) < 2:
+    D = np.asarray(D, dtype=float)
+    n = D.shape[0]
+    codes, unique_groups = _group_codes(list(groups))
+    k = len(unique_groups)
+    if k < 2 or n - k <= 0:
         return None
 
-    coords, _ = run_pcoa(D)
-    if coords.shape[1] < 2:
+    J = np.eye(n) - np.ones((n, n)) / n
+    B = -0.5 * J @ (D ** 2) @ J
+    vals, vecs = np.linalg.eigh(B)
+    cut = 1e-10 * max(float(np.abs(vals).max()), 1e-300)
+    pos = vals > cut
+    neg = vals < -cut
+    if not pos.any():
         return None
+    X_pos = vecs[:, pos] * np.sqrt(vals[pos])
+    X_neg = vecs[:, neg] * np.sqrt(-vals[neg]) if neg.any() else np.zeros((n, 0))
 
-    dispersions: Dict[str, np.ndarray] = {}
-    for g in unique_groups:
-        idx = [i for i, x in enumerate(groups) if x == g]
-        if len(idx) < 2:
-            continue
-        gc = coords[idx, :]
-        centroid = gc.mean(axis=0)
-        dists = np.sqrt(((gc - centroid) ** 2).sum(axis=1))
-        dispersions[g] = dists
+    def _sq_dist_to_centroid(X: np.ndarray) -> np.ndarray:
+        out = np.zeros(n)
+        if X.shape[1] == 0:
+            return out
+        for gi in range(k):
+            idx = np.where(codes == gi)[0]
+            out[idx] = ((X[idx] - X[idx].mean(axis=0)) ** 2).sum(axis=1)
+        return out
 
-    if len(dispersions) < 2:
-        return None
+    diff = _sq_dist_to_centroid(X_pos) - _sq_dist_to_centroid(X_neg)
+    z = np.sign(diff) * np.sqrt(np.abs(diff))
 
-    groups_data = [dispersions[g] for g in unique_groups if g in dispersions]
-    try:
-        F, p = scipy_stats.levene(*groups_data)
-    except Exception:
-        return None
-
-    means = {g: float(np.mean(dispersions[g])) for g in dispersions}
-    return {"F": float(F), "p": float(p), "group_dispersions": means}
+    means = {g: float(z[codes == gi].mean()) for gi, g in enumerate(unique_groups)}
+    grand = float(z.mean())
+    ss_b = sum(float((codes == gi).sum()) * (means[g] - grand) ** 2 for gi, g in enumerate(unique_groups))
+    ss_w = float(sum(((z[codes == gi] - means[g]) ** 2).sum() for gi, g in enumerate(unique_groups)))
+    df_b, df_w = k - 1, n - k
+    if ss_w <= 1e-300:
+        F, p = (float("inf"), 0.0) if ss_b > 0 else (0.0, 1.0)
+    else:
+        F = (ss_b / df_b) / (ss_w / df_w)
+        p = float(scipy_stats.f.sf(F, df_b, df_w))
+    return {"F": float(F), "p": float(p), "group_dispersions": means, "df": (df_b, df_w),
+            "distances": z.tolist()}
 
 
 def run_simper(
@@ -1255,6 +1662,52 @@ def run_envfit(
 # Significance testing for alpha diversity
 # ─────────────────────────────────────────────────────────────────────────────
 
+def compact_letter_display(
+    groups: List[str],
+    pairwise: Dict[Tuple[str, str], float],
+    alpha: float = 0.05,
+) -> Dict[str, str]:
+    """Compact letter display by the insert-absorb algorithm (Piepho 2004).
+
+    Groups that share a letter are NOT significantly different (adjusted p >= alpha); groups with no letter in common
+    are. Start with one column holding every group; for each significantly different pair, split every column that
+    holds both groups into two (one without each); absorb columns contained in another. Each surviving column is a
+    letter. The chain A~B, B~C, A!=C therefore gives A = "a", B = "ab", C = "b" (the old display gave all three "a")."""
+    groups = list(groups)
+    columns: List[set] = [set(groups)]
+    for i, g1 in enumerate(groups):
+        for g2 in groups[i + 1:]:
+            p = pairwise.get((g1, g2), pairwise.get((g2, g1), 1.0))
+            if not (p < alpha):
+                continue
+            new_cols: List[set] = []
+            for col in columns:
+                if g1 in col and g2 in col:
+                    new_cols.append(col - {g2})
+                    new_cols.append(col - {g1})
+                else:
+                    new_cols.append(col)
+            # absorb: drop empty columns and columns that are a subset of another (keep the first of equal ones)
+            kept: List[set] = []
+            for ci, col in enumerate(new_cols):
+                if not col:
+                    continue
+                absorbed = any((col < other) or (col == other and oi < ci)
+                               for oi, other in enumerate(new_cols) if oi != ci)
+                if not absorbed:
+                    kept.append(col)
+            columns = kept
+    order = {g: i for i, g in enumerate(groups)}
+    columns.sort(key=lambda c: (min(order[g] for g in c), sorted(order[g] for g in c)))
+    chars = "abcdefghijklmnopqrstuvwxyz"
+    letters: Dict[str, str] = {g: "" for g in groups}
+    for ci, col in enumerate(columns):
+        ch = chars[ci] if ci < len(chars) else chars[ci % len(chars)].upper()
+        for g in col:
+            letters[g] += ch
+    return letters
+
+
 def alpha_significance(
     values_by_group: Dict[str, List[float]],
 ) -> Dict[str, Any]:
@@ -1271,6 +1724,8 @@ def alpha_significance(
     """
     from scipy import stats as scipy_stats
 
+    # undefined values (NaN: samples with no reads in scope) are not observations
+    values_by_group = {g: [float(v) for v in vals if np.isfinite(v)] for g, vals in values_by_group.items()}
     groups = sorted(values_by_group.keys())
     if len(groups) < 2:
         return {"H": 0.0, "p_kw": 1.0, "pairwise": {}, "letters": {}}
@@ -1316,26 +1771,6 @@ def alpha_significance(
 
     pairwise = {pairs[i]: float(adj_p[i]) for i in range(n)}
 
-    # Compact letter display (simple: group together if p_adj >= 0.05)
-    sig_thresh = 0.05
-    letters: Dict[str, str] = {}
-    letter_id = 0
-    assigned: Dict[str, set] = {g: set() for g in groups}
-    letter_chars = "abcdefghijklmnopqrstuvwxyz"
-    for g in groups:
-        new_letter = True
-        for prev_g in groups[:groups.index(g)]:
-            pair = (prev_g, g) if (prev_g, g) in pairwise else (g, prev_g)
-            if pairwise.get(pair, 1.0) >= sig_thresh:
-                # Not significantly different → share a letter
-                shared = assigned[prev_g]
-                assigned[g].update(shared)
-                new_letter = False
-                break
-        if new_letter or not assigned[g]:
-            if letter_id < len(letter_chars):
-                assigned[g].add(letter_chars[letter_id])
-                letter_id += 1
-        letters[g] = "".join(sorted(assigned[g]))
+    letters = compact_letter_display(groups, pairwise, alpha=0.05)
 
     return {"H": float(H), "p_kw": float(p_kw), "pairwise": pairwise, "letters": letters}

@@ -180,6 +180,8 @@ def test_gui_row_draws_depth_items(monkeypatch):
            for s in (rnd.randint(1, slen - 50) for _ in range(600))]
     v = CoverageGraphicsView()
     v.load_coverage([{"name": "NC_x", "slen": slen, "intervals": ivs}], "T")
-    texts = [i.toPlainText() for i in v._scene.items() if isinstance(i, QGraphicsTextItem)]
-    assert any(t.startswith("mean depth") and "bases ≥1×" in t and "Assembly:" in t for t in texts)
-    assert any(t.startswith("≥10×") for t in texts) and any(t.startswith("≥3×") for t in texts)
+    # 1.1.1 three-column layout: the stats block is in the LEFT column, the >=Nx depth bars in the RIGHT column
+    texts = [i.toPlainText() for i in v._left_scene.items() if isinstance(i, QGraphicsTextItem)]
+    assert any(t.startswith("mean depth") and "bases ≥1×" in t and ("Coverage class" in t or "Assembly:" in t) for t in texts)
+    rtexts = [i.toPlainText() for i in v._right_scene.items() if isinstance(i, QGraphicsTextItem)]
+    assert any(t.startswith("≥10×") for t in rtexts) and any(t.startswith("≥3×") for t in rtexts)

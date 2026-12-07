@@ -160,6 +160,7 @@ class TestReentrantStartStatsDoesNotOrphanASupersededWorker:
 
         panel = CommunityAnalysisPanel()
         panel._all_samples = ["s1", "s2"]
+        panel._matrix_samples = ["s1", "s2"]      # the stats use the samples that entered the matrix
         panel._grouping = {"s1": "G1", "s2": "G2"}
         # taxa (rows) x samples (columns) -- matches compute_distance's
         # expected orientation, one column per sample in panel._all_samples.

@@ -813,7 +813,7 @@ def write_viewer_sqlite(
             "coarse_expected_200": getattr(s, "coarse_expected_200", 0.0),
             "coarse_max_gap_200": getattr(s, "coarse_max_gap_200", 0.0),
             "coarse_n_reads": getattr(s, "coarse_n_reads", 0),
-            # Exact primary-reference coverage fractions for the assembly tier (display only;
+            # Exact primary-reference coverage fractions for the coverage class (display only;
             # -1 = not computed, i.e. older run or relic_lca without W12_relic_lca_patch)
             "coarse_cov_ge1": getattr(s, "coarse_cov_ge1", -1.0),
             "coarse_cov_ge3": getattr(s, "coarse_cov_ge3", -1.0),
@@ -2253,11 +2253,19 @@ class ViewerDB:
                       "composite_authenticity_v2",
                       "max_per_ref_ses", "barcode_fraction", "coverage_gini",
                       "stack_excess_score", "stack_excluded_breadth",
-                      "direct_conflicted_fraction", "frac_reads_24_30bp", "median_frag_len",
+                      "frac_reads_24_30bp", "median_frag_len",
                       "proportion_posterior_mean", "proportion_ci_low", "proportion_ci_high",
                       "terminus_ct_5p", "terminus_ga_3p",
                       "max_terminus_ct_5p", "max_terminus_ga_3p"]:
                 m[k] = max(float(m.get(k) or 0), float(metrics.get(k) or 0))
+            # Display-side merge only (nothing stored changes): direct_conflicted_fraction is undefined for a sample in which
+            # the node has no direct reads (windows_rank_promote zeroes direct_hard_reads but can leave a stale fraction), so
+            # such a sample must not feed the max.  A sample that does not record direct_hard_reads (old file) still counts.
+            if metrics.get("direct_hard_reads") is None or int(metrics.get("direct_hard_reads") or 0) > 0:
+                m["direct_conflicted_fraction"] = max(float(m.get("direct_conflicted_fraction") or 0),
+                                                      float(metrics.get("direct_conflicted_fraction") or 0))
+            else:
+                m.setdefault("direct_conflicted_fraction", 0.0)
             # Bool "supported/flagged if true in ANY sample" fields.
             for k in ["eco_support", "pal_support", "fos_support", "windows_capped",
                       "short_fragment_only", "eco_implausibility_flag", "organelle_gap_flag",

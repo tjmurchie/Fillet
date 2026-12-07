@@ -1565,7 +1565,7 @@ def test_kingdom_animals():
 # assembly_readiness: get_assembly_candidates
 # ──────────────────────────────────────────────────────────────
 
-# W15 (2026-11-26): since the assembly tier was redefined (W12) the tier is the EXACT base-level depth of the
+# W15 (2026-11-26): since the coverage class was redefined (W12) the tier is the EXACT base-level depth of the
 # primary reference: A = >=80% of bases at >=3x; B = >=80% at >=1x or >=50% at >=3x (not A); C = >=50% at >=1x
 # (not A/B); D = below that; '?' when the taxon has < 10 direct reads or no alignment coordinates. The fixture
 # below carries real alignment coordinates (payload_json best_subject_id/best_sstart/best_send/best_slen) so each
@@ -1690,7 +1690,7 @@ def test_assembly_tier_boundaries_exact():
 def test_get_candidates_basic(cov_db_path):
     candidates = get_assembly_candidates(cov_db_path, min_tier="C")
     assert len(candidates) >= 1
-    # E. coli: 96 coordinate-bearing reads on one 1 kb reference, ~5x over >90% of it -> Tier A (bacteria)
+    # E. coli: 96 coordinate-bearing reads on one 1 kb reference, ~5x over >90% of it -> coverage class A (bacteria)
     ecoli = next((c for c in candidates if "coli" in c.taxon_name.lower()), None)
     assert ecoli is not None
     assert ecoli.tier == "A"
@@ -1793,7 +1793,7 @@ def test_format_candidates_table(cov_db_path):
     assert len(candidates) > 0
     out = format_candidates_table(candidates, fmt="table")
     assert "Assembly Readiness" in out
-    assert "Tier" in out
+    assert "Class" in out and "Tier" not in out
 
 def test_format_candidates_tsv(cov_db_path):
     candidates = get_assembly_candidates(cov_db_path, min_tier="C")

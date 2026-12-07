@@ -509,7 +509,7 @@ def test_scoped_matrix_leaf_priority_keeps_parent_direct_reads():
     assert len(taxa) == 2
     genus_row = next(i for i, t in enumerate(taxa) if "Bacillaceae" in t)
     species_row = next(i for i, t in enumerate(taxa) if t == "Bacillus anthracis")
-    assert "unresolved to species" in taxa[genus_row]
+    assert "unresolved below genus" in taxa[genus_row]   # label names the rank (it said "species" under any scope)
     assert mat[genus_row, 0] == 30       # the genus's OWN direct reads, not the 50-read rollup
     assert mat[species_row, 0] == 20     # the child's own reads, unaffected
     assert mat.sum() == 50                # total sample depth preserved, no double-count
@@ -596,7 +596,8 @@ def test_shannon_known():
 def test_shannon_zero():
     col = np.array([0, 0, 0], dtype=np.int64)
     vals = alpha_diversity(col.reshape(3, 1), "Shannon H′")
-    assert vals[0] == pytest.approx(0.0)
+    # 1.1.1 (C5): a sample with no reads has no defined diversity (NaN), like Simpson (was the maximum 1.0)
+    assert np.isnan(vals[0])
 
 
 def test_simpson_known():
@@ -1162,8 +1163,10 @@ def test_tier_zero_excluded_from_strictest_filter():
     assert _passes_auth(_node(0), "Strictest (Tier 1 only)") is False
 
 
-def test_tier_zero_included_under_all_assigned():
-    assert _passes_auth(_node(0), "All assigned") is True
+def test_tier_zero_excluded_even_under_all_assigned():
+    # 1.1.1 (C3): T6 / tier 0 (flagged, blank-associated, or user-marked) is never admitted, whatever else is chosen
+    assert _passes_auth(_node(0), "All assigned") is False
+    assert _passes_auth(_node(6), "All assigned") is False
 
 
 def test_tier_one_still_passes_supported_filter():

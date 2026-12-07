@@ -1148,6 +1148,7 @@ class DamagePanel(QWidget):
     """mapDamage-style per-position C→T / G→A + FLD damage panel."""
 
     load_finished  = Signal()
+    load_started   = Signal()            # a load cycle began (lets the main window register panel-own reloads)
     progress       = Signal(int, int)    # (current_step, total_steps) — forwarded from worker
     # Emitted after a successful load: (primary_taxid, per_sample_ct_pos1_dict)
     # per_sample_ct_pos1_dict = {sample_id: ct_pos1_rate}  (C→T rate at 5′ pos-1)
@@ -1381,6 +1382,7 @@ class DamagePanel(QWidget):
         self._taxon_name = taxon_name
         self._primary_taxid = taxids[0] if taxids else ""
         self._load_finished_emitted = False   # arm the guard for this load cycle
+        self.load_started.emit()
         self._load_gen = getattr(self, "_load_gen", 0) + 1     # W56: results of superseded loads are ignored
         gen = self._load_gen
         thread = QThread()                       # W66: unparented + process-wide graveyard (see load_guard)

@@ -412,7 +412,7 @@ class TestCalledGui:
             "metrics": {"by_sample": {}, "simulation_category": "pTP", "simulation_colour_basis": "truth"},
         }, depth=0)
         assert "legacy truth-based colouring; re-score to enable called-here colouring" in \
-            TaxonGraphicsTree._build_tooltip(n)
+            TaxonGraphicsTree._build_tooltip(n).replace("<br>", " ")      # long lines are wrapped with <br> (1.1.1)
 
     def test_details_panel_shows_both_blocks(self):
         from fillet.gui.main_window import TaxonDetailPanel

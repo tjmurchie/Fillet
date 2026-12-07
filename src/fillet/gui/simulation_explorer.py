@@ -55,7 +55,8 @@ from .main_window import (
     SIM_FP_SEVERE_SPECIES, SIM_FP_SEVERE_ANCESTRAL,
 )
 from .explainer_widgets import ExplainerButton
-from .simulation_panel import SimulationBreakdownPanel, aggregate_simulation_summary
+from .simulation_panel import (SimulationBreakdownPanel, aggregate_simulation_summary, fit_header_widths,
+                               lineage_recall_of)
 from ..simulation import _NEAR_TP_RANKS, _MODERATE_RANKS
 
 # Metrics shown in the Origin-vs-Called comparison table -- the closest
@@ -82,6 +83,7 @@ _ORIGIN_VS_CALLED_FIELDS = [
 # simulation.py's own rank sets (the same ones categorize_call() checks) so
 # a "genus-level" FP here means exactly what it means in the per-read
 # category, not a second competing taxonomic-distance scale.
+_MAX_PAIR_ROWS = 100     # rows of the Severity Breakdown table (the chart and the totals count every pair)
 _SEVERITY_TIER_ORDER = ["genus-level", "family/order/class", "phylum+ (severe)", "no shared rank"]
 _SEVERITY_TIER_COLORS = {
     "genus-level": "#f5b942",
@@ -91,12 +93,19 @@ _SEVERITY_TIER_COLORS = {
 }
 
 
-def _severity_tier(rank: Optional[str]) -> str:
+def _severity_tier(rank: Optional[str], category: Optional[str] = None) -> str:
+    """Severity band of one FP pair, from its LCA rank with the rank sets categorize_call() uses. A rank outside both
+    sets (an unranked "clade" / "no rank" LCA, which spans anything from a few orders to a whole kingdom) is decided by
+    *category*, the stored grade of the pair's reads: categorize_call() grades such a call FP_moderate when its TAS is high
+    enough, which the rank name alone cannot tell, so the band must not contradict it. Without *category* those read as
+    severe (the old behaviour)."""
     if rank is None:
         return "no shared rank"
     if rank in _NEAR_TP_RANKS:
         return "genus-level"
     if rank in _MODERATE_RANKS:
+        return "family/order/class"
+    if category == "FP_moderate":
         return "family/order/class"
     return "phylum+ (severe)"
 
@@ -157,6 +166,27 @@ def _cat_color(cat: str) -> str:
     return c.name() if c is not None else "#7890a0"
 
 
+def scorecard_summary_text(agg: Dict[str, float]) -> str:
+    """The Scorecard's one-line run summary. The denominators are spelled out: every figure covers ALIGNED, eligible
+    reads (a read that never aligned has no assignment row; TN duplicates are excluded); SI2: when the file knows the
+    input read counts, the never-aligned reads and the input-based recall / TAS follow."""
+    text = (
+        f"{agg['n_taxa']:,} simulated taxa · {agg['total_sim']:,} simulated reads "
+        f"({agg.get('n_eligible', 0):,} aligned, eligible) · "
+        f"classification rate {agg['overall_recall']:.3f} (of aligned, eligible reads) · "
+        f"mean lineage recall {agg.get('mean_recall', 0.0):.3f} · mean divergence {agg['mean_div']:.3f} · "
+        f"mean TAS {agg['mean_tas']:.3f}"
+    )
+    if agg.get("has_input"):
+        n_in, n_never = int(agg["n_input"]), int(agg["n_never_aligned"])
+        pct = 100.0 * n_never / n_in if n_in else 0.0
+        text += (
+            f" · NEVER ALIGNED {n_never:,} of {n_in:,} input reads ({pct:.1f}%), not in the figures above · "
+            f"Classification rate of input {agg['recall_of_input']:.3f} · TAS of input {agg['mean_tas_of_input']:.3f}"
+        )
+    return text
+
+
 def _with_help(label: QLabel, explainer_id: str) -> QWidget:
     """A section heading with its '?' button (opens the Fillet Manual page ``explainer_id``) on the right."""
     host = QWidget()
@@ -169,8 +199,11 @@ def _with_help(label: QLabel, explainer_id: str) -> QWidget:
     return host
 
 
-def _worst_evidence_tier(db, taxid: str) -> Optional[int]:
-    """Weakest evidence tier (T1 strongest, T6 flagged; tier 0 of older files counts as 6) of a taxon over its samples."""
+def _worst_evidence_tier(db, taxid: str, user_t6=None) -> Optional[int]:
+    """Weakest evidence tier (T1 strongest, T6 flagged; tier 0 of older files counts as 6) of a taxon over its samples.
+    A taxon the user marked T6 in the viewer (*user_t6*: taxids) is T6, as everywhere else in the app."""
+    if user_t6 and str(taxid) in {str(t) for t in user_t6}:
+        return 6
     try:
         rows = db.con.execute("SELECT metrics_json FROM summary WHERE taxid=?", (taxid,)).fetchall()
     except Exception:
@@ -259,17 +292,16 @@ class ScorecardPanel(QWidget):
 
         specs = [
             ("recall_divergence", "Recall vs Divergence",
-             "Each point is one simulated taxon. Diagonal lines are TAS "
-             "isocontours (TAS = recall − divergence). Green zone = recall "
-             "≥ 0.85 and divergence ≤ 0.15 (\"ideal\")."),
+             "One point per simulated taxon: mean lineage recall (x) vs divergence (y). Diagonals are TAS "
+             "contours (TAS = recall − divergence). Green = recall ≥ 0.85, divergence ≤ 0.15. Aligned, eligible reads."),
             ("tas_category_counts", "Read fate by category (counts)",
              "Total simulated reads in this run, stacked by outcome category."),
             ("mean_tas_per_sample", "Mean TAS per sample",
              "Read-weighted mean Taxonomic Accuracy Score for each sample "
              "in this run."),
             ("recall_vs_fp", "Recall vs FP fraction",
-             "Each point is one simulated taxon: recall (x) vs the fraction "
-             "of its simulated reads that were FP_moderate/FP_severe (y)."),
+             "One point per simulated taxon: classification rate (x) vs the fraction of its aligned, eligible "
+             "reads that were FP_moderate/FP_severe (y)."),
             ("tas_category_pct", "Read fate by category (% of reads)",
              "Same breakdown as the counts figure, normalised to % of this "
              "run's total simulated reads."),
@@ -282,7 +314,7 @@ class ScorecardPanel(QWidget):
             lbl = QLabel(title)
             lbl.setStyleSheet("color: #90caf9; font-size: 8pt; font-weight: bold;")
             box_lay.addWidget(_with_help(lbl, "sim.scorecard"))
-            fig = Figure(figsize=(5, 3.4), facecolor="#0d1220")
+            fig = Figure(figsize=(5, 3.4), facecolor="#0d1220", layout="constrained")   # axis labels never clipped
             canvas = FigureCanvas(fig)
             canvas.setMinimumSize(380, 280)
             canvas.setToolTip(tip)
@@ -314,11 +346,7 @@ class ScorecardPanel(QWidget):
 
         summary = self._db.simulation_summary()
         agg = aggregate_simulation_summary(summary)
-        self._summary_lbl.setText(
-            f"{agg['n_taxa']:,} simulated taxa · {agg['total_sim']:,} simulated reads · "
-            f"overall recall {agg['overall_recall']:.3f} · mean divergence {agg['mean_div']:.3f} · "
-            f"mean TAS {agg['mean_tas']:.3f}"
-        )
+        self._summary_lbl.setText(scorecard_summary_text(agg))
 
         cross_method_csv = _find_classifier_tas_summary(self._db_path)
         self._render_recall_divergence(summary, cross_method_csv)
@@ -346,8 +374,13 @@ class ScorecardPanel(QWidget):
         ax = fig.add_subplot(111)
         self._style_ax(ax)
 
+        from matplotlib.lines import Line2D
+        legend_extra: list = []
         taxids = list(summary.keys())
-        recalls = [float(summary[t].get("recall") or 0) for t in taxids]
+        # SI1: x = mean LINEAGE recall (= mean TAS + divergence), the quantity the "TAS = recall - divergence" contours
+        # assume; NOT the classification rate (summary["recall"]), which put a wrong-species point on the wrong contour.
+        recalls = [lineage_recall_of(summary[t]) for t in taxids]
+        never = [int(summary[t].get("n_never_aligned") or 0) > 0 for t in taxids]
         divs = [float(summary[t].get("divergence") or 0) for t in taxids]
         n_sim = [max(1, int(summary[t].get("n_simulated") or 1)) for t in taxids]
         max_n = max(n_sim) if n_sim else 1
@@ -363,7 +396,13 @@ class ScorecardPanel(QWidget):
 
         ax.scatter(recalls, divs, s=sizes, c="#3498e0", alpha=0.75,
                    edgecolors="#0d1220", linewidths=0.5, zorder=3)
-        ax.text(0.02, 0.98, "dot size ∝ simulated reads", transform=ax.transAxes,
+        if any(never):      # SI2: taxa that have reads which never aligned (not in the figures) get an orange ring
+            ax.scatter([r for r, nv in zip(recalls, never) if nv], [d for d, nv in zip(divs, never) if nv],
+                       s=[s_ + 40 for s_, nv in zip(sizes, never) if nv], facecolors="none", edgecolors="#f5b942",
+                       linewidths=1.0, zorder=4, label="has never-aligned reads (not plotted)")
+            legend_extra.append(Line2D([], [], marker="o", linestyle="none", markersize=5, markerfacecolor="none",
+                                       markeredgecolor="#f5b942", label="has never-aligned reads (not plotted)"))
+        ax.text(0.02, 0.98, "dot size ∝ simulated reads · over aligned, eligible reads", transform=ax.transAxes,
                 fontsize=5.5, color="#7890a0", ha="left", va="top")
 
         if cross_method_csv:
@@ -383,14 +422,18 @@ class ScorecardPanel(QWidget):
                         continue
                 if other_x:
                     ax.scatter(other_x, other_y, s=30, c="#e08028", alpha=0.5,
-                               marker="^", edgecolors="#0d1220", linewidths=0.4,
-                               zorder=2, label="other classifiers (context only)")
-                    ax.legend(fontsize=5.5, framealpha=0.25, facecolor="#1c2536",
-                              edgecolor="#2c3a4a", loc="upper right")
+                               marker="^", edgecolors="#0d1220", linewidths=0.4, zorder=2)
+                    legend_extra.append(Line2D([], [], marker="^", linestyle="none", markersize=5,
+                                               markerfacecolor="#e08028", markeredgecolor="#0d1220", alpha=0.7,
+                                               label="other classifiers (context only)"))
             except Exception:
                 pass  # cross-method overlay is best-effort only
+        if legend_extra:
+            # small fixed-size proxy markers (the scatter handles are drawn at data-point size) and theme-coloured text
+            ax.legend(handles=legend_extra, fontsize=5.5, framealpha=0.25, facecolor="#1c2536", edgecolor="#2c3a4a",
+                      labelcolor="#e6edf3", loc="upper right")
 
-        ax.set_xlabel("Recall")
+        ax.set_xlabel("Mean lineage recall")
         ax.set_ylabel("Divergence")
         ax.set_xlim(-0.05, 1.05)
         ax.set_ylim(-0.05, max(0.72, (max(divs) if divs else 0.1) * 1.15))
@@ -417,9 +460,8 @@ class ScorecardPanel(QWidget):
         ax.set_xticks([0])
         ax.set_xticklabels(["reads"])
         ax.set_ylabel("Reads")
-        ax.legend(fontsize=5.5, framealpha=0.6, facecolor="#1c2536",
+        ax.legend(fontsize=5.5, framealpha=0.6, facecolor="#1c2536", labelcolor="#e6edf3",
                   edgecolor="#2c3a4a", loc="center left", bbox_to_anchor=(1.0, 0.5))
-        fig.subplots_adjust(right=0.68)
         self._canvases["tas_category_counts"].draw()
 
     def _render_mean_tas_per_sample(self) -> None:
@@ -455,17 +497,19 @@ class ScorecardPanel(QWidget):
         recalls, fp_fracs, sizes = [], [], []
         for d in summary.values():
             n_sim = max(1, int(d.get("n_simulated") or 1))
+            # SI3: the FP fraction is over ELIGIBLE reads (n_simulated minus TN duplicates), like every other rate here
+            n_elig = max(1, int(d.get("n_simulated") or 0) - int(d.get("n_TN") or 0))
             fp = int(d.get("n_FP_moderate") or 0) + int(d.get("n_FP_severe") or 0)
             recalls.append(float(d.get("recall") or 0))
-            fp_fracs.append(fp / n_sim)
+            fp_fracs.append(fp / n_elig)
             sizes.append(20 + 180 * (n_sim / max(1, max_n_sim)) ** 0.5)
         ax.fill_between([0.7, 1.02], -0.02, 0.05, color="#2ecc71", alpha=0.08, zorder=0)
         ax.scatter(recalls, fp_fracs, s=sizes, c="#e74c3c", alpha=0.7,
                    edgecolors="#0d1220", linewidths=0.5, zorder=3)
         ax.text(0.02, 0.98, "dot size ∝ simulated reads", transform=ax.transAxes,
                 fontsize=5.5, color="#7890a0", ha="left", va="top")
-        ax.set_xlabel("Recall")
-        ax.set_ylabel("FP fraction of simulated reads")
+        ax.set_xlabel("Classification rate (aligned, eligible reads with any call)")
+        ax.set_ylabel("FP fraction of aligned, eligible reads")
         ax.set_xlim(-0.05, 1.05)
         ax.set_ylim(-0.02, max(0.3, (max(fp_fracs) if fp_fracs else 0.1) * 1.15))
         self._canvases["recall_vs_fp"].draw()
@@ -493,9 +537,8 @@ class ScorecardPanel(QWidget):
         ax.set_xticklabels(["reads"])
         ax.set_ylabel("% of simulated reads")
         ax.set_ylim(0, 100)
-        ax.legend(fontsize=5.5, framealpha=0.6, facecolor="#1c2536",
+        ax.legend(fontsize=5.5, framealpha=0.6, facecolor="#1c2536", labelcolor="#e6edf3",
                   edgecolor="#2c3a4a", loc="center left", bbox_to_anchor=(1.0, 0.5))
-        fig.subplots_adjust(right=0.68)
         self._canvases["tas_category_pct"].draw()
 
 
@@ -586,6 +629,8 @@ class FPExplorerPanel(QWidget):
         self._magnets_table.setColumnWidth(1, 80)
         self._magnets_table.setColumnWidth(2, 90)
         self._magnets_table.setColumnWidth(3, 80)
+        self._magnets_table.setColumnWidth(4, 130)
+        fit_header_widths(self._magnets_table)
         self._magnets_table.cellClicked.connect(self._on_magnet_clicked)
         top_lay.addWidget(self._magnets_table)
         splitter.addWidget(top)
@@ -622,6 +667,7 @@ class FPExplorerPanel(QWidget):
         self._compare_table.setColumnCount(3)
         self._compare_table.setHorizontalHeaderLabels(["Metric", "Origin (true)", "Called (FP)"])
         self._compare_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
+        self._compare_table.horizontalHeader().setMinimumSectionSize(64)   # "Metric" must not be cut in a narrow window
         self._compare_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeToContents)
         self._compare_table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeToContents)
         self._compare_table.setEditTriggers(QTableWidget.NoEditTriggers)
@@ -688,6 +734,7 @@ class FPExplorerPanel(QWidget):
         ])
         self._reads_table.horizontalHeader().setSectionResizeMode(QHeaderView.Interactive)
         self._reads_table.horizontalHeader().setStretchLastSection(True)
+        fit_header_widths(self._reads_table, {c: 90 for c in range(len(self._read_cols))})
         self._reads_table.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
         self._reads_table.setSelectionBehavior(QTableWidget.SelectRows)
         self._reads_table.setEditTriggers(QTableWidget.NoEditTriggers)
@@ -930,7 +977,7 @@ class FPExplorerPanel(QWidget):
         _lbl.setToolTip("Weakest evidence tier over the taxon's samples; a tally of evidence lines, not an authenticity verdict.")
         self._compare_table.setItem(row, 0, _lbl)
         for col, tx in ((1, origin_taxid), (2, self._selected_called_taxid)):
-            t = _worst_evidence_tier(self._db, str(tx))
+            t = _worst_evidence_tier(self._db, str(tx), getattr(self, "_user_t6", None))
             it = QTableWidgetItem(f"T{t}" if t is not None else "—")
             it.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
             if t is not None and (t in (1, 2, 3, 4, 5, 6)):
@@ -1162,7 +1209,7 @@ class SeverityBreakdownPanel(QWidget):
         pairs: List[dict] = []
         for r, (true_taxid, called_taxid) in zip(confusion_rows, pair_ids):
             n = int(r["n"])
-            tier = _severity_tier(ranks.get((true_taxid, called_taxid)))
+            tier = _severity_tier(ranks.get((true_taxid, called_taxid)), r.get("category"))
             tier_totals[tier] += n
             pairs.append({
                 "tier": tier, "true_taxid": true_taxid, "called_taxid": called_taxid,
@@ -1195,7 +1242,11 @@ class SeverityBreakdownPanel(QWidget):
         self._canvas.draw()
 
         self._pairs_table.setSortingEnabled(False)
-        top_pairs = self._pairs[:100]
+        top_pairs = self._pairs[:_MAX_PAIR_ROWS]
+        if len(self._pairs) > _MAX_PAIR_ROWS:
+            self._summary_lbl.setText(
+                self._summary_lbl.text()
+                + f" The table lists the top {_MAX_PAIR_ROWS} of {len(self._pairs):,} pairs; the chart counts all of them.")
         self._pairs_table.setRowCount(len(top_pairs))
         for row, p in enumerate(top_pairs):
             item_tier = QTableWidgetItem(p["tier"])
@@ -1234,6 +1285,12 @@ class CrossScenarioPanel(QWidget):
         ("mean_tas", "Mean TAS", "{:.3f}"),
         ("fp_fraction", "FP fraction", "{:.3f}"),
     ]
+    # SI3: the denominators, stated once (header tooltips): everything is over aligned, eligible reads
+    _METRIC_TIPS = {
+        "Recall": "Classification rate: share of aligned (eligible) reads that got any call. Not lineage recall.",
+        "Mean TAS": "Read-weighted mean TAS over aligned (eligible) reads; never-aligned reads are not included.",
+        "FP fraction": "FP_moderate + FP_severe reads as a share of aligned (eligible) reads (TN duplicates excluded).",
+    }
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -1268,6 +1325,10 @@ class CrossScenarioPanel(QWidget):
         cols = ["Scenario"] + [label for _, label, _ in self._METRIC_COLS]
         self._table.setColumnCount(len(cols))
         self._table.setHorizontalHeaderLabels(cols)
+        for i, name in enumerate(cols):
+            hi = self._table.horizontalHeaderItem(i)
+            if hi is not None and name in self._METRIC_TIPS:
+                hi.setToolTip(self._METRIC_TIPS[name])
         self._table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
         for i in range(1, len(cols)):
             self._table.horizontalHeader().setSectionResizeMode(i, QHeaderView.ResizeToContents)
@@ -1312,7 +1373,9 @@ class CrossScenarioPanel(QWidget):
     def _make_scenario_entry(self, db, path: str, is_current: bool = False) -> dict:
         summary = db.simulation_summary()
         agg = aggregate_simulation_summary(summary)
-        fp_fraction = (agg["total_fp"] / agg["total_sim"]) if agg.get("total_sim") else 0.0
+        # SI3: over ELIGIBLE reads (total simulated minus TN duplicates), the same denominator as the recall / TAS columns
+        eligible = agg.get("n_eligible") or 0
+        fp_fraction = (agg["total_fp"] / eligible) if eligible > 0 else 0.0
         label = os.path.basename(path) if path else "(unsaved)"
         if is_current:
             label += " (current)"
@@ -1371,7 +1434,9 @@ class CrossScenarioPanel(QWidget):
             ax.set_xticks(range(len(labels)))
             ax.set_xticklabels(labels, rotation=30, ha="right", fontsize=6, color="#e6edf3")
             ax.set_ylabel("Mean TAS", fontsize=7, color="#e6edf3")
-            ax.set_ylim(0, 1.0)
+            # SI3: keep a NEGATIVE mean TAS visible (the axis used to start at 0 and cut it off)
+            ax.set_ylim(min(0.0, min(values) * 1.1), 1.0)
+            ax.axhline(0.0, color="#7890a0", linewidth=0.6)
         else:
             ax.text(0.5, 0.5, "No scenarios loaded", ha="center", va="center",
                     transform=ax.transAxes, color="#7890a0")
@@ -1419,6 +1484,10 @@ class SimulationExplorerWindow(QWidget):
 
         self._db_path: str = ""
         self._db = None
+
+    def set_user_t6(self, taxids) -> None:
+        """The user's T6 marks of the open file (taxids): the FP Explorer's evidence-tier row shows them as T6."""
+        self._fp_explorer._user_t6 = {str(t) for t in (taxids or ())}
 
     def set_db(self, db, db_path: str) -> None:
         self._db = db

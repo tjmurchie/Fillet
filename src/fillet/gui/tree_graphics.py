@@ -33,6 +33,18 @@ from .spider_widget import _zone_solid as _spider_zone_solid
 # global) so set_spoke_context() can rebind it without a `global` statement.
 _SPOKE_CTX: list = [None]
 
+# Longest line (in characters, whole row including the label column) of a node tooltip; long values are wrapped with
+# explicit <br> so the tooltip stays about 480 px wide instead of running across monitors.
+TOOLTIP_WRAP_CHARS = 64
+
+
+def _wrap_html(text: str, width: int) -> str:
+    """HTML-escape ``text`` and word-wrap it at ``width`` characters using explicit <br> (words are never split)."""
+    import html as _h
+    import textwrap as _tw
+    lines = _tw.wrap(str(text), width=max(10, int(width)), break_long_words=False, break_on_hyphens=False) or [""]
+    return "<br>".join(_h.escape(ln, quote=False) for ln in lines)
+
 
 def set_spoke_context(ctx) -> None:
     """Register the SpokeContext used by every mini spider glyph built after this call."""
@@ -210,11 +222,16 @@ class _LayoutNode:
         # Conflicted-read fraction — fraction of direct reads with cross-clade hits.
         # Near 0 = clean clade assignment; near 1 = reads hit multiple distant taxa (FP risk).
         # Aggregated across samples: max conflicted fraction seen in any sample.
-        _dcf = float(m.get("direct_conflicted_fraction") or 0.0)
+        # A stored direct_hard_reads of 0 means "no direct reads": the fraction is undefined there, and the engine can leave a
+        # stale value behind (windows_rank_promote zeroes the direct counts only, relic_lca.py:7008), so it is ignored.
+        def _no_direct(d) -> bool:
+            return d.get("direct_hard_reads") is not None and int(d.get("direct_hard_reads") or 0) == 0
+        _dcf = 0.0 if _no_direct(m) else float(m.get("direct_conflicted_fraction") or 0.0)
         if _dcf == 0.0:
             _by_s = m.get("by_sample") or {}
             _dcf = max(
-                (float((sm or {}).get("direct_conflicted_fraction") or 0.0) for sm in _by_s.values()),
+                (float((sm or {}).get("direct_conflicted_fraction") or 0.0) for sm in _by_s.values()
+                 if not _no_direct(sm or {})),
                 default=0.0,
             )
         self.direct_conflicted_fraction: float = _dcf
@@ -775,14 +792,10 @@ def _metric_color(
         post = float(m.get("mean_posterior") or 0)
         if node.reads == 0:
             return C_BORDER
-        from ..posterior_zones import HIGH_MIN, MODERATE_MIN, LOW_MIN   # W55: the one posterior colour scheme
-        if post >= HIGH_MIN:
-            return C_GREEN
-        if post >= MODERATE_MIN:
-            return C_YELLOW
-        if post >= LOW_MIN:      # was 0.4 here while every other view used 0.5
-            return C_ORANGE
-        return C_RED
+        # ONE scale: the node's Posterior SPOKE value ((mean posterior - 0.80) / 0.20) painted with the spoke's own
+        # five zone colours, exactly like the RELIC wedge and the Authentication tab's posterior plot.
+        from ..authenticity_spokes import posterior_spoke_value
+        return _spider_zone_solid(posterior_spoke_value(post))
     if color_by in _SIM_COLOR_MODES:
         _cat, _spec, _called, _mixed = node.sim_effective()
         if _cat is None:
@@ -1051,13 +1064,15 @@ class _NodeItem(QGraphicsEllipseItem):
             sp = event.screenPos()
             # screenPos() returns QPoint in some PyQt5 builds, QPointF in others
             pos = sp.toPoint() if hasattr(sp, "toPoint") else sp
-            QToolTip.showText(pos, tip)
+            from .tooltip_manager import show_text as _show_text
+            _show_text(pos, tip, self.scene().views()[0].viewport() if self.scene() and self.scene().views() else None)
         super().hoverEnterEvent(event)
 
     def hoverLeaveEvent(self, event) -> None:
         self._hovered = False
         self.update()
-        QToolTip.hideText()
+        from .tooltip_manager import hide_text as _hide_text
+        _hide_text()
         super().hoverLeaveEvent(event)
 
     def set_search_match(self, matched: bool) -> None:
@@ -2782,14 +2797,26 @@ class TaxonGraphicsTree(QGraphicsView):
                 else:   # W41b (A1/B11): c6 label + the actual reason (cap / unmet line); blank rows say 'blank control (not graded)'
                     from ..authenticity_spokes import node_tier_short as _nts
                     tier_label = f"Evidence tier {auth_tier} — {_nts(dict(m, authenticity_tier=auth_tier), _SPOKE_CTX[0])}"
-                tier_label +=f" ({_frac} lines met" + (", provisional scheme" if _sch in ("c5", "c6") else ", legacy scheme") + ")"
+                _tier_tail = f"{_frac} lines met" + (", provisional scheme" if _sch in ("c5", "c6") else ", legacy scheme")
             except Exception:
-                pass
+                _tier_tail = ""
             from .. import user_tier as _ut
             if _ut.is_user_set(m):      # the user's own T6 mark: say so, and what the computed tier was
                 tier_label = f"Evidence tier {auth_tier} — set by you ({_ut.user_tier_text(m)}); right-click to restore"
-            badge_str = f"{_glyph}  {tier_label}" if _glyph else tier_label
-            rows.append(_row("Evidence tier", badge_str))
+                _tier_tail = ""
+            # Short header (glyph + tier + short wording), then the detail ([reason], n lines met) wrapped below it,
+            # so no line of the tooltip is longer than TOOLTIP_WRAP_CHARS (nothing is dropped).
+            _head, _sep, _why = tier_label.rpartition(" [")
+            if _sep and _why.endswith("]"):
+                _why = _why[:-1]
+            else:
+                _head, _why = tier_label, ""
+            _head_html = _wrap_html(_head, TOOLTIP_WRAP_CHARS - 4)
+            rows.append(_row("Evidence tier", f"{_glyph}  {_head_html}" if _glyph else _head_html))
+            if _why:
+                rows.append(_row("", "Reason: " + _wrap_html(_why, TOOLTIP_WRAP_CHARS - 12)))
+            if _tier_tail:
+                rows.append(_row("", _wrap_html(_tier_tail, TOOLTIP_WRAP_CHARS - 12)))
 
         # Caption card for the rim badges: one row per active non-tier family, with the very glyph the tree draws.
         _FAM_ROW = {"review": "Your review", "context": "Context", "caveat": "Caveat"}
@@ -2850,7 +2877,7 @@ class TaxonGraphicsTree(QGraphicsView):
             flag_lines = []
             for f in node.flags:
                 desc = TaxonGraphicsTree._FLAG_DESCRIPTIONS.get(f, f)
-                flag_lines.append(f"⚑ {desc}")
+                flag_lines.append("⚑ " + _wrap_html(desc, TOOLTIP_WRAP_CHARS - 2))
             flags_row = (
                 f'<tr><td colspan="2" style="color:{WARN}; padding-top:6px;">'
                 + "<br>".join(flag_lines) + "</td></tr>"
@@ -2875,14 +2902,14 @@ class TaxonGraphicsTree(QGraphicsView):
                 rows.append(_row("", p))
         elif node.simulation_colour_basis == "truth" and node.simulation_category:
             rows.append(_row("Sim. colour",
-                             "legacy truth-based colouring; re-score to enable called-here colouring",
+                             _wrap_html("legacy truth-based colouring; re-score to enable called-here colouring",
+                                        TOOLTIP_WRAP_CHARS - 14),
                              WARN))
 
         deconv_row = ""   # (deconvolution is now one of the "Caveat" rows of the caption card above)
 
         return (
-            f'<table style="font-family:Consolas,monospace; font-size:9pt; '
-            f'white-space:nowrap;">'
+            f'<table style="font-family:Consolas,monospace; font-size:9pt;">'
             f'<tr><td colspan="2" style="color:#e6edf3; font-weight:bold; '
             f'font-size:10pt; padding-bottom:4px;">{node.name}</td></tr>'
             f'{"".join(rows)}{sample_rows}{flags_row}{deconv_row}'

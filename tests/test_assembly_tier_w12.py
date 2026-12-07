@@ -1,4 +1,4 @@
-"""W12: assembly tier = exact base-level coverage of the primary reference (A: >=80% at >=3x),
+"""W12: coverage class (assembly readiness) = exact base-level coverage of the primary reference (A: >=80% at >=3x),
 fixed 5-line coverage header (same font size / structure on every row), >=1x/3x/10x inset."""
 import os
 import random
@@ -33,9 +33,9 @@ def test_assembly_tier_thresholds(ge1, ge3, tier):
 
 def test_tier_text_is_honest_never_defaults_to_a():
     assert "not a candidate" in cc.assembly_tier_text(0.005, 0.0) and "3× cov 0%" in cc.assembly_tier_text(0.005, 0.0)
-    assert cc.assembly_tier_text(0.9, 0.85).startswith("Assembly: Tier A")
+    assert cc.assembly_tier_text(0.9, 0.85).startswith("Coverage class A")
     assert "n/a" in cc.assembly_tier_text(None, None)
-    assert cc.assembly_tier_criterion("A") == "Tier A: >=80% of reference at >=3x"
+    assert cc.assembly_tier_criterion("A") == "Coverage class A: >=80% of reference at >=3x"
 
 
 def test_cum_thresholds_are_1_3_10_and_exact():
@@ -102,7 +102,7 @@ def test_header_is_exactly_five_lines_with_fixed_structure(slen, n, acc):
     assert lines[1].startswith("mean depth ")
     assert lines[2].startswith("bases ≥1× ") and "≥3×" in lines[2]
     assert "longest gap" in lines[3]
-    assert lines[4].startswith("Assembly:")
+    assert lines[4].startswith(("Coverage class", "Assembly:"))
     assert all(len(x) <= dp.HEADER_MAX_CHARS for x in lines)
 
 

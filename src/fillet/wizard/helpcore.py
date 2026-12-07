@@ -30,7 +30,7 @@ SCHEME_HELP = "fillet-help"
 SCHEME_OPTION = "fillet-option"
 SCHEME_GLOSSARY = "fillet-glossary"
 SCHEMES = (SCHEME_HELP, SCHEME_OPTION, SCHEME_GLOSSARY)
-FALLBACK_REPOSITORY = "https://github.com/tjmurchie/fillet"
+FALLBACK_REPOSITORY = "https://github.com/tjmurchie/Fillet"
 
 _HTML_COMMENT = re.compile(r"<!--.*?-->\s*", re.S)
 

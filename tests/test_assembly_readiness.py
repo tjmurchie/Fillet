@@ -155,7 +155,7 @@ class TestAssessTaxonBreadthWindowSize:
     est_breadth_pct was inflated by ~20x -- a taxon covering only 16 of 330 real
     50bp windows in a 16,500bp mitogenome (4.8% true breadth) computed
     est_breadth_pct = 100% pre-fix (16/16, using the wrong 1kb-window total of
-    16), potentially misclassifying a near-empty-coverage taxon as Tier D
+    16), potentially misclassifying a near-empty-coverage taxon as class D
     ('de novo viable, very high breadth')."""
 
     def test_breadth_uses_50bp_windows_not_1kb(self):

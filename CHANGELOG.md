@@ -2,6 +2,155 @@
 
 All notable changes to Fillet are documented here.
 
+## [1.1.1] - 2026-12-07
+
+Classification and evidence-tier output are identical to 1.1.0 at default settings (verified on the Yukon and Ontario
+libraries). No classifier or tiering code was changed. The only classifier-side addition, the RefKing locus fix, is opt-in and
+OFF by default; a validation rebuild of the Australia library with the fix on reduced false-positive reads by 66% (6,771 to
+2,294; Casuarina 4,595 to 275) and raised TAS-FN by 0.004, with no T1 false positives and one new tribe-level T3 false positive
+(Ingeae). Everything else is GUI display, R export, help text and community-analysis (hidden) work.
+
+### Added
+
+- **GUI cache built by default, with a hint when it is missing** (display only; classification output is unchanged, the cache
+  is additive). New master switch `[export] gui_cache` (default true; `false` skips all four caches, the existing
+  `gui_cache_assembly/topn/damage/coverage` keys still switch off one at a time). The Assembly, Alignment, Damage and Coverage
+  caches are built as the last step of writing the `.fillet`; if the in-transaction build fails, a second attempt is made from the
+  finished file (`gui_cache.ensure_gui_cache`), and a failure only warns, it never fails the run. In the viewer, a file with no
+  cache (older files, or `gui_cache = false`) shows a small dismissible status-bar hint that node loads can be slow, with a
+  "Build GUI cache" button that runs the same builder as `fillet add-gui-cache` on a background thread (a sidecar next to the
+  file; hint plus exact command only when the folder is read-only). Without the cache the Coverage and Damage tabs read about
+  2,000 reads' payloads from disk per node (40 to 75 s on a 15 GB file on a network drive). Code: `gui_cache.py`
+  (`export_cache_names`, `missing_caches`, `has_gui_cache`, `ensure_gui_cache`), `gui/gui_cache_hint.py`, `cli.py`,
+  `gui/main_window.py`; wizard catalogue, schema and `docs/OPTIONS_REFERENCE.md` regenerated.
+- **Node-click loading policy for the bottom panels** (display only). New "On node click" setting (Always default / Ask / Manual,
+  remembered): Ask shows a small inline bar (Load, Not now, Always, Manual) when a different node is clicked, Manual never loads on a
+  click; the row above the tabs shows "not loaded for <node>", a "Load for this node" button and a visible Stop / Start button
+  (Esc and the status-bar x do the same). Nodes above 20,000 reads ask Load / Load capped / Cancel in Ask mode (existing Cap kept in
+  Always mode), and a large Top Taxa species row (e.g. ~73K reads) no longer freezes the GUI on expand: it runs on a worker thread
+  (Always/Manual) or waits for a click on its row (Ask), and can be stopped.
+- **Opt-in RefKing locus fix** (`fillet batch --refking-locus-fix`, `--refking-locus-cap N`; `RefModeConfig.refking_locus_fix`,
+  `refking_locus_cap`). OFF by default, so default behaviour and the frozen benchmark are unchanged from 1.1.0. When on, the
+  shared-DB reference selection (1) recognises plastid spacer and gene marker loci the default keyword set misses (psbA-trnH and its
+  aliases such as trnH-psbA, trnS-trnG, rpl32-trnL, atpF-atpH, trnS-psbZ, ycf6-psbM, ndhF, rps16, rpl16, rpoB, rpoC1, rpoC2,
+  ycf1, accD), which were previously dropped as short GenBank records; (2) keeps at most N records per locus per taxon (default
+  `REFKING_LOCUS_CAP_DEFAULT` = 2) with a deterministic accession tie-break; and (3) writes a locus completeness report
+  (`<prefix>.locus_completeness.json/.tsv`: loci requested, records kept and dropped per locus, loci with zero records). Motivation:
+  about 5,875 locus-lost false-positive reads (Allocasuarina psbA-trnH, surfacing as a Casuarina false positive) in the Australia and
+  Patagonia libraries. Status: validated on Australia (see above); a Patagonia validation is in progress. The option is active
+  only when `refking_locus_fix` is set, and the default will be switched on only after further validation.
+- **Core-barcode exemption (part of the opt-in locus fix; no effect when it is off).** A record whose title also names a core barcode gene (rbcL, matK, ITS or COI, e.g. "accD-rbcL intergenic spacer") is not
+  relabelled as a locus record: it stays in the ordinary barcode budget, so such taxa do not lose their core barcode class to the
+  per-locus cap. Whole-word matching is used, and isolate or clone names such as "CO1.1" are not treated as the COI gene.
+
+### Changed
+
+- T1 precision statistic in the tier explainer now matches the preprint (3 of 463 before the guard, 0 of 459 with it).
+- T1 share statement (`C6_T1_SHARE_PHRASE`, explainer page, manual Appendix A tier tables, DESIGN) updated from the 12-library numbers to the preprint's 14-library numbers (T1 37.0% of taxa and 53.9% of direct reads; per-tier counts and false-positive taxa from the preprint); wording only.
+- **Coverage tab redesigned as three columns (display only).** LEFT: the details of every reference (name and length, `cov=`
+  score, the read count (moved here from the right edge of the plot), mean depth, bases at >=1x/>=3x, bins, longest gap, the
+  coverage class) under a summary box with the score, the RELIC Coverage spoke and the project stacking metrics, each with a
+  hoverable `?` and a one-line plain-language reading (stacking flagged or not; the score and the spoke are different
+  quantities). MIDDLE: the axis, summary track and, per reference, the depth graph with the read track; the read bars now fill
+  their track and the rows fill the dock (auto row height, or a Rows: choice; many references scroll). RIGHT: a dedicated
+  fixed-width column of per-reference depth charts (bases covered at >=1x/>=3x/>=10x) aligned with the rows. The columns have
+  draggable splitter handles and scroll bars (vertical scrolling is shared), their widths and the row choice are remembered,
+  and a Summary button hides the summary box and legend. A compact always-visible legend explains every drawn element (read
+  posterior colours, depth bars, expected band, mean and 1x lines, gaps, reference lane, scale bar, summary area and stripe,
+  the depth charts, the alignment-window box), every plot part has a hover tooltip, and the PNG/SVG export now contains all
+  three columns, the legend and the summary lines. Ctrl+scroll zoom, Cap, Load entire node and A+/A- are unchanged.
+  Follow-up tweaks (display only): the summary band above the plots is compact (score and spoke on one line, the
+  plain-language line moved into the tooltips and the export) so the plots start right under the legend; each reference row
+  gives the depth graph about four fifths of the plot height and a slim read track, like the Summary chart; the left column
+  is a little wider by default.
+- **Fixed: the Coverage tab "Cov. score" no longer collapses to a red 0.00 while the rows show real coverage.** The score
+  averaged the references weighted by reference length, so a node whose reads sit on one mitogenome (1,679 of 1,716 reads)
+  plus many same-length references with 1-12 stray reads each was diluted to ~0.00 (the row said `cov=0.45`). References are
+  now weighted by their reads (one reference scores as before); with no read to score the badge reads `n/a` in a neutral
+  colour. Display only; no classification or tier changed.
+- **Coverage/assembly classes renamed from "Tier A-D" to "Coverage class A-D".** The A-D grade that says how much of a
+  reference is covered (A: at least 80% of the reference at 3x or more) was written "Tier A" to "Tier D", which collided
+  with the T1 to T6 evidence tiers. Display text only: the coverage header now reads `Coverage class A (99% at >=3x)`,
+  `Coverage class B, partial (...)`, `Coverage class C, low (...)` and `Coverage class n/a (no coverage data)` (the
+  not-a-candidate line is unchanged: `Assembly: not a candidate (...)`); the criterion tooltips read `Coverage class A: ...`;
+  the `assembly-candidates` text table says `Class A: n | Class B: n | Class D: n` and its column header `Class`; the
+  command help, the Fillet Manual, `docs/GETTING_STARTED.md` and the help/explainer text were updated to match.
+- Unchanged for output compatibility: the stored `tier` and `legacy_tier` columns and JSON keys of the
+  assembly-candidates TSV/JSON and the GUI cache (the values are still the letters A, B, C, D, `?`), and the
+  `--min-tier` option of `fillet assembly-candidates` (still A, B, C or D).
+
+### Fixed
+
+- **Analysis, Stacked Bar (AN1).** It now keeps the taxa with the MOST reads (not the first N in list order), pools the rest into an "Other" band, and Proportional normalises over all selected taxa, so the bars add up to 100% of the real reads; the R export does the same.
+- **Analysis, PCA and PCoA (AN2).** PCA plots the principal-component scores (U x S), not the unit-norm U, in the viewer and in the R export; the PCoA percentages use the positive-eigenvalue convention in both.
+- **Analysis exports (AN3).** The reproducible-code README (and a `.provenance.txt` next to a CSV) records the toolbar tier / read filter, the user-T6 marks, the ticked and unticked samples and how blanks were handled; data.csv gains a `user_t6` column; Export evidence heatmap files always uses the file currently open.
+- **Evidence heatmap (AN4).** Blank / negative-control columns are left out by default (they fed the top-N ranking and the summary rows); the GUI export follows the ticked samples; new `fillet plot --include-controls` keeps them, labelled `[blank]`.
+- **Analysis small fixes (AN5).** Bar Chart "colour by reads" no longer fails when every bar has one read or fewer; an undefined sample correlation (a constant column) is shown blank / n/a instead of 0; diversity, ordination and correlation charts say they are computed over the selected taxa only.
+- **Analysis, Stacked Bar and Bar Chart export colours.** The `taxon_color` column of the reproducible-code `data.csv` is the colour the viewer draws, not the colour of the list position: for the Stacked Bar the palette position is the rank by reads; for the Bar Chart (sorted "By reads" or "Alphabetical", with a palette active) it is the position after the sort.
+- **Analysis, PCA convention.** The viewer now standardises with the sample standard deviation (n-1), exactly like `sd()` in the exported R script, so the PC scores in R equal the viewer's up to the sign of an axis (they differed by sqrt((n-1)/n); the variance percentages were already identical); the export README states the convention.
+- **Analysis, number formatting.** Alpha Diversity (Shannon of a one-taxon sample) and the Sample Correlation heatmap no longer print "-0.00", in the viewer and in the R scripts; the R correlation heatmap prints "n/a" (not "NA") for an undefined r, as the viewer does.
+- **Analysis R templates, caption.** The long "Exploratory: raw read counts ..." caption is wrapped (it was clipped at the default 8 x 5 in) in the PCA, PCoA, Alpha Diversity, Rarefaction and Correlation scripts.
+- **Analysis, marking a taxon T6.** The refresh no longer resets the samples ticked in the Analysis panel (a ticked blank stays ticked).
+- **Analysis and Simulation panels, layout.** The Analysis global / chart option bars wrap instead of truncating ("Labe", "Redra") or overlapping, and the Scale, Reads, W and H boxes are wide enough for their text; the Coverage title elides with "..." (the full title, with the help tip, shows on hover) instead of being cut under the "?" button; Simulation tables and buttons ("Export TSV", "Open Explorer") fit their text and the FP Explorer "Metric" column is no longer cut; the Scorecard figures use constrained layout (no clipped axis labels), light legend text and small legend markers.
+- **Simulation Explorer, Recall vs Divergence (SI1).** The horizontal axis is now the mean lineage recall (mean TAS + divergence), so every point sits on its own TAS contour; it used the classification rate.
+- **Simulation Explorer, never-aligned reads (SI2).** The Scorecard line, the dock and the Recall-vs-Divergence figure show reads that never aligned, with the input-based classification rate and TAS, when the file knows the input read counts.
+- **Simulation wording.** The share of aligned, eligible reads that received any call is called "Classification rate" everywhere (the Scorecard strip and the Analysis Simulation dock, which said "Overall recall"; it is the same number), and the input-based version "Classification rate of input" / "TAS of input". It is not lineage recall, which is what the TAS contours use.
+- **Simulation Explorer, severity and wording (SI3).** Severity bands follow the stored FP grade for unranked clade / no-rank LCAs; the Near TP tooltip also covers correct calls that stopped at the genus; FP fractions use aligned, eligible reads; the cross-scenario axis shows a negative mean TAS; the 100-pair cap is stated; the FP Explorer's evidence tier honours user-T6 marks, also while it is open; denominators read "aligned (eligible) reads".
+- **One posterior scale in every display (Fig 9).** The Authentication tab's "posterior vs reads" plot coloured a taxon green at a mean posterior of 0.90 while the RELIC spider's Posterior wedge (0.80 = 0, 1.00 = 1) drew the same taxon yellow. The plot, its dashed zone lines and legend, the tree's Posterior colour mode and its legend now all take their colours and zone edges from the Posterior spoke's shared zone functions in `authenticity_spokes` (raw posterior 0.84 / 0.88 / 0.92 / 0.96 for the zone edges; the y axis stays the raw mean posterior; legend titled "Posterior (RELIC scale: 0.80 = 0, 1.00 = 1)"; because of floating point, a mean posterior of exactly 0.84, 0.88 or 0.96 sits in the zone below, so the labels read "Green > 0.96", "Yellow-green ≥ 0.92", "Yellow > 0.88", "Orange > 0.84", "Red ≤ 0.84"); the evidence tier's default 0.90 pass mark is a separate dotted line labelled "tier pass mark (default 0.90)" (the plot is not given a run's custom `c5_min_posterior`). Single-read posterior colours (coverage stripes, alignment viewer) keep their own read-level cut-offs and are labelled "read posterior".
+- **Posterior colour, NaN.** `posterior_spoke_value` now returns NaN for None, Python NaN and numpy float32 / float64 NaN alike (a float32 NaN used to come back as 1.0, so the tree's Posterior colour mode could paint a missing posterior green); it agrees with `posterior_zone` / `posterior_hex`, which already treated all of these as unknown (grey).
+- **Authentication tab, damage vs breadth dot colour.** The selected taxon's dot on the terminal C to T plot was coloured by raw bands (2 / 5 / 10 % C to T and breadth bands), so a taxon such as Panthera looked green while its Damage wedge in the RELIC chart was another zone. The dot now takes the colour of the same Damage spoke zone as the wedge (grey, and a legend entry "Damage spoke not judged / N/A (grey)", when the Damage spoke is not available); the legend lists the five Damage spoke zones; the 2 / 5 / 10 % guide lines stay but are drawn in neutral ink and labelled "raw C to T 2% / 5% / 10%" so they are not mistaken for zones; the plot help, the explainer and the overview-PDF key say so.
+- **Legend tab, Node size block.** A draggable splitter now separates the Legend entries from the Node size block, which has its own scroll bar so it can be shrunk; the position is remembered (default unchanged).
+- **Combo boxes, popups.** Every combo popup (for example "Tier (evidence)..." next to Apply / Set Color) now widens to its widest item, up to the width of its monitor, without changing the closed box.
+- **Analysis, option bar dividers and chart scroll bars.** The option-bar dividers are 1 px theme-coloured lines (never white bars on the edge of a combo box), a divider that would start a row, end a row (the next item wraps), trail the bar or follow another divider is parked, the chart's scroll bars are slim and themed, and a fixed-size chart is centred instead of sitting in the corner with its scroll bar far to the right.
+- **Tooltips on a two-monitor single screen.** On a display where Qt sees one screen spanning several monitors (Xinerama / RandR), tooltips placed by Fillet's tooltip manager are clamped completely inside the monitor holding the pointer when more than one monitor is detected, so they no longer straddle or hop to the other monitor. The tree hover, the Authentication panel's instant tips and the Authentication plot hover tips go through the same manager and are clamped too; the few tips that a widget still draws itself with Qt's own tooltip (alignment window, spider chart, legend) are not clamped.
+- **Tree node tooltips, bounded width.** The node tooltip used a no-wrap table and was shown through Qt's own tooltip, so a long Evidence tier line (header, reason and "n lines met" on one line) made it very wide and it could spill onto the other monitor. It is now wrapped at about 64 characters with explicit line breaks: a short "Evidence tier N, short wording" header, then "Reason: ..." and the "n/N lines met, scheme" detail on their own wrapped lines; flags and the legacy simulation notice wrap too. No information is removed. These tips go through Fillet's tooltip manager (`tooltip_manager.show_text`), which bounds the width (520 px).
+- **Authentication tab, posterior vs reads y axis.** The y axis ran 0 to 1 although nearly every taxon has a posterior of 0.80 to 1.00, so all dots sat at the top. It now starts at 0.78 (the zone edges 0.84 to 0.96 and the 0.90 pass mark stay in view) and is extended downwards, in steps of 0.05 and never below 0, when a taxon scores lower, so no taxon is clipped. When zoomed, the axis label says so ("y axis starts at 0.78"). Other plots are unchanged.
+- **Authentication tab, posterior vs reads: optional log-error view.** The plot's settings menu has a new "Posterior axis" choice: "Linear zoom" (the default, unchanged) or "Log error (1 − posterior)", which plots 1 − posterior on an inverted log axis so the 0.99 to 1.00 band, where most taxa sit, is spread out (top = most certain). The RELIC zone edges and the 0.90 pass mark are drawn at their converted positions (error 0.16 / 0.12 / 0.08 / 0.04 and 0.10); a posterior of exactly 1.0 (error 0) is drawn at an error of 1e-4 and the plot says how many taxa are on that floor. The choice is remembered per plot slot. The density layer is linear-axis only and is skipped in this view.
+- **Profile: posterior vs reads, by kingdom.** It used a fixed 0 to 1.08 y axis; it now uses the same adaptive zoomed axis as the scatter (starting at 0.78, extended down for a low taxon), and the axis label says "(from 0.78)".
+- **Taxon details, evidence tier reason and user-set T6.** The reason a node is not tier 1 (the cap, the unmet evidence lines or the T1-guard reason) is now a visible "Why" row under the Evidence tier row instead of only a tooltip. A taxon you marked T6 reads "tier 6 (user-set; computed T2)", as in the Data tab, and its Why row gives the reason for the computed tier.
+- **Taxon details, numeric spoke strip and more measures.** A "Spoke values" strip above the table shows the seven RELIC spoke values (Damage, Coverage, Posterior, Reads, Blank ctrl, Robustness, Identity) as numbers in the chart's own zone colours, computed by the shared `authenticity_spokes` functions (N/A shown as N/A). New rows, shown only when the stored metrics carry them and grouped in fold-away sections (state remembered): Reads and alignment (mean identity, mean query cover, median fragment length, mean entropy, hit uniqueness), Coverage evenness (stacking status, coverage Gini), Damage background (interior C to T and G to A rates, the baseline for the Peak rows), a Blank control section (the blank fraction, moved out of Coverage, plus the blank rate ratio that the Blank ctrl spoke is built on when the run has a blank) and Plausibility (category, review note, gate weight, organelle gap). Eco support now reads "yes", "checked: no" or "not checked" when the file records `eco_checked`; Pal and Fos support stay yes-only because no checked flag is stored for them.
+- **Taxon details, tooltips and wording corrected.** "Weighted reads" is a clade total in which each read adds its whole posterior (reads are never split between taxa); the "Hard reads" tip no longer says weighted reads split a read; "Mean posterior" is the unweighted mean of the per-read posteriors over the clade (not a probability; the Posterior spoke rescales it 0.80 to 1.00, the tier line passes at 0.90, a multi-sample view shows the highest value); "Conflicted reads" (whole clade, any conflict) and "Conflicted fraction" (direct reads, cross-clade conflict only) now state their different definitions. The Details explainers, the Blank fraction wording and `docs/EXPLAINERS_GENERATED.md` match.
+- **Conflicted fraction on nodes with no direct reads.** The engine can leave a stale `direct_conflicted_fraction` of 1.0 on a row whose direct reads were zeroed by the windows rank promotion (`relic_lca.py`, `windows_rank_promote_threshold`; four such rows in a simulated Australia file: root, Bacteria, Pseudomonadati, Streptophytina). The Taxon details panel now shows "-" for such a node, and the tree's conflicted fraction ignores it (the amber badge already required direct reads). In a multi-sample (merged) view the highest conflicted fraction is taken only over the samples in which the node has direct reads, so a stale value from a sample without them no longer carries into the merged node (display-side merge in `viewer_sqlite.py`). The stored per-sample values are unchanged (display only).
+- **Default window layout.** The left (Samples / Legend / Metadata) and right (Taxon details / Top Taxa / ...) docks now start at the same width, about 19.5% of the window each (300 to 420 px; 372 px on a 1910 px window), so the tree is clearly the dominant part. The dock layout version is bumped to 4, so a layout saved by an earlier version (for example a wide right dock) is replaced by this default once; after that your own dock sizes are saved and honoured. View > Reset side-dock widths restores the default at any time.
+
+### Community analysis (hidden in the GUI; blocker tickets C1 to C8 of the 2026-12-01 audit)
+
+- C1: the count matrix is built from DIRECT reads only (a disjoint partition of the classified reads): no read is counted
+  twice through an intermediate rank (subfamily, subgenus, clade, no rank, ...), the reads of excluded children never leak
+  into a kept parent, and an explicit out-of-scope tally is reported in the status line and the matrix export (optional
+  roll-up to the nearest included ancestor; T6 reads never roll up).
+- C2: the kingdom filters work on the current NCBI ranks (Bacteria, Archaea and Eukaryota are "domain", Viruses an
+  "acellular root"); Vertebrates is the Vertebrata clade and Protists is Eukaryota minus animals, plants and fungi.
+- C3: the scope uses the 1.1.0 evidence filter and the effective tier, so T6 and your T6 marks are never re-admitted by
+  Composite, Damage, Plausible or All assigned; the minimum-reads filter counts direct reads over the analysed samples only
+  (never blanks); the panel follows the toolbar filter and re-renders when the filter or a T6 mark changes.
+- C4: blanks (negative controls) are shown with a [blank] badge but excluded from the matrix, diversity, ordinations and
+  PERMANOVA groups unless "Include blanks" is ticked; unticking every sample shows a "no samples" state instead of analysing
+  all of them; samples with no reads in scope are left out with a notice; the matrix export records the blanks.
+- C5: statistics checked against R/vegan (golden files in `tests/fixtures/community`): betadisper is now an ANOVA on the
+  distances to the centroids with negative eigenvalues subtracted (it was Levene's test); PERMANOVA reports F = infinity,
+  R2 = 1 for perfectly separated groups; ANOSIM ranks ties by their average rank; the compact letter display no longer gives
+  one letter to significantly different groups; empty samples have no diversity (NaN, not the maximum) and no NaN distances.
+- C6: slot 0 can leave an ordination chart without a "QComboBox deleted" error; the sedaDNA checkbox switches the default
+  distance metric; the dead per-slot Sync box is removed; Export All Plots offers PNG, SVG or PDF; the ellipse tooltip no
+  longer calls a data ellipse a confidence interval of the centroid; SIMPER has a pair selector (and an all-pairs view);
+  Stacked Bar has an Other band and a legend.
+- C7: NMDS runs for real (non-metric SMACOF from scikit-learn, a PCoA start plus 20 seeded random starts, fixed seed) and
+  reports Kruskal stress-1 with its bands; without scikit-learn the slot says it shows PCoA axes.
+- C8: rarefaction is vectorised (60 samples x 10 000 taxa: 4.6 s to about 0.05 s) and distances, rarefaction curves and NMDS
+  results are cached, so a redraw of an unchanged matrix is free.
+- Tests changed on purpose: `_passes_auth` no longer lets tier 0 / T6 through "All assigned"; the empty-sample Shannon is NaN;
+  the parent-with-children row label names its rank ("unresolved below genus").
+
+### Packaging and release housekeeping
+
+- Packaging and release housekeeping (no classifier change): NOTICE now credits the bundled palaeo-occurrence database, GISP2 and LR04 reference series and artwork; core dependencies and `environment.yml` list what core modules import (numpy, scipy, matplotlib, pandas, biopython, zstandard, gawk, jellyfish); LAST pin documented as 1650 (the version the benchmark runs used); lab paths removed from the bundled palaeo manifest; SECURITY.md and CODE_OF_CONDUCT.md added.
+- **Terminal wizard crash fixed.** `fillet wizard --text` no longer crashes on Python 3.10 and 3.11.
+- **Alignment window, no lab-specific default NT database.** The large alignment window no longer falls back to a lab-specific NT BLAST database path. The database comes from the `alignment/blastdb` setting, then `$FILLET_NT_BLASTDB`, then the database recorded in the file, or you choose one with "Reference database...".
+- **Dependencies and environment.** sourmash is declared as an optional extra (`pip install fillet[sourmash]`; the near-duplicate reference step is skipped with a warning without it); the jellyfish requirement is corrected to `kmer-jellyfish>=1.1,<2` (Jellyfish 1.x, as `krakenuniq-build` needs); `environment.yml` uses conda-forge and bioconda only (no Anaconda `defaults` channel); kraken2 is optional (only for `--screener kraken2`); LAST is pinned to 1650; numpy, scipy, matplotlib, pandas, biopython and zstandard are declared as core dependencies.
+- **Default output change: evidence heatmap excludes blank/control columns.** `fillet plot --type evidence-heatmap` now leaves blank / negative-control columns out of the figure by default when the file contains blanks (they no longer feed the top-N ranking or the summary rows); pass `--include-controls` to keep them (labelled `[blank]`). See AN4 above.
+- **Coverage-class rename also reaches the CLI help.** The "Tier A-D" to "Coverage class A-D" rename (see Changed) also applies to the command-line help text (for example `fillet assembly-candidates --help`), not only the GUI.
+
 ## [1.1.0] - 2026-12-01
 
 ### Highlights

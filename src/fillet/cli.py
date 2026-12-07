@@ -1127,6 +1127,9 @@ def build_parser() -> argparse.ArgumentParser:
     pl.add_argument("--cells", dest="cells", default="direct", choices=["direct", "cumulative"],
                     help="evidence-heatmap only: the number in each cell: reads assigned directly to the taxon "
                          "(default) or reads of the taxon and its descendants.")
+    pl.add_argument("--include-controls", dest="include_controls", action="store_true", default=False,
+                    help="evidence-heatmap only: keep blank / negative-control samples as columns (labelled "
+                         "[blank]). Default: they are left out so they do not feed the top-N ranking.")
     pl.add_argument("--metric", default="cumulative_hard_reads",
                     help="Column to use for plot values. Default: cumulative_hard_reads.")
     pl.add_argument("--rank", default=None, metavar="RANK",
@@ -2432,14 +2435,15 @@ are in the LAST database. If you ran in --ref-mode organelles, nuclear assembly
 viability CANNOT be estimated (and is flagged as a limitation in the output).
 To assess nuclear viability, re-run with a nuclear reference database.
 
-Assembly tiers (from the EXACT base-level depth of the taxon's primary reference, all direct reads):
+Coverage classes A-D (assembly readiness; from the EXACT base-level depth of the taxon's primary reference, all direct reads;
+not the T1-T6 evidence tiers):
   A — >=80% of the reference sequence covered at >=3x depth
   B — Partial: >=80% of the reference at >=1x, or >=50% at >=3x (not A)
   C — Low coverage: >=50% of the reference at >=1x (not A/B)
   D — Not a candidate: <50% of the reference covered at >=1x
   ? — coverage not evaluated (fewer than 10 direct reads or no alignment coordinates)
   (--threshold overrides only affect the legacy read-count estimate, reported as legacy_tier.)
-  ⚡ — Competitive: 2+ species in same genus both Tier A/B with high conflict;
+  ⚡ — Competitive: 2+ species in same genus both class A/B with high conflict;
        do NOT assemble independently — use competitive mapping first
 
 Output includes:
@@ -2470,7 +2474,7 @@ Examples:
     ac.add_argument("--min-tier", metavar="TIER", default="B",
                     choices=["A", "B", "C", "D"],
                     dest="ac_min_tier",
-                    help="Minimum tier to include (default: B).")
+                    help="Minimum coverage class to include (default: B).")
     ac.add_argument("--format", "-f", choices=["table", "tsv", "json"], default="table",
                     metavar="FMT", dest="ac_fmt",
                     help="Output format: table (default), tsv, json.")
@@ -3388,6 +3392,23 @@ Example run:
              "(other kingdoms unaffected). Default: unset, keeps today's flat barcode_cap "
              "total-across-loci behavior. See 'fillet metagenome --help' for the full "
              "rationale.",
+    )
+    bt_db.add_argument(
+        "--refking-locus-fix", action="store_true", default=False, dest="refking_locus_fix",
+        help="RefKing locus fix (opt-in, OFF by default in 1.1.x): recognise the plastid "
+             "spacer/gene marker loci the default reference selection misses (psbA-trnH, "
+             "trnS-trnG, rpl32-trnL, atpF-atpH, trnS-psbZ, ycf6-psbM, ndhF, rps16, rpl16, "
+             "rpoB, rpoC1/C2, ycf1, accD), keep at most --refking-locus-cap records per "
+             "locus per taxon (deterministic tie-break), and write a per-locus completeness "
+             "report (<shared-db-prefix>.locus_completeness.json/.tsv). Changes which "
+             "references enter the shared LAST DB, so results differ from the validated v1.1.0 "
+             "benchmark; leave off to reproduce it. Shared-DB build only.",
+    )
+    bt_db.add_argument(
+        "--refking-locus-cap", type=int, default=None, dest="refking_locus_cap", metavar="N",
+        help="Per-taxon cap on records kept per plastid marker locus when --refking-locus-fix "
+             "is on (default 2; 1 spreads selection across loci most aggressively). "
+             "Ignored (error) without --refking-locus-fix.",
     )
     bt_db.add_argument("--no-curate-refs", action="store_true", dest="no_curate_refs",
                        help="Disable reference curation (length, N-content, deduplication) [default: enabled]")
@@ -4655,6 +4676,8 @@ def cmd_classify(args: argparse.Namespace) -> int:
             # classification run -- same posture as manifest.py's own
             # load_manifest(), belt-and-braces here at the call site too.
             pass
+        from .gui_cache import export_cache_names as _export_cache_names
+        _gc_names = _export_cache_names((cfg.get("export", {}) or {}) if isinstance(cfg, dict) else {})
         write_viewer_sqlite(sqlite_path, tax, assignments, summaries,
                             nodes_dmp_path=getattr(args, "nodes", None),
                             deconvolution_rows=deconv_rows or None,
@@ -4666,14 +4689,16 @@ def cmd_classify(args: argparse.Namespace) -> int:
                             nt_db_manifest=_nt_db_manifest,
                             kraken_db_manifest=_kraken_db_manifest,
                             antiquity_decisions=_antiquity_for_db,
-                            gui_cache_assembly=bool((cfg.get("export", {}) or {}).get("gui_cache_assembly", True)
-                                                    if isinstance(cfg, dict) else True),
-                            gui_cache_topn=bool((cfg.get("export", {}) or {}).get("gui_cache_topn", True)
-                                                if isinstance(cfg, dict) else True),
-                            gui_cache_damage=bool((cfg.get("export", {}) or {}).get("gui_cache_damage", True)
-                                                  if isinstance(cfg, dict) else True),
-                            gui_cache_coverage=bool((cfg.get("export", {}) or {}).get("gui_cache_coverage", True)
-                                                    if isinstance(cfg, dict) else True))
+                            gui_cache_assembly="assembly" in _gc_names,
+                            gui_cache_topn="topn" in _gc_names,
+                            gui_cache_damage="damage" in _gc_names,
+                            gui_cache_coverage="coverage" in _gc_names)
+        # 1.1.1: the GUI cache is built by default as the last step of producing the viewer file. The writer
+        # builds it in-transaction; if any part failed (it only warns), retry from the finished file. Never fails
+        # the run. `[export] gui_cache = false` (or the per-cache keys) opts out.
+        if _gc_names:
+            from .gui_cache import ensure_gui_cache
+            ensure_gui_cache(sqlite_path, _gc_names)
         if _plausibility_audit_log:
             write_plausibility_audit(sqlite_path, _plausibility_audit_log)
         # W62: authenticity overview PDF (all taxa, by kingdom; editable vector, white page). Output only and strictly
@@ -5283,6 +5308,8 @@ def cmd_batch(args: argparse.Namespace) -> int:
         organelle_cap_override=getattr(args, "organelle_cap_override", None),
         organelle_diversity_n_override=getattr(args, "organelle_diversity_n_override", None),
         barcode_per_locus_cap_override=getattr(args, "barcode_per_locus_cap_override", None),
+        refking_locus_fix=getattr(args, "refking_locus_fix", False),
+        refking_locus_cap=getattr(args, "refking_locus_cap", None),
         mode=getattr(args, "mode", "auto"),
         em_iterations=getattr(args, "em_iterations", 1),
         no_deconvolve=getattr(args, "no_deconvolve", False),
@@ -5642,7 +5669,8 @@ def _cmd_plot_evidence_heatmap(args: argparse.Namespace) -> int:
             top_n=args.top_n, rank=args.rank, min_reads=args.min_reads, tiers=tiers,
             metric=getattr(args, "cells", "direct") or "direct", taxa=args.taxa, samples=args.samples,
             title=args.title or "", width=args.width, height=args.height,
-            dpi=max(args.dpi, 300) if args.dpi == 150 else args.dpi)
+            dpi=max(args.dpi, 300) if args.dpi == 150 else args.dpi,
+            include_controls=bool(getattr(args, "include_controls", False)))
     except (ValueError, FileNotFoundError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
@@ -7189,7 +7217,7 @@ def cmd_assembly_candidates(args: argparse.Namespace) -> int:
         return 1
 
     if not candidates:
-        print("No assembly candidates found at the requested tier threshold.", file=sys.stderr)
+        print("No assembly candidates found at the requested coverage class.", file=sys.stderr)
         return 0
 
     output = format_candidates_table(candidates, fmt=args.ac_fmt)

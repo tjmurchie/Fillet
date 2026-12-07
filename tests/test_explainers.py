@@ -268,16 +268,16 @@ class TestCodeSync:
         src = (SRC / "gui" / "tree_graphics.py").read_text(encoding="utf-8")
         # Damage mode is the Damage SPOKE itself (same scale and zone colours), not absolute pooled rates.
         assert "_spider_metrics_to_values(m, _SPOKE_CTX[0])[0]" in src and "tc >= 0.10" not in src
-        for lit in ("blank >= 0.3", "blank >= 0.1", "post >= HIGH_MIN", "post >= MODERATE_MIN", "post >= LOW_MIN"):
+        for lit in ("blank >= 0.3", "blank >= 0.1", "posterior_spoke_value(post)"):
             assert lit in src, lit
-        from fillet import posterior_zones as pz     # W55: the one posterior scheme (was 0.9 / 0.7 / 0.4 here, 0.5 elsewhere)
-        assert (pz.HIGH_MIN, pz.MODERATE_MIN, pz.LOW_MIN) == (0.90, 0.70, 0.50)
+        from fillet import posterior_zones as pz     # the Posterior spoke's zones, at raw mean posteriors
+        assert [round(b[0], 2) for b in pz.POSTERIOR_BANDS[:4]] == [0.96, 0.92, 0.88, 0.84]
         t = get("tree.color_by").all_text()
-        for frag in ("Damage spoke", "Grey means damage cannot be assessed", "0.1 or more", "0.3 or more", "0.90 or more", "0.70", "0.50"):
+        for frag in ("Damage spoke", "Grey means damage cannot be assessed", "0.1 or more", "0.3 or more", "above 0.96", "0.92", "0.84"):
             assert frag in t, frag
         main = (SRC / "gui" / "main_window.py").read_text(encoding="utf-8")
         assert "damage_legend_rows" in main
-        for legend in ("Mean posterior ≥ 0.90", "Mean posterior ≥ 0.70", "Mean posterior ≥ 0.50", "Blank fraction ≥ 10%", "Blank fraction ≥ 30%",
+        for legend in ("_posterior_legend_rows", "Blank fraction ≥ 10%", "Blank fraction ≥ 30%",
                        "≥ 100 reads, no conflict flags", "10–99 reads"):
             assert legend in main, legend
 

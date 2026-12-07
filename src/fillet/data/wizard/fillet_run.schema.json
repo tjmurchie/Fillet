@@ -445,6 +445,10 @@
               "description": "Writes an editable vector PDF at the end of the run with all taxa on kingdom-organised scatter plots coloured by evidence tier.",
               "type": "boolean"
             },
+            "gui_cache": {
+              "description": "Builds the precomputed viewer cache (Assembly, Alignment, Damage and Coverage tabs) as the last step of writing the .fillet file.",
+              "type": "boolean"
+            },
             "gui_cache_assembly": {
               "description": "Precomputes the Assembly tab's per-taxon and per-reference coverage table inside the .fillet file at export.",
               "type": "boolean"
@@ -1335,6 +1339,14 @@
             "organelle+markers"
           ],
           "type": "string"
+        },
+        "refking-locus-cap": {
+          "description": "Per-taxon cap on records kept per plastid marker locus when --refking-locus-fix is on (default 2; 1 spreads selection across loci most aggressively). Ignored (error) without --refking-locus-fix.",
+          "type": "integer"
+        },
+        "refking-locus-fix": {
+          "description": "RefKing locus fix (opt-in, OFF by default in 1.1.x): recognise the plastid spacer/gene marker loci the default reference selection misses (psbA-trnH, trnS-trnG, rpl32-trnL, atpF-atpH, trnS-psbZ, ycf6-psbM, ndhF, rps16, rpl16, rpoB, rpoC1/C2, ycf1, accD), keep at most --refking...",
+          "type": "boolean"
         },
         "screener": {
           "description": "The tool used for the first screening: KrakenUniq or Kraken2.",

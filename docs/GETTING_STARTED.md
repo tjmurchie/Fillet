@@ -3,7 +3,7 @@
 **For**: new users  
 **Goal**: get you from raw FASTQ to classified results and a working GUI session  
 **Depth**: practical how-to, not theory — see [FILLET_MANUAL.md](../FILLET_MANUAL.md) for algorithm details  
-**Version**: 1.1.0
+**Version**: 1.1.1
 
 ---
 
@@ -46,16 +46,23 @@
 git clone https://github.com/tjmurchie/Fillet.git
 cd Fillet
 
+# One time: strict channel priority. environment.yml uses only conda-forge and bioconda;
+# do not add Anaconda's "defaults" channel (commercial licence terms for larger organisations).
+conda config --set channel_priority strict
+
 # Create the full environment (recommended — pins external tool versions):
 mamba env create -f environment.yml
 conda activate fillet
 ```
 
-If mamba is not installed:
+If mamba is not installed (or use micromamba):
 ```bash
 conda env create -f environment.yml
 conda activate fillet
 ```
+
+No conda yet? Install [Miniforge](https://github.com/conda-forge/miniforge) first. The full list of programs, with
+conda package names and which are optional, is in [INSTALLATION.md](INSTALLATION.md#external-programs).
 
 ### Step 2 — Install Fillet
 
@@ -70,10 +77,12 @@ pip install -e ".[xlsx]"
 pip install -e ".[gui]"
 ```
 
-> **GUI on RHEL / Rocky 9 (harfbuzz).** PyQt6 can conflict with the system harfbuzz library. If you see
-> `ImportError: libharfbuzz.so.0` when launching the GUI, point Fillet at the conda copy:
+> **GUI on RHEL / Rocky 9 (harfbuzz).** The PyQt6 wheel can clash with the conda environment's harfbuzz. If you see
+> `ImportError: libharfbuzz.so.0: undefined symbol: FT_Get_Colorline_Stops` when launching the GUI, make the
+> conda libraries come first (once per environment), then re-activate:
 > ```bash
-> export LD_LIBRARY_PATH="$CONDA_PREFIX/lib:$LD_LIBRARY_PATH"
+> conda env config vars set LD_LIBRARY_PATH="$CONDA_PREFIX/lib"
+> conda deactivate && conda activate fillet
 > fillet gui
 > ```
 
@@ -85,34 +94,39 @@ pip install -e ".[gui]"
 
 ### Step 3 — Install external tools
 
-All of these must be in `$PATH`. The `environment.yml` installs them automatically. To verify:
+All of these must be in `$PATH`. The `environment.yml` installs them automatically (except the optional Kraken2). To verify:
 
 ```bash
+fillet versions         # lists every program and package Fillet uses, with versions and paths
 fastp --version
-lastdb -v 2>&1 | head -1
+lastdb --version
 blastn -version
-krakenuniq --version    # or: kraken2 --version
+krakenuniq --version    # or, if you installed the optional Kraken2: kraken2 --version
+jellyfish --version     # Jellyfish 1.x, used by krakenuniq-build
 samtools --version
 ```
 
 | Tool | Minimum version | Purpose |
 |------|-----------------|---------|
 | fastp | 0.23 | Adapter trimming, paired-end merging, quality filtering, dedup |
-| LAST (lastal / lastdb) | 1454 | aDNA-aware alignment |
+| LAST (lastal / lastdb) | 1650 | aDNA-aware alignment |
 | BLAST+ (blastdbcmd) | 2.16 | NT sequence extraction for the RefKing database |
-| KrakenUniq | 1.0 | Taxonomic pre-screening (preferred) |
-| Kraken2 | 2.1+ | Screening alternative (less precise unique-kmer counts) |
+| KrakenUniq | 1.0 (1.0.4) | Taxonomic pre-screening (preferred) |
+| Jellyfish | 1.1 (not 2.x) | k-mer counting inside `fillet build-kraken-db` |
 | samtools | 1.18+ | BAM input handling |
+| Kraken2 (optional) | 2.1+ | Screening alternative (less precise unique-kmer counts); `conda install kraken2` |
 
-> **Pin versions**: `last=1454` and `krakenuniq=1.0` are pinned in `environment.yml` because
+> **Pin versions**: `last=1650` and `krakenuniq=1.0` are pinned in `environment.yml` because
 > newer minor versions have introduced output format changes that break Fillet's parsers.
+> Benchmark runs used LAST 1650.
 
 ### Step 4 — Verify
 
 ```bash
 conda activate fillet
-fillet --version          # should print: Fillet 1.1.0
-fillet gui --help         # should not raise ImportError
+fillet --version          # should print: Fillet 1.1.1
+fillet versions           # every required program should show a version, not "not found"
+python -c "import qtpy.QtWidgets"   # GUI install only; an ImportError about libharfbuzz: see the note above
 ```
 
 ### Try it first: your first ten minutes (no databases needed)
@@ -158,8 +172,9 @@ command line.
    databases, or set up a site (plausibility table only).
 3. **Databases.** Choose the three databases, or pick a matching set from the local registry. The wizard shows snapshot
    dates and warns when the screening database was not built from the NT snapshot and taxonomy you chose.
-4. **Samples** (and optionally **Fossil**). Point to the sample sheet and check it as a table; add blank controls,
-   platform and UDG treatment for every library. Fossil lists organisms already known from the site.
+4. **Samples**, **Map** and optionally **Fossil**. Point to the sample sheet and check it as a table; add blank controls,
+   platform and UDG treatment for every library. For a batch, the Map page places the samples on a world map (offline by
+   default) and sets the search area for the plausibility check. Fossil lists organisms already known from the site.
 5. **Plausibility.** Choose none, one curated regional table (recommended when you have one), or per-sample tables built
    from each site's location and age.
 6. **Key decisions.** Three cards (two for a single sample) with recommended answers: the reference set, damage handling and, for a batch, one shared database. Six more are under "More key decisions" or on the page where they belong. Leaving every card alone keeps Fillet's defaults.
@@ -186,10 +201,11 @@ Used by `blastdbcmd` to extract the sequences RefKing puts into the reference da
 # Download (about 0.7 to 1.0 TB of disk; see the Resources table):
 fillet download-nt --outdir /data/ncbi-nt
 
-# Point Fillet to it (one of two ways):
-export BLASTDB=/data/ncbi-nt      # environment variable (persistent if added to .bashrc)
-# OR pass per-run:
+# Point Fillet to it by passing the folder on each run (there is no built-in default,
+# and Fillet does not read the BLASTDB variable to find it):
 --blast-db-dir /data/ncbi-nt
+# The viewer's large alignment window (reference letters for older files) uses:
+export FILLET_NT_BLASTDB=/data/ncbi-nt
 ```
 
 ### NCBI Taxonomy
@@ -255,7 +271,8 @@ fillet build-kraken-db \
 # OR use a prebuilt, UNFILTERED (full-NT, ~2.6 TB) KrakenUniq NT database:
 # https://figshare.scilifelab.se/articles/dataset/KrakenUniq_NT_database/
 
-# Kraken2 standard (222 GB, less precise but more accessible):
+# Optional, advanced: Kraken2 standard (222 GB, less precise but more accessible;
+# needs the optional kraken2 package, see INSTALLATION.md):
 kraken2-build --standard --db /data/kraken2-standard --threads 32
 
 # Pass to Fillet:
@@ -315,7 +332,7 @@ fillet metagenome \
     --nodes       /data/taxonomy/YYYY-MM-DD/nodes.dmp \
     --names       /data/taxonomy/YYYY-MM-DD/names.dmp \
     --kraken-db   /data/krakenuniq-nt/ \
-    --blast-db-dir /data/NCBI_NT \
+    --blast-db-dir /data/ncbi-nt \
     --threads     32 \
     --yes
 ```
@@ -814,7 +831,7 @@ T1 to T6 symbol), your own review mark, ecological context and read caveats. Bad
 node size and never cover the node centre. The tier is a yes/no tally of independent lines of evidence (the spider-chart
 spokes plus ecological plausibility); lines that cannot be assessed are never held against a taxon. T1 means
 strongly supported, not a guarantee, and in an undamaged or UDG-treated library T2 is the ceiling. In the simulated
-benchmark, 1 of 361 T1 taxa was a false positive (a sister-species call). Display > Node badges
+benchmark, before the T1 guard 3 of 463 T1 taxa were false positives (sister-species or sister-genus calls); with the guard (default) 0 of 459 (the guard was fitted on these same libraries). Display > Node badges
 switches each family on or off, and the Legend dock lists every badge with the number of nodes in the open file. Hover any
 Legend row for a short explanation; Samples, Node badges, the colour key and Node size are separate sections, each with its
 own `?` button. The Node size key shows example nodes at their real size, with a Size slider (25 to 300 percent) and a
@@ -1181,27 +1198,27 @@ fillet assembly-candidates results/MySample/Libraries/MySample.fillet
 ```
 
 Output columns include the fraction of the primary reference covered at ≥1× and ≥3×
-(`frac_ref_ge1x`, `frac_ref_ge3x`), tier (A–D), the older estimated depth/breadth, and notes
+(`frac_ref_ge1x`, `frac_ref_ge3x`), the coverage class (A–D; stored in the `tier` column), the older estimated depth/breadth, and notes
 on what genome types can/cannot be assessed given the database used.
 
-### Tier meanings
+### Coverage class meanings
 
-The tier is computed from the **exact base-level depth** of the taxon's primary reference
+The coverage class is computed from the **exact base-level depth** of the taxon's primary reference
 (the accession most of its direct reads hit), using all of the taxon's directly assigned
-reads. It is display/export only; classification never reads it. Tier A requires at least
+reads. It is display/export only; classification never reads it. Coverage class A requires at least
 80% of the reference sequence covered at ≥3× depth:
 
-| Tier | Criterion | Interpretation |
+| Class | Criterion | Interpretation |
 |------|-----------|----------------|
 | A | ≥80% of the reference covered at ≥3× | Assembly candidate (reference-mapped assembly viable) |
 | B | ≥80% at ≥1×, or ≥50% at ≥3× (not A) | Partial — try assembly; may need enrichment or more data |
 | C | ≥50% at ≥1× (not A/B) | Low coverage — unlikely to assemble well |
 | D | <50% of the reference covered at ≥1× | Not a candidate |
 | ? | fewer than 10 direct reads, or no alignment coordinates | Coverage not evaluated |
-| COMPETITIVE | Two+ species in same genus, both Tier A/B, conflict_frac > 0.30 | Do not assemble independently — reads are ambiguous between species |
+| COMPETITIVE | Two+ species in same genus, both class A/B, conflict_frac > 0.30 | Do not assemble independently — reads are ambiguous between species |
 
-The PDF coverage panel prints the tier on the last line of its header (for example
-`Assembly: Tier A (91% at ≥3×)` or `Assembly: not a candidate (3× coverage 0%)`) and its inset
+The PDF coverage panel prints the coverage class on the last line of its header (for example
+`Coverage class A (91% at ≥3×)` or `Assembly: not a candidate (3× coverage 0%)`) and its inset
 bars show the fraction of bases at ≥1×, ≥3× and ≥10× (red tick = the 80% criterion on the ≥3× bar).
 The GUI coverage panel computes the same line from the reads it loaded (at most 2000 per taxon);
 the Assembly tab and the PDF use all reads. The earlier read-count/window/stack-concentration
@@ -1210,7 +1227,7 @@ estimate is kept as `legacy_tier` in the TSV for reference (`--threshold` only a
 ### Filter and export
 
 ```bash
-# Only show bacteria, Tier A or B:
+# Only show bacteria, coverage class A or B:
 fillet assembly-candidates MySample.fillet \
     --kingdom bacteria \
     --min-tier B \
@@ -1438,6 +1455,9 @@ The evidence heatmap draws taxa by samples from `.fillet` files, with each cell'
 fillet plot --type evidence-heatmap -i results/Libraries/ -o figures/evidence_heatmap --tier-filter 1-3 --top-n 30
 # writes evidence_heatmap.pdf (editable text), .svg, .png and .tsv (the numbers)
 ```
+
+Blank (negative-control) samples are left out of the evidence heatmap by default, so their reads cannot decide which taxa
+are shown; add `--include-controls` to keep them (their columns are then labelled `[blank]`).
 
 All chart types also work interactively in the GUI under **View → Analyze** with live controls and one-click export. In the
 GUI, the evidence heatmap is under Analysis > Quick chart > Evidence heatmap. The "Tier symbols" toggle above the chart options

@@ -23,6 +23,25 @@ from qtpy.QtGui import QColor, QPalette
 from .explainer_widgets import ExplainerButton
 
 
+def fit_button_width(btn, extra: int = 26) -> None:
+    """Never clip a push-button's text: minimum width = the text at the current font + padding (replaces setFixedWidth)."""
+    btn.setMinimumWidth(btn.fontMetrics().horizontalAdvance(btn.text()) + extra)
+    btn.setSizePolicy(QSizePolicy.Minimum, btn.sizePolicy().verticalPolicy())
+
+
+def fit_header_widths(table, widths=None, extra: int = 22) -> None:
+    """Column widths = max(requested width, the header text at the current font + padding), so no header is elided.
+    *widths*: optional {column: requested width}; sections stay user-resizable."""
+    hdr = table.horizontalHeader()
+    fm = hdr.fontMetrics()
+    for col in range(table.columnCount()):
+        item = table.horizontalHeaderItem(col)
+        text = item.text() if item is not None else ""
+        need = fm.horizontalAdvance(text) + extra
+        want = (widths or {}).get(col, table.columnWidth(col))
+        table.setColumnWidth(col, max(int(want), need))
+
+
 class _NumericItem(QTableWidgetItem):
     """QTableWidgetItem that sorts numerically using UserRole value."""
 
@@ -68,8 +87,8 @@ _COLUMN_TOOLTIPS = {
                    "the parent species (true taxon is below species rank).",
     "pTP": "Partial true positive: a correct but coarser ancestor call "
            "(e.g. correct genus/family, not species).",
-    "Near TP": "Right genus, wrong species -- a plausible but incorrect "
-               "sister-species call.",
+    "Near TP": "Genus-level near miss: a sister species or subspecies in the right genus, OR a correct call that "
+               "stopped at the genus (or species group), short of the true species.",
     "TN": "True negatives: PCR-duplicate reads correctly recognized as "
           "duplicates and excluded, not scored as a classification call.",
     "FP moderate": "False positives that are off-lineage but stay within the "
@@ -91,7 +110,7 @@ _COLUMN_TOOLTIPS = {
     "Unclassified": "Reads that never received any confident call at all "
                      "(false negatives).",
     "Recall": (
-        "Fraction of this taxon's eligible reads that received ANY classification "
+        "Fraction of this taxon's aligned (eligible) reads that received ANY classification "
         "call, rather than going unclassified. Does NOT mean the calls were correct "
         "-- a taxon can show Recall = 1.0 while every call is FP severe. "
         "See Divergence / Mean TAS for correctness."
@@ -140,11 +159,52 @@ def aggregate_simulation_summary(summary: Dict[str, Dict[str, object]]) -> Dict[
     )
     mean_tas = tas_weighted / eligible if eligible > 0 else 0.0
     mean_div = div_weighted / eligible if eligible > 0 else 0.0
+    # SI2: never-aligned reads (a read with no alignment never reaches the assignment table, so the figures above
+    # cover ALIGNED, eligible reads only). Present only for files scored with the query FASTA/FASTQ (n_input_reads > 0).
+    with_input = [d for d in summary.values() if int(d.get("n_input_reads") or 0) > 0]
+    n_input = sum(int(d.get("n_input_reads") or 0) for d in with_input)
+    n_never = sum(int(d.get("n_never_aligned") or 0) for d in with_input)
+    recall_of_input = (sum(float(d.get("recall_of_input") or 0) * int(d.get("n_input_reads") or 0) for d in with_input)
+                       / n_input) if n_input > 0 else 0.0
+    tas_of_input = (sum(float(d.get("mean_tas_of_input") or 0) * int(d.get("n_input_reads") or 0) for d in with_input)
+                    / n_input) if n_input > 0 else 0.0
     return {
         "n_taxa": n_taxa, "total_sim": total_sim, "total_TN": total_TN, "total_fp": total_fp,
         "total_unclass": total_unclass, "overall_recall": overall_recall,
         "mean_tas": mean_tas, "mean_div": mean_div,
+        # SI1: mean LINEAGE recall (shared lineage depth / true depth) = mean TAS + mean divergence, because the TAS of
+        # a read is its lineage recall minus its divergence. This, not the classification rate above, is what the
+        # "TAS = recall - divergence" contours of the Scorecard assume.
+        "mean_recall": max(0.0, min(1.0, mean_tas + mean_div)),
+        "n_eligible": eligible, "n_input": n_input, "n_never_aligned": n_never, "has_input": n_input > 0,
+        "recall_of_input": recall_of_input, "mean_tas_of_input": tas_of_input,
     }
+
+
+def _never_aligned_rows(agg: Dict[str, float], row_fn) -> str:
+    """SI2: the dock rows for reads that never aligned (empty string when the file has no input-read counts)."""
+    if not agg.get("has_input"):
+        return ""
+    n_in, n_never = int(agg["n_input"]), int(agg["n_never_aligned"])
+    pct = 100.0 * n_never / n_in if n_in else 0.0
+    return (
+        row_fn("Never aligned", f"{n_never:,} ({pct:.1f}%)",
+               f"Of {n_in:,} input reads, this many produced no alignment at all, so they are NOT in the figures above "
+               "(those cover aligned, eligible reads only).")
+        + row_fn("Classification rate of input", f"{agg['recall_of_input']:.3f}",
+                 "Like Classification rate, but over ALL input reads: never-aligned reads count as unclassified.")
+        + row_fn("TAS of input", f"{agg['mean_tas_of_input']:.3f}",
+                 "Like Mean TAS, but over ALL input reads: never-aligned reads count as TAS 0 (lost).")
+    )
+
+
+def lineage_recall_of(row: Dict[str, object]) -> float:
+    """Mean lineage recall of one per-taxon summary row: mean_tas + divergence (TAS = lineage recall - divergence),
+    clamped to [0, 1]. Unlike the ``recall`` field (the classification rate) this is the x quantity of the TAS contours."""
+    try:
+        return max(0.0, min(1.0, float(row.get("mean_tas") or 0) + float(row.get("divergence") or 0)))
+    except (TypeError, ValueError):
+        return 0.0
 
 
 class _LoadWorker(QThread):
@@ -240,18 +300,18 @@ class SimulationBreakdownPanel(QWidget):
         filter_row.addWidget(self._sample_combo)
 
         self._refresh_btn = QPushButton("Refresh")
-        self._refresh_btn.setFixedWidth(70)
+        fit_button_width(self._refresh_btn)
         self._refresh_btn.clicked.connect(self._refresh)
         filter_row.addWidget(self._refresh_btn)
         filter_row.addStretch()
 
         self._export_btn = QPushButton("Export TSV")
-        self._export_btn.setFixedWidth(80)
+        fit_button_width(self._export_btn)
         self._export_btn.clicked.connect(self._export_tsv)
         filter_row.addWidget(self._export_btn)
 
         self._explorer_btn = QPushButton("Open Explorer")
-        self._explorer_btn.setFixedWidth(100)
+        fit_button_width(self._explorer_btn)
         self._explorer_btn.setToolTip(
             "Open the Simulation Explorer -- run-level scorecard figures "
             "(recall/divergence, TAS distribution, read fate) plus this same "
@@ -285,6 +345,7 @@ class SimulationBreakdownPanel(QWidget):
         self._table.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Expanding)
         for col, (_, _, width) in enumerate(_COLUMNS):
             self._table.setColumnWidth(col, width)
+        fit_header_widths(self._table)      # no clipped column headers at larger fonts
         self._table.cellClicked.connect(self._on_cell_clicked)
         lay.addWidget(self._table)
 
@@ -419,7 +480,7 @@ class SimulationBreakdownPanel(QWidget):
 
 class SimulationSummaryPanel(QWidget):
     """Small dedicated dock panel: run-level simulation summary (simulated
-    taxa/reads, TN count, FP burden, overall recall/divergence/mean TAS)
+    taxa/reads, TN count, FP burden, classification rate/divergence/mean TAS)
     aggregated across every simulated taxon in the loaded run. Mirrors
     ColorLegendPanel's structure (title label + read-only QTextEdit)."""
 
@@ -516,9 +577,9 @@ class SimulationSummaryPanel(QWidget):
                    "False-positive reads: calls landing on the wrong lineage.\n"
                    "Moderate = off-lineage but same order/class.\n"
                    "Severe = genuinely wrong -- different phylum/kingdom.")
-            + _row("Overall recall", f"{overall_recall:.3f}",
-                   "Fraction of eligible reads (excludes TN) that received ANY "
-                   "call at all, right or wrong. A taxon can score recall=1.0 "
+            + _row("Classification rate", f"{overall_recall:.3f}",
+                   "Fraction of aligned (eligible) reads (excludes TN and never-aligned reads) that received ANY "
+                   "call at all, right or wrong. A taxon can score 1.0 "
                    "while every single call is incorrect -- see Mean TAS for "
                    "whether calls were actually correct.")
             + _row("Mean divergence", f"{mean_div:.3f}",
@@ -528,12 +589,13 @@ class SimulationSummaryPanel(QWidget):
             + _row("Mean TAS", f"{mean_tas:.3f}",
                    "Taxonomic Accuracy Score: read-count-weighted mean of "
                    "(lineage recall − lineage divergence) per read. Unlike "
-                   "Overall recall, an incorrect call actively lowers TAS -- "
-                   "this is the correctness metric.")
+                   "Classification rate, an incorrect call actively lowers TAS -- "
+                   "this is the correctness metric. Computed over aligned (eligible) reads.")
+            + _never_aligned_rows(agg, _row)
             + "</table>"
             + f'<div style="color:{_dim}; font-size:7pt; margin-top:4px;">'
-            'Recall = fraction of reads classified at all, not fraction called '
-            'correctly (a taxon can score Recall=1.0 while every call is wrong). '
+            'Classification rate = fraction of reads classified at all, not fraction called '
+            'correctly (a taxon can score 1.0 while every call is wrong). '
             'Mean TAS is the correctness metric.<br>'
             'On the tree: set Colour tree by to Simulation truth (pie per node) or (dominant outcome) (Legend tab) to colour nodes by '
             'these outcomes. That colour is separate from the evidence-tier symbols (T1 to T6).</div>'

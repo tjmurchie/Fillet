@@ -59,6 +59,7 @@ The steps are listed on the left; click one to jump to it (Alt+1 to Alt+9 jump t
 | Site | Only for the site workflow: mark a place on the map, give the age, build a plausibility table (see below) |
 | Databases | One-time choice of the three databases (see the local database registry below) |
 | Samples | Point to the sample sheet (batch) or the reads or alignments (single sample, reclassify); the sheet is shown as a table that you can edit. Two tabs: Libraries (the columns a run needs) and Full metadata (every column of the sheet); either can be popped out into its own window |
+| Map | Batch only: place the samples on a world map and set the area (search region) the plausibility check covers; see "Map detail: offline and online" below |
 | Fossil | Optional: list the organisms already known from the excavation (a table with a taxon type-ahead, at site or sample level). Taxa listed here are treated as confirmed by the plausibility step |
 | Plausibility | Highly recommended, done after the sample metadata is loaded: say how ecological plausibility is checked (none, one regional table, or per sample) |
 | Key decisions | The few choices that change results the most, each with a recommended value and the reason |

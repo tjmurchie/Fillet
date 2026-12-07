@@ -427,6 +427,43 @@ def build_kraken_manifest(
     )
 
 
+def build_locus_completeness_manifest(
+    db_prefix: str | Path,
+    report: Dict[str, Any],
+    *,
+    n_sequences: Optional[int] = None,
+) -> BuildManifest:
+    """Manifest carrying the RefKing locus-fix completeness report.
+
+    Written as ``<db_prefix>.locus_completeness.json`` next to a shared LAST DB
+    built with ``--refking-locus-fix``.  *report* is
+    :meth:`fillet.builddb.LocusCompletenessReport.to_dict` (loci requested,
+    candidates/kept/dropped per locus, loci with zero records); it is stored in
+    ``source["locus_completeness"]`` and the option values in ``build_parameters``.
+    """
+    created_at = _now_iso()
+    db_prefix = Path(db_prefix)
+    versions = collect_versions()
+    return BuildManifest(
+        build_id=generate_build_id("lastdb-loci", created_at, str(db_prefix)),
+        artifact_type="last_db_locus_report",
+        created_at=created_at,
+        fillet_version=versions["fillet"]["version"],
+        tool_versions={k: v for k, v in versions.items() if k == "python"},
+        build_parameters={
+            "refking_locus_fix": bool(report.get("refking_locus_fix", True)),
+            "refking_locus_cap": report.get("locus_cap"),
+            "db_prefix": str(db_prefix),
+        },
+        exclusions_applied=[],
+        source={"locus_completeness": report},
+        n_sequences=n_sequences,
+        notes=[
+            "loci with zero NT records: " + (", ".join(report.get("loci_with_zero_records", [])) or "none"),
+        ],
+    )
+
+
 def build_palaeo_manifest(
     output_path: str | Path,
     *,

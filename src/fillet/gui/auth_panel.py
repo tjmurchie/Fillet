@@ -94,7 +94,8 @@ class _InstantTipLabel(QLabel):
         if self.toolTip():
             from qtpy.QtWidgets import QToolTip
             from qtpy.QtGui import QCursor
-            QToolTip.showText(QCursor.pos(), self.toolTip(), self)
+            from .tooltip_manager import show_text as _show_text
+            _show_text(QCursor.pos(), self.toolTip(), self)
         super().enterEvent(event)
 
     def leaveEvent(self, event):
@@ -718,7 +719,7 @@ class AuthenticationPanel(QWidget):
             spec = _ap.CARD_BY_KEY.get(key) or _ap.CARD_BY_KEY[_ap.MAIN_DEFAULTS[i]]
             scfg = dataclasses.replace(self._cfg)
             for k, v in (saved.get(str(i)) or {}).items():       # per-plot settings the user changed in the plot's menu
-                if k in ("color_by", "density", "label_k", "dot_size", "dot_mode", "layout", "n") and hasattr(scfg, k):
+                if k in ("color_by", "density", "label_k", "dot_size", "dot_mode", "layout", "n", "posterior_scale") and hasattr(scfg, k):
                     try:
                         setattr(scfg, k, type(getattr(scfg, k))(v))
                     except (TypeError, ValueError):
@@ -796,7 +797,7 @@ class AuthenticationPanel(QWidget):
         try:
             self._qs.setValue("auth/slot_cfg", json.dumps({
                 str(i): {k: getattr(c.cfg, k) for k in ("color_by", "density", "label_k", "dot_size", "dot_mode",
-                                                        "layout", "n")} for i, c in enumerate(self._slots)}))
+                                                        "layout", "n", "posterior_scale")} for i, c in enumerate(self._slots)}))
         except Exception:
             pass
 
@@ -1294,7 +1295,7 @@ class AuthenticationPanel(QWidget):
         _row("Evidence tier", _node_tier_label(m, int(tier), self._spoke_ctx) if tier is not None else "—",
              _tier_tooltip_text(m, self._spoke_ctx))
         _row("Posterior", f"{float(post):.3f}" if post is not None else "—",
-             "Mean posterior of the reads assigned to this taxon (RELIC-LCA): how strongly they favour this taxon over its relatives. Not the probability that the call is correct.\nColour bands everywhere in Fillet: " + zones_text() + ".")
+             "Mean posterior of the reads assigned to this taxon (RELIC-LCA): how strongly they favour this taxon over its relatives. Not the probability that the call is correct.\nColour zones are the RELIC Posterior spoke's (0.80 = 0, 1.00 = 1): " + zones_text() + ".")
         dmg = m.get("mean_damage_score")
         tc5p = m.get("terminus_ct_5p")
         tg3p = m.get("terminus_ga_3p")

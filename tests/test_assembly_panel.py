@@ -52,7 +52,7 @@ def _wait_for_lineage_load(panel):
 
 class TestHeaderAndTierTooltips:
     """2026-07-23 finding: no column header (including "Tier") had any
-    tooltip, and the Tier A/B/C/D letter gave no explanation of what it meant
+    tooltip, and the A/B/C/D letter gave no explanation of what it meant
     or why a given candidate got that tier."""
 
     def test_every_column_has_a_header_tooltip(self):
@@ -85,7 +85,7 @@ class TestHeaderLabelOverlapAndTierSummaryTooltips:
     entry ("All samples"/"All kingdoms"/"All types"/"Any tier") already says
     what it filters, so the standalone labels were dropped in favor of a
     tooltip on the combo itself. Separately, the tier summary strip
-    (Tier A: N, Tier B: N, ...) had no tooltip explaining what each tier
+    (Readiness A: N, Readiness B: N, ...) had no tooltip explaining what each tier
     means, unlike the tree's own per-candidate Tier cell tooltips."""
 
     def test_no_standalone_filter_labels_remain(self):

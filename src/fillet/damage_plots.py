@@ -29,7 +29,7 @@ authentication view is available without opening the GUI at all.
 Key functions:
   select_top_taxa()             -- top-N taxa by cumulative_hard_reads,
                                     restricted to authenticity_tier <= max_tier,
-                                    plus any Tier A/B assembly candidates
+                                    plus any coverage class A/B assembly candidates
   taxon_damage_and_fld()         -- per-taxon (sample_id, taxid) C->T/G->A
                                     position rates + fragment-length histogram,
                                     computed from ReadAssignment.alignment_evidence_json
@@ -174,7 +174,7 @@ def select_top_taxa(
 ) -> List[TaxonSummary]:
     """Return the top-N taxa by cumulative_hard_reads (restricted to taxa whose
     authenticity_tier is between 1 and max_tier inclusive), plus -- when
-    `taxonomy` is supplied -- any additional taxa with Tier A/B genome-assembly
+    `taxonomy` is supplied -- any additional taxa with coverage class A/B genome-assembly
     readiness (assembly_readiness.py), even if they fall outside the top-N/
     max_tier cut. A taxon with enough coverage to be assembly-viable is worth a
     damage/FLD authentication plot regardless of read-count rank, so it isn't
@@ -361,7 +361,7 @@ def taxon_coverage_profile(
 
 
 def _assembly_note_for_candidate(cand) -> str:
-    """Optional suffix for the coverage header's assembly line.  The assembly TIER itself is no
+    """Optional suffix for the coverage header's assembly line.  The coverage class itself is no
     longer taken from here: it is computed from the plotted reference's exact coverage
     (coarse_coverage.assembly_tier: A = >=80% of the reference at >=3x) so the header, the
     tooltips and the exports cannot disagree.  Only a competitive-mapping flag (2+ congeneric
@@ -425,7 +425,7 @@ def _fixed_trunc(text: str, n: int = HEADER_MAX_CHARS) -> str:
 def coverage_header_lines(cov: Dict[str, object], competitive: bool = False) -> List[str]:
     """Exactly HEADER_N_LINES lines for the depth panel (shared in text form with the GUI rows):
     1 accession | taxid; 2 mean depth; 3 bases >=1x / >=3x; 4 bins + longest gap (always shown);
-    5 assembly tier (never defaults to A)."""
+    5 coverage class (never defaults to A)."""
     from .bp_format import format_bin_width
 
     p = cov["plot"]
@@ -522,7 +522,7 @@ def _render_coverage_depth(ax, cov: Dict[str, object], assembly_note: str = "") 
                                facecolor="#E4E8EC", linewidth=0, zorder=6.5))
         ax.add_patch(Rectangle((bx0, yc - rowh * 0.28), bmax * frac, rowh * 0.56, transform=tr,
                                facecolor=COL_COV, linewidth=0, zorder=6.8))
-        if t == 3:  # the Tier A criterion: 80% of the reference at >=3x
+        if t == 3:  # the coverage class A criterion: 80% of the reference at >=3x
             ax.plot([bx0 + 0.8 * bmax] * 2, [yc - rowh * 0.4, yc + rowh * 0.4], transform=tr,
                     color="#B03A36", linewidth=0.7, zorder=7.2)
         ax.text(x0 + bw - 0.008, yc, fmt_pct(frac), transform=tr, fontsize=5, va="center",
@@ -550,7 +550,7 @@ def _render_coverage_panel(ax, cov: Dict[str, object], assembly_note: str = "") 
     coverage across the primary reference and visually flags stacking
     (a single tall spike vs. reads spread broadly).
 
-    assembly_note: optional extra title line (assembly_readiness.py's tier/
+    assembly_note: optional extra title line (assembly_readiness.py's coverage class/
     competitive-mapping verdict for this taxon's primary accession -- see
     generate_damage_plots()), shown only when the taxon is an assembly
     candidate.
@@ -1464,7 +1464,7 @@ def generate_damage_plots(
     regional_provided: Optional[bool] = None,
     export_theme: str = "light",
 ) -> Dict[str, List[str]]:
-    """Select the top-N taxa (plus any Tier A/B assembly candidates, see
+    """Select the top-N taxa (plus any coverage class A/B assembly candidates, see
     select_top_taxa()), compute damage + FLD data for each, and write a
     multi-page PDF (always) plus one PNG per page (if write_png).
 
@@ -1491,7 +1491,7 @@ def generate_damage_plots(
     if not top_taxa:
         return {}
 
-    # Recommended-reference/assembly-tier annotation for the coverage panel,
+    # Recommended-reference/coverage-class annotation for the coverage panel,
     # when a taxonomy is available -- reuses assembly_readiness.py's own
     # tiering rather than recomputing anything.
     assembly_notes_by_taxid: Dict[str, str] = {}

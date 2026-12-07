@@ -251,7 +251,7 @@ def versions_methods_paragraph(versions: Dict[str, Dict[str, str]]) -> str:
 
     parts = [
         f"Reads were processed using Fillet v{fillet_v} "
-        f"(https://github.com/tjmurchie/fillet; TackleBox suite) "
+        f"(https://github.com/tjmurchie/Fillet; TackleBox suite) "
         f"running on Python {python_v}.",
     ]
     if fastp_v and fastp_v != "not found":

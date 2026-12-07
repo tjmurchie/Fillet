@@ -107,7 +107,7 @@ class TestDamageLayoutHelpers:
         from fillet.damage_plots import _render_coverage_panel
         fig, ax = plt.subplots()
         cov = {"depth": [1, 2, 3], "slen": 300, "accession": "ACC1", "breadth_pct": 100.0}
-        _render_coverage_panel(ax, cov, assembly_note="Tier A assembly candidate — recommended reference: ACC1")
+        _render_coverage_panel(ax, cov, assembly_note="Coverage class A assembly candidate — recommended reference: ACC1")
         title = ax.get_title(loc="left")
-        assert "Tier A assembly candidate" in title and title.count("ACC1") == 1
+        assert "Coverage class A assembly candidate" in title and title.count("ACC1") == 1
         plt.close(fig)
