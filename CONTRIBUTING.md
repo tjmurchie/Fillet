@@ -22,6 +22,8 @@ pytest tests/test_damage_and_em.py  # specific file
 pytest -k "em"                      # keyword filter
 ```
 
+Tests run on GitHub for every push to `main` and every pull request (`.github/workflows/tests.yml`: Python 3.10-3.12, headless Qt). That workflow runs a curated, lab-data-free subset; the files left out, and why, are listed in a comment at the top of the workflow. It does not replace the full local run above.
+
 Tests use only Python stdlib + pytest — no external tools required. Small fixtures live in `tests/fixtures/` and `examples/synthetic/`. `tests/conftest.py` exists but is deliberately thin: it forces the headless Qt platform for GUI tests and isolates one autouse per-test lock directory — it holds no shared object-construction fixtures. Do not mock the taxonomy or classifier internals; build minimal `ReadAssignment`/`TaxonSummary`/`Taxonomy` objects directly in the test module (see the `_ra()`/`_summary()`-style helpers at the top of most `test_*.py` files for the established pattern).
 
 ## Code style

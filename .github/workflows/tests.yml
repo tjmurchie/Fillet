@@ -1,0 +1,142 @@
+name: tests
+
+# Curated, lab-data-free subset of the Fillet test suite. The full suite
+# (`pytest -q --ignore=tests/test_mini_db_scalability.py`) needs external
+# bioinformatics binaries and lab data that GitHub runners do not have; run
+# it locally. Each group below is a separate pytest process because many Qt
+# GUI test files in a single process can segfault.
+#
+# Excluded from CI (all of the GUI/wizard/classifier candidates were tried
+# offscreen in clean envs on Python 3.10, 3.11 and 3.12; every other test file
+# in tests/ is simply not part of this curated list):
+#   test_gui2b_legend_filter_metadata_sim.py : hangs >7 min offscreen
+#   test_gui_colour_fallback.py : hangs >7 min offscreen
+#   test_guifix_nodeclick_load_2026_12_07.py : hangs >7 min offscreen
+#   test_gui_teardown.py : spawns subprocess open/close cycles; 7 min and 1 failure
+#   test_guifix_fig9_2026_12_02.py : font/layout-dependent splitter geometry assertion fails headless
+#   test_gui_launch_wizard_w141_samples.py : QDropEvent(QPoint) TypeError with current PyQt6 (test bug)
+#   test_wizard_h1_openitems.py : text-twin assertion depends on which programs are found on the host (fails with none installed)
+#   test_gui_cache_default_111.py : imports tomllib directly; fails on Python 3.10
+#   test_wizard_profile.py : imports tomllib directly; fails on Python 3.10
+#   test_wizard_tomlw.py : imports tomllib directly; fails on Python 3.10
+#   test_gui_launch_wizard_demo_profile.py : all tests skip (needs lab data)
+#   test_wizard_demo_profile.py : all tests skip (needs lab data)
+#   test_wizard_v1_final_reproduction.py : all tests skip (needs lab data)
+#   test_wizard_text.py : failed with a clean HOME on the dev host (not retested in a bare container): 17 failures
+#   test_wizard_runner_cli.py : failed with a clean HOME on the dev host (needs tools/settings of the dev host)
+#   test_wizard_simfixreview.py : failed with a clean HOME on the dev host (on Python 3.10 and 3.12)
+#   test_wizard_simstage0.py : failed with a clean HOME on the dev host (Python 3.12)
+#   test_wizard_validate.py : failed with a clean HOME on the dev host (Python 3.12)
+#   test_wizard_plausibility_site_settings.py : failed with a clean HOME on the dev host / needs tomllib on 3.10
+#   test_guifix4.py : fails headless on Python 3.11 and 3.12
+#   test_wizard_parser_unchanged.py : help-text comparison fails on Python 3.10 (argparse formatting)
+#   test_wizard_catalogue.py : tools/wizard/build_catalogue.py --check fails on Python 3.10
+#   test_wizard_packaging.py : imports tomllib directly; fails on Python 3.10
+#   test_relic_overview.py : imports tomllib directly; fails on Python 3.10
+#   test_gui_launch_wizard_simgrade.py : imports tomllib directly; fails on Python 3.10
+#   test_gui_launch_wizard_v6_plausibility.py : imports tomllib directly; fails on Python 3.10
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  tests:
+    name: tests (py${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.11", "3.12"]
+    env:
+      QT_QPA_PLATFORM: offscreen
+      PIP_DISABLE_PIP_VERSION_CHECK: "1"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+          cache-dependency-path: pyproject.toml
+
+      - name: System libraries for PyQt6 (offscreen)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libegl1 libgl1 libxkbcommon0 libxkbcommon-x11-0 libdbus-1-3 libfontconfig1
+          sudo apt-get install -y --no-install-recommends libglib2.0-0t64 || sudo apt-get install -y --no-install-recommends libglib2.0-0
+
+      - name: Install Fillet and test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[gui,xlsx,test]" pytest
+
+      - name: Version smoke test
+        run: python -m fillet.cli --version
+
+      - name: Wizard import smoke test (importlib.resources)
+        run: |
+          fillet wizard --text --help
+          python -c "from importlib import resources; resources.files('fillet.data').joinpath('wizard').joinpath('fillet_run.schema.json').read_text()"
+
+
+      - name: "pytest group docs-and-classifier-1"
+        continue-on-error: false
+        run: python -m pytest -p no:cacheprovider -q tests/test_docs_commands.py tests/test_docs_hygiene.py tests/test_versions_and_provenance.py tests/test_w97_version_palaeo.py tests/test_wizard_help_sync.py tests/test_evidence_tier_c5.py tests/test_evidence_tier_c6.py tests/test_io.py
+
+      - name: "pytest group docs-and-classifier-2"
+        continue-on-error: false
+        run: python -m pytest -p no:cacheprovider -q tests/test_relic_acronym_consistency.py tests/test_relic_ca.py tests/test_relic_lca_correctness_fixes_b.py tests/test_relic_lca_correctness_fixes.py tests/test_relic_lca.py tests/test_taxonomy_authority_synonyms.py tests/test_taxonomy.py
+
+      - name: "pytest group wizard-core-1"
+        continue-on-error: false
+        run: python -m pytest -p no:cacheprovider -q tests/test_wizard_assets.py tests/test_wizard_bigtable.py tests/test_wizard_buildprogress.py tests/test_wizard_command_list.py tests/test_wizard_computemodel.py tests/test_wizard_dbchoice_display.py tests/test_wizard_dbchoice.py tests/test_wizard_dbconsistency.py tests/test_wizard_dbsetup_fixes.py tests/test_wizard_dbstatus.py tests/test_wizard_defaults_audit.py tests/test_wizard_defaults.py
+
+      - name: "pytest group wizard-core-2"
+        continue-on-error: false
+        run: python -m pytest -p no:cacheprovider -q tests/test_wizard_drafts.py tests/test_wizard_emit.py tests/test_wizard_existing_databases.py tests/test_wizard_expected_artifact_names.py tests/test_wizard_f4_fixes.py tests/test_wizard_fossiltable.py tests/test_wizard_icon_asset.py tests/test_wizard_icon_gui.py tests/test_wizard_keydecisions.py tests/test_wizard_launch.py tests/test_wizard_launch_signals_guard.py tests/test_wizard_launch_signals.py
+
+      - name: "pytest group wizard-core-3"
+        continue-on-error: false
+        run: python -m pytest -p no:cacheprovider -q tests/test_wizard_manifest_run.py tests/test_wizard_metahelp.py tests/test_wizard_metasites.py tests/test_wizard_monitor.py tests/test_wizard_neutral_text.py tests/test_wizard_no_qt_import.py tests/test_wizard_optionrows.py tests/test_wizard_plaushandoff.py tests/test_wizard_plausmodel.py tests/test_wizard_prelaunch.py tests/test_wizard_readiness.py tests/test_wizard_reviewmodel_gateb.py
+
+      - name: "pytest group wizard-core-4"
+        continue-on-error: false
+        run: python -m pytest -p no:cacheprovider -q tests/test_wizard_runctl.py tests/test_wizard_settingsearch.py tests/test_wizard_sheetedit.py tests/test_wizard_sheetfacts.py tests/test_wizard_sheetops.py tests/test_wizard_simgrade.py tests/test_wizard_simmeta.py tests/test_wizard_simtable.py tests/test_wizard_sitegeo.py tests/test_wizard_sitemap_data.py tests/test_wizard_sitemap_layers.py tests/test_wizard_site_registry.py
+
+      - name: "pytest group wizard-core-5"
+        continue-on-error: false
+        run: python -m pytest -p no:cacheprovider -q tests/test_wizard_site_validate.py tests/test_wizard_state.py tests/test_wizard_taxindex.py tests/test_wizard_templates.py tests/test_wizard_toml_compat.py tests/test_wizard_tooltips.py tests/test_wizard_userconfig.py tests/test_wizard_w92_fixes.py tests/test_wizard_w96_plausibility.py tests/test_wizard_wiring_audit.py
+
+      - name: "pytest group gui-launch-wizard-1"
+        continue-on-error: false
+        run: python -m pytest -p no:cacheprovider -q tests/test_gui_launch_wizard_build_progress.py tests/test_gui_launch_wizard_console.py tests/test_gui_launch_wizard_databases.py tests/test_gui_launch_wizard_dbconsistency.py tests/test_gui_launch_wizard_dbsetup.py tests/test_gui_launch_wizard_dbstatus.py tests/test_gui_launch_wizard_defaults_audit.py tests/test_gui_launch_wizard_disabled_look.py tests/test_gui_launch_wizard_drafts.py tests/test_gui_launch_wizard_e2e.py tests/test_gui_launch_wizard_existing_db_card.py tests/test_gui_launch_wizard_fossil.py tests/test_gui_launch_wizard_gateb.py
+
+      - name: "pytest group gui-launch-wizard-2"
+        continue-on-error: false
+        run: python -m pytest -p no:cacheprovider -q tests/test_gui_launch_wizard_gatec.py tests/test_gui_launch_wizard_h1.py tests/test_gui_launch_wizard_help.py tests/test_gui_launch_wizard_kraken2_guard.py tests/test_gui_launch_wizard_metadata.py tests/test_gui_launch_wizard_monitor.py tests/test_gui_launch_wizard_pages.py tests/test_gui_launch_wizard_panel_perf.py tests/test_gui_launch_wizard_phase_a_perf.py tests/test_gui_launch_wizard_phase_b_style.py tests/test_gui_launch_wizard_plausibility_map.py tests/test_gui_launch_wizard_prelaunch.py tests/test_gui_launch_wizard_save_dialogs.py
+
+      - name: "pytest group gui-launch-wizard-3"
+        continue-on-error: false
+        run: python -m pytest -p no:cacheprovider -q tests/test_gui_launch_wizard_search.py tests/test_gui_launch_wizard_settings_pages.py tests/test_gui_launch_wizard_settings.py tests/test_gui_launch_wizard_sheet_editor.py tests/test_gui_launch_wizard_simcheck_fullscreen.py tests/test_gui_launch_wizard_simmeta.py tests/test_gui_launch_wizard_simulation.py tests/test_gui_launch_wizard_site_flow.py tests/test_gui_launch_wizard_site_map_layers.py tests/test_gui_launch_wizard_site.py tests/test_gui_launch_wizard_site_widgets.py tests/test_gui_launch_wizard_stepbar.py tests/test_gui_launch_wizard_t1_guard.py
+
+      - name: "pytest group gui-launch-wizard-4"
+        continue-on-error: false
+        run: python -m pytest -p no:cacheprovider -q tests/test_gui_launch_wizard_table_viewer.py tests/test_gui_launch_wizard_templates.py tests/test_gui_launch_wizard_tooltips.py tests/test_gui_launch_wizard_tutorial.py tests/test_gui_launch_wizard_userpaths.py tests/test_gui_launch_wizard_v7_plausibility.py tests/test_gui_launch_wizard_w141_layout.py tests/test_gui_launch_wizard_w96_plausibility.py tests/test_gui_launch_wizard_widgets.py tests/test_gui_launch_wizard_window.py
+
+      - name: "pytest group gui-other-1"
+        continue-on-error: false
+        run: python -m pytest -p no:cacheprovider -q tests/test_guifix_coverage_tweaks_2026_12_04.py tests/test_guifix_layout_2026_12_03.py tests/test_guifix_nan_dotcolour_2026_12_02.py tests/test_guifix_posterior_logerror_2026_12_03.py tests/test_guifix_r3_2026_12_03.py tests/test_guifix_taxondetails_2026_12_03.py tests/test_guifix_tooltip_posterioraxis_2026_12_03.py tests/test_gui_session.py tests/test_main_window.py
