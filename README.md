@@ -28,6 +28,12 @@ possible "DNA fish". TackleBox is the toolset for that targeted approach, and Fi
 slices up the catch that you got, with built-in confidence thresholds that tell you how much you can trust each call. A full GUI lets you
 explore, export, share and reproduce the results.
 
+<p align="center">
+  <img src="docs/assets/Fig1_overview.png" alt="Figure 1. Fillet overview: (a) the pipeline from launch wizard and databases through preprocessing, screening, references, alignment, RELIC-LCA classification and evidence to the Fillet browser; (b) RELIC-LCA classifying one read on a schematic taxonomy; (c) a worked example from the New Zealand simulation" width="720"/>
+</p>
+
+*Figure 1. Overview of Fillet. **(a)** The pipeline: set-up with the launch wizard and the built-in database tools, then per-batch preprocessing, screening, references, alignment, RELIC-LCA classification and evidence, with the results explored in the Fillet browser. **(b)** RELIC-LCA classifying one read on a schematic taxonomy (illustrative). **(c)** A worked example from the New Zealand simulation.*
+
 ## How well does it work?
 
 <!-- bioRxiv link: add when posted -->
