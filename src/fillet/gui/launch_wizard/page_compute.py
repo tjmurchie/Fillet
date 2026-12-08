@@ -18,7 +18,6 @@ from fillet.wizard.emit import DETACHED_METHODS, launch_method
 
 from .style import SPACE_M, SPACE_S, set_property
 from .widgets.row_page import RowPageBase
-from .widgets.section import CollapsibleSection
 from .workers import TaskRunner
 
 OUTPUT_ROWS = ("outdir", "log-file", "viewer", "sqlite-viewer", "supplementary-report", "damage-plots", "merge",
@@ -26,8 +25,6 @@ OUTPUT_ROWS = ("outdir", "log-file", "viewer", "sqlite-viewer", "supplementary-r
 THREAD_ROWS = ("threads",)
 PASS_ROWS = ("parallel-chunks", "em-iterations", "max-seqs-per-taxon", "chunk-size", "chunk-timeout")
 BEHAVIOUR_ROWS = ("resume", "stop-on-error", "yes")
-SIMULATION_ROWS = ("simulation", "simulation-nt-index", "simulation-ground-truth-manifest", "simulation-metadata",
-                   "simulation-min-resolution-fraction")
 YES_NOTE = ("A job launched in a background session cannot answer a confirmation prompt, so the skip-confirmation switch "
             "is added to the command automatically for those launch methods.")
 
@@ -43,7 +40,6 @@ class ComputePage(RowPageBase):
         super().__init__(parent)
         self._built_for: Optional[str] = None
         self._tasks = TaskRunner(self)
-        self.simulation_section: Optional[CollapsibleSection] = None
         lay = self.content_layout()
 
         self.output_block, self.output_layout = self._block("Output folder, logs and reports")
@@ -81,10 +77,8 @@ class ComputePage(RowPageBase):
         self.yes_note.setWordWrap(True)
         self.yes_note.setTextFormat(Qt.TextFormat.PlainText)
         self.yes_note.setAccessibleName("Skip confirmation note")
-        self.sim_holder = QVBoxLayout()
         for block in (self.output_block, self.thread_block, self.pass_block, self.behaviour_block):
             lay.addWidget(block)
-        lay.addLayout(self.sim_holder)
         self.add_stretch()
 
     def _block(self, title: str):
@@ -114,11 +108,10 @@ class ComputePage(RowPageBase):
                 layout.addWidget(row)
 
     def _build_rows(self, state: Any) -> None:
-        for layout in (self.output_layout, self.thread_layout, self.pass_layout, self.behaviour_layout, self.sim_holder):
+        for layout in (self.output_layout, self.thread_layout, self.pass_layout, self.behaviour_layout):
             self._clear(layout)
         self._row_map.clear()
         self._fields.clear()
-        self.simulation_section = None
         self._built_for = state.workflow
         self._defaults = state.defaults()
         self._add_rows(self.output_layout, OUTPUT_ROWS[:1])
@@ -131,11 +124,6 @@ class ComputePage(RowPageBase):
         self.pass_layout.addWidget(self.lastm_holder)
         self._add_rows(self.behaviour_layout, BEHAVIOUR_ROWS)
         self.behaviour_layout.addWidget(self.yes_note)
-        records = [r for r in (state.catalogue.find(i) for i in SIMULATION_ROWS) if r is not None]
-        if records:
-            self.simulation_section = CollapsibleSection("compute-simulation", "Simulation grading (benchmark runs only)",
-                                                         records, self.make_row)
-            self.sim_holder.addWidget(self.simulation_section)
 
     # ================================================================== page contract
 

@@ -31,6 +31,7 @@ from fillet.wizard import sheetedit
 
 from .style import SPACE_S, set_property
 from .widgets.help_header import HelpPopup
+from .widgets import saved_notice
 from .widgets.regionmask import mask_rings, mask_summary
 from .widgets.scroll_page import WizardPageBase
 from .widgets.site_map import MODE_PAN, MODE_POINT, SiteMap
@@ -141,10 +142,10 @@ class MapPage(WizardPageBase):
         self.fit_button.setToolTip("Zoom the map to the samples and the region.")
         self.fit_button.clicked.connect(self.fit_view)
         tools.addWidget(self.fit_button)
-        self.fullscreen_button = QPushButton("Full screen")
+        self.fullscreen_button = QPushButton("Fill this monitor (F11)")
         self.fullscreen_button.setCheckable(True)
         self.fullscreen_button.setAutoDefault(False)
-        self.fullscreen_button.setToolTip("Give the map the whole screen. F11 or this button switches back.")
+        self.fullscreen_button.setToolTip("Make the wizard fill the monitor it is on. F11 or this button switches back.")
         self.fullscreen_button.clicked.connect(self.toggle_full_screen)
         tools.addWidget(self.fullscreen_button)
         tools.addStretch(1)
@@ -485,7 +486,21 @@ class MapPage(WizardPageBase):
     def toggle_full_screen(self, _checked: bool = False) -> None:
         wiz = self.wizard()
         if wiz is not None and hasattr(wiz, "toggle_full_screen"):
-            self.fullscreen_button.setChecked(bool(wiz.toggle_full_screen()))
+            self.sync_full_screen(bool(wiz.toggle_full_screen()))
+        else:
+            self.sync_full_screen(False)
+            self.status.setText("Fill this monitor needs the wizard window; this page is not inside one.")
+
+    def sync_full_screen(self, on: bool) -> None:
+        """Keep the Fill this monitor button in step with the real window state (called by the window on every state change)."""
+        b = self.fullscreen_button
+        if b.isChecked() != bool(on):
+            b.blockSignals(True)
+            b.setChecked(bool(on))
+            b.blockSignals(False)
+
+    def show_full_screen_note(self, text: str) -> None:
+        self.status.setText(text)
 
     def refresh(self) -> None:
         """Re-read the sheet and redraw dots, table, the estimated region and the buttons."""
@@ -808,7 +823,7 @@ class MapPage(WizardPageBase):
         except OSError as exc:
             self.status.setText("Could not save the region: %s" % exc)
             return False
-        self.status.setText("Saved the region to %s" % path)
+        saved_notice.mark_saved(self.status, "Saved the region to %s" % path, path)
         return True
 
     def load_region_dialog(self) -> bool:

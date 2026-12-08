@@ -649,7 +649,11 @@ def test_compute_page_builds_every_block_and_row():
                 "comparison-name", "read-ledger", "benchmark", "threads", "parallel-chunks", "em-iterations",
                 "max-seqs-per-taxon", "resume", "stop-on-error", "yes"):
         assert page.row(rid) is not None, rid
-    assert page.simulation_section is not None and not page.simulation_section.is_expanded()
+    # Simulation grading lives once, on the Samples page (strict on Advanced); never on Compute.
+    assert not hasattr(page, "simulation_section")
+    for rid in ("simulation", "simulation-nt-index", "simulation-ground-truth-manifest", "simulation-metadata",
+                "simulation-min-resolution-fraction", "simulation-strict"):
+        assert page.row(rid) is None, rid
     assert "1000" in page.lastm_label.text() and not page.lastm_holder.isHidden()
 
 
@@ -740,20 +744,6 @@ def test_compute_em_and_chunk_edits_and_last_m_jump():
     assert state.options["em-iterations"] == 2 and state.options["parallel-chunks"] == 3
     assert seen == ["compute", "compute"]
     assert page.jump_to_page("advanced") is False                       # no window around this page
-
-
-def test_compute_dependent_row_follows_its_trigger():
-    page = ComputePage()
-    state = WizardState(workflow="batch")
-    page.set_state(state)
-    page.simulation_section.set_expanded(True)
-    fraction = page.row("simulation-min-resolution-fraction")
-    assert not fraction.is_editable() and "Not available" in fraction.message_label.text()
-    page.row("simulation").editor().setChecked(True)
-    assert state.options["simulation"] is True
-    assert fraction.is_editable() and fraction.message_label.isHidden()
-    page.row("simulation").editor().setChecked(False)
-    assert not fraction.is_editable()
 
 
 def test_compute_report_issues_reach_rows():

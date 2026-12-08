@@ -27,7 +27,7 @@ STEPS_MIN_HEIGHT = 120
 
 
 def version_text() -> str:
-    """``Fillet 1.1.1 - Launch wizard``."""
+    """``Fillet 1.1.2 - Launch wizard``."""
     from fillet import __version__
     return "Fillet %s - Launch wizard" % __version__
 

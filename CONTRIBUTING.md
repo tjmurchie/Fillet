@@ -93,7 +93,7 @@ Fillet uses **semantic versioning**: `MAJOR.MINOR.PATCH`.
 The version lives in **one place only**: `src/fillet/__init__.py`:
 
 ```python
-__version__ = "1.1.1"
+__version__ = "1.1.2"
 ```
 
 `pyproject.toml` must be kept in sync manually. Everything else (`cli.py`, `gui/app.py`,

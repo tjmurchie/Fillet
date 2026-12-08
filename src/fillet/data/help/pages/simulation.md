@@ -1,0 +1,3 @@
+This step appears when you ticked "This is a simulated dataset with known ground truth" on the Samples step. Record what was simulated so Fillet can grade its calls; it does not make reads.
+
+List each organism with its name, NCBI taxid and source accession or accessions, then write the files (the run is pointed at the ground-truth manifest). The template buttons write ready-to-edit manifest, metadata and design files, and Format help lists their columns. Choose to grade at the end of the run or later, and use Check the simulation. Grading later is approximate and not a blind benchmark: read names still carry the accession. Block 5 describes how the reads were made.

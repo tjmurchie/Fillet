@@ -25,6 +25,7 @@ class AlnPalette:
     plus: QColor
     minus: QColor
     unresolved: QColor
+    aligned: QColor
     ct: QColor
     ga: QColor
     mismatch: QColor
@@ -66,12 +67,12 @@ def current_palette(theme: Optional[str] = None) -> AlnPalette:
     roles = _roles_for(theme)
     light = _is_light(roles["bg"])
     if light:
-        d = dict(plus="#3b6fb6", minus="#d9822b", unresolved="#8a8f98", ct="#d1242f", ga="#8250df",
+        d = dict(plus="#e8710a", minus="#f2a65a", aligned="#e8710a", unresolved="#8a8f98", ct="#d1242f", ga="#8250df",
                  mismatch="#24292f", insertion="#1a7f37", deletion="#24292f", clip="#c8ccd2",
                  highlight="#0969da", depth="#57606a", gene="#6e7781",
                  A="#1a7f37", C="#0969da", G="#bf8700", T="#cf222e")
     else:
-        d = dict(plus="#5b9bd5", minus="#f0a04b", unresolved="#8b949e", ct="#ff6b6b", ga="#b58cf2",
+        d = dict(plus="#ff9f1c", minus="#ffc46b", aligned="#ff9f1c", unresolved="#8b949e", ct="#ff6b6b", ga="#b58cf2",
                  mismatch="#e6edf3", insertion="#3fb950", deletion="#e6edf3", clip="#4a5463",
                  highlight="#58a6ff", depth="#8b98a8", gene="#7d8590",
                  A="#3fb950", C="#58a6ff", G="#e3b341", T="#ff7b72")
@@ -79,7 +80,7 @@ def current_palette(theme: Optional[str] = None) -> AlnPalette:
     return AlnPalette(
         name=("export-" + theme) if theme else "app", light=light,
         bg=q(roles["bg"]), panel=q(roles["panel"]), border=q(roles["border"]), text=q(roles["text"]),
-        dim=q(roles["dim"]), plus=q(d["plus"]), minus=q(d["minus"]), unresolved=q(d["unresolved"]),
+        dim=q(roles["dim"]), plus=q(d["plus"]), minus=q(d["minus"]), unresolved=q(d["unresolved"]), aligned=q(d["aligned"]),
         ct=q(d["ct"]), ga=q(d["ga"]), mismatch=q(d["mismatch"]), insertion=q(d["insertion"]),
         deletion=q(d["deletion"]), clip=q(d["clip"]), highlight=q(d["highlight"]), depth=q(d["depth"]),
         gene=q(d["gene"]), bases={b: q(d[b]) for b in "ACGT"},

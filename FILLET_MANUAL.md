@@ -2,7 +2,7 @@
 
 ## RELIC-LCA–Based Classification of Ancient Environmental DNA
 
-**Version:** 1.1.1  
+**Version:** 1.1.2  
 **Authors:** Tyler Murchie et al., Hakai Institute  
 **Repository:** https://github.com/tjmurchie/Fillet
 
@@ -23,6 +23,7 @@
 
 2. [Installation and Quick Start](#2-installation)
    - 2.1 Starting a Run with the Launch Wizard
+   - 2.2 Setting Up a Simulation Run
 
 3. [Pipeline Overview](#3-pipeline-overview)
 
@@ -192,7 +193,7 @@ Several tools exist for DNA-based taxonomic classification, each with serious li
 
 **KRAKEN2 / KrakenUniq** — Fast k-mer–based classifiers. Excellent for microbiome research but were designed for modern, undamaged reads of known length. They cannot accommodate deamination damage, do not provide posterior probabilities, and are prone to false positives from conserved sequences in aDNA contexts.
 
-**MEGAN (MEtaGenome ANalyzer)** — A widely used tool that imports BLAST (or DIAMOND) output and applies a Lowest Common Ancestor (LCA) algorithm to assign reads. MEGAN was a conceptual inspiration for Fillet. Its limitations include: BLAST's standard substitution matrix penalises deamination damage as mismatches, reducing scores for correctly assigned ancient reads; MEGAN's LCA implementation does not use probabilistic posteriors; and it has limited authenticity filtering. In Fillet benchmarks on gargammel-simulated ancient DNA datasets (scenarios derived from Murchie et al., 2026), MEGAN achieves a recall-rightness of 0.134, while Fillet, run with nuclear-genome references, achieves 0.935 on the same scenario — Fillet recovers approximately 6.8× more correctly classified reads. (Recall-rightness is a distinct, simpler metric from the Taxonomic Accuracy Score (TAS) discussed elsewhere in this manual — see the Glossary in Section 16 — not an alternate name for it.)
+**MEGAN (MEtaGenome ANalyzer)** — A widely used tool that imports BLAST (or DIAMOND) output and applies a Lowest Common Ancestor (LCA) algorithm to assign reads. MEGAN was a conceptual inspiration for Fillet. Its limitations include: BLAST's standard substitution matrix penalises deamination damage as mismatches, reducing scores for correctly assigned ancient reads; MEGAN's LCA implementation does not use probabilistic posteriors; and it has limited authenticity filtering. In Fillet benchmarks on gargammel-simulated ancient DNA datasets, over four libraries (Patagonia and three Yukon libraries) the BLAST-plus-MEGAN pipelines recovered less of the true lineage than Fillet: the Taxonomic Accuracy Score over all reads (TAS-FN, see the Glossary in Section 16) was 0.825 for Fillet, 0.707 for megablast plus MEGAN and 0.094 for BLASTn plus MEGAN, and the wrong-branch rate was 0.025%, 0.270% and 0.310% of classified reads. These are simulated data and the comparison has limits (subsets of libraries, one setting per comparator, mostly calibration libraries); see `docs/BENCHMARK.md` in the repository for the full results (described in the Fillet preprint, bioRxiv 2026; if a number differs, the preprint is right).
 
 **Heuristic damage-filtering approaches** — Some labs apply simple post-hoc filters (e.g., discard all taxa without a certain damage score). These approaches are coarse and lose genuine signal along with noise.
 
@@ -283,7 +284,7 @@ conda activate fillet
 pip install -e ".[gui]"
 
 # Verify
-fillet --version      # Fillet 1.1.1
+fillet --version      # Fillet 1.1.2
 fillet versions       # programs found, with versions
 ```
 
@@ -328,7 +329,7 @@ fillet wizard --monitor                # follow a run that is already going (pro
 fillet wizard --resume PATH            # reopen after a handed-off plausibility build, a draft or a profile
 ```
 
-The pages, in order, are Pre-setup, Welcome, Mode, Databases, Samples, Map (batch only), Fossil, Plausibility, Key decisions, Advanced,
+The pages, in order, are Pre-setup, Welcome, Mode, Databases, Samples, Simulation (only when the samples are marked as a simulated dataset), Map (batch only), Fossil, Plausibility, Key decisions, Advanced,
 Compute, Review and Save and launch (the database and site workflows swap in Set up databases or Site). The Key decisions
 page asks ten questions (reference scope, screening strictness, damage use, second authenticity score for broad groups,
 geography and age, blank controls, library preparation, shared reference database, community type, computer share), each
@@ -343,6 +344,120 @@ installed, `fillet wizard` prints one line that says so and names `fillet wizard
 classification behaviour: it builds and checks the same `fillet batch`, `fillet metagenome`, `fillet classify`
 and database-preparation commands described in this manual. See `docs/WIZARD.md` for the pages, the profile format,
 launch methods, monitoring, stopping and resuming, and troubleshooting.
+
+### 2.2 Setting up a simulation run
+
+Fillet can grade a run against a simulation whose true content is known. The launch wizard's Simulation step records such a
+simulation so that other people can set up the same kind of run; it does not make reads.
+
+**What to prepare.** (a) Reads whose headers carry the accession of the reference sequence they were cut from. (b) The NT
+accession index (`nt_accession_index.tsv.gz`, built in the wizard's Set up databases mode, step 3, or with
+`fillet build-nt-index`), unless every taxon has an accession in the table. (c) For each simulated taxon, the reference accession
+or accessions it came from.
+
+1. **Make the simulation outside Fillet**, with gargammel (fragSim, deamSim, adptSim and art_illumina) or ART. Keep the read
+   headers in the form `<accession>:<strand>:<start>:<end>:<frag>/<mate>`, for example `NC_059785.1:-:10590:10641:51e-2/1`. The
+   text before the first colon is the accession of the reference sequence the read was cut from; Fillet takes the true taxon
+   of the read from it. Headers of another form carry no truth.
+2. **Mark the data as simulated.** On the Samples step tick "This is a simulated dataset with known ground truth" (the box is at
+   the top of the page, above the sample sheet, in every workflow). The Simulation step then appears right after Samples; for
+   every other run it stays hidden. Ticking the box also shows two optional file boxes, the ground-truth manifest and the
+   simulation metadata, each with a Create template button that writes a ready-to-edit file with example rows (the manifest
+   template also writes a README), and a Format help button.
+   - The **manifest** is a CSV or TSV with a header row and no comment lines: an `accession` column (required) and a `taxid`
+     column and/or a species-name column (`spp`; at least one of the two is required). Header names are matched ignoring case;
+     `acc`, `seqid`, `species`, `scientific_name`, `ncbi_taxid` and the other aliases of the engine are accepted.
+   - The **simulation metadata** is a TSV of `key<TAB>value` lines; `#` comment lines and blank lines are ignored and every key
+     is optional. The template lists every key Fillet labels in its report.
+   - The Simulation step can build both files from scratch (its table, then Write files), and its template buttons also write
+     the design table.
+3. **List what was simulated.** On the Simulation step each row is one simulated taxon: its scientific name and NCBI taxid, the
+   reference accession or accessions its reads were simulated from (several are separated by a semicolon), and optionally its
+   library, group, read pairs, share of the library, whether damage was added, and notes. Type a name to add a taxon with the
+   offline taxonomy lookup, paste rows from a spreadsheet, or load a design table or a ground-truth manifest you already have.
+   The table is checked as you edit: an unknown taxon, an accession given to two taxa, or proportions that do not add up to
+   100 percent are listed under it.
+4. **Write the files.** The step writes the ground-truth manifest (`accession,spp,taxid`, one row per accession, exactly what
+   `--simulation-ground-truth-manifest` reads) and a design table (every column of the record, tab-separated) into a folder
+   you choose, and points the run at the manifest. The table is also kept in the run profile (`[simulation]`) and in drafts.
+   With a folder chosen and no errors in the table, going to the next step, or saving the run, writes the files without asking;
+   with no folder, the wizard asks. A taxon with no accession stays in the design table but is not in the manifest, so its reads
+   can be graded only through the NT accession index.
+5. **Choose how to grade** (block 3 of the step). *Grade at the end of the run* is the usual choice: the run grades its calls
+   itself. *Grade later (the run is not given the truth)* makes the run WITHOUT any grading option: the run does not read or apply the truth, and the
+   truth manifest is not an input of the run. This is not a blind benchmark: it does not hide the truth from someone who looks at the output, because the read
+   names carry the accession the read was cut from (`<accession>:<strand>:...`), and they are stored in the run's tables and
+   `.fillet` files. The wizard
+   then writes the exact `fillet score-simulation` command into a small file next to the manifest (`<run>_grade_later.txt`),
+   shows it on the step and on the Review page, and does not run it. After the run, run that command once per library on its
+   `.fillet` file; with `--sample` (the command has it) the grades are written into that `.fillet` file. **Grading later is
+   approximate and is not comparable with inline grading:** `fillet score-simulation` grades only the raw calls (before the
+   final filters), writes no final-gated tables, and cannot use the list of reads dropped as duplicates (the run only writes it
+   when it is made with `--simulation`), so recall and TAS differ from the numbers of a run graded at its end and from the
+   paper. When reads files are named in block 4, the command also carries `--query-fasta QUERY_FASTA`: replace it, per library,
+   with that library's post-dedup file (`<sample>.dedup.fasta`, the reads the run aligned), never with the raw simulator output.
+   The step also holds the NT accession index (`--simulation-nt-index`; its status line says whether the file is
+   found, with a button to the Databases step), the minimum resolution fraction (`--simulation-min-resolution-fraction`, default
+   0.5) and Strict (`--simulation-strict`). Strict stops the run before it starts if the truth manifest has an accession that
+   cannot be resolved; when scoring, every output is still written first, the unresolved truth is listed in
+   `simulation_unresolved_truth.tsv`, and the run exits with an error at the end. Strict also fails a run whose resolved
+   fraction is below the minimum resolution fraction (for example a real library in a simulation batch). The failure is
+   kept in the run state, so resuming the run reports it again and exits with an error until the library is scored again. A
+   blind run does not receive `--simulation-strict`; Strict then only adds `--strict` to the grade-later command. When a simulation metadata file is set
+   (step 7), the grade-later command carries `--simulation-metadata` with it, so the metadata is stored with the grades. A blind
+   run with no manifest and no NT index has nothing to grade with later, and the Validation list warns about it.
+6. **Check before you run** (block 4). *Check the simulation* resolves every accession, with the same function the run uses
+   (the table's own taxids and names, then the NT accession index), and reports the resolved fraction per library and the
+   unresolved accessions. It names the NT accession index it used, and only an index the run will use is consulted (an index
+   found next to the NT folder but not set for grading is reported, not used). Choose a reads file for a library (FASTQ or FASTA,
+   gzip is fine) and it also reads the first 2,000 read names and reports how many carry an accession that is in the table. It
+   runs in the background and changes nothing. Result lines start with `OK`, `!` (a warning) or `x` (an error), so they do not
+   depend on colour. The page has jump buttons to its five blocks, and block 5 starts closed.
+7. **Describe how it was simulated** (block 5, optional). A small form records the simulator (gargammel, ART or another),
+   paired or single reads, the read length, the fragment length distribution, the damage model and its rates, the simulated age,
+   the coverage or read totals, any bacterial background and notes. Leave a field empty when you do not know it. The step writes
+   the form to `<run>_simulation_metadata.tsv` (two columns, key and value; exactly what `--simulation-metadata` reads) next to
+   the manifest, with a JSON record of the form and of any pasted command, and points the run at the file. The run stores it
+   with its results and shows it in the report; it is a description and never changes a score. The Samples step keeps its own
+   file picker; if it already names a file, the file this step writes replaces it, and the step says so. The metadata is for
+   the whole run: damage that differs between libraries belongs in the design table of block 1.
+   To save typing, paste the `gargammel` or `art_illumina` command that made the reads into the box at the top of the block and
+   press *Read the command*. Fillet fills only the fields it is sure about: for gargammel `-n`, `-c`, `-l`, `--minsize`, `--maxsize`,
+   `--loc`, `--scale`, `-damage` (four numbers: nick rate, overhang decay, double-strand and single-strand deamination), `-rl`,
+   `-ss`, `--seed`, `-se` and `--comp` (kept exactly as given; gargammel takes one or two dashes alike, so `-comp` and `--comp`
+   are the same); for art_illumina `-ss`, `-l`, `-f`, `-c`, `-m`, `-s`, `-rs` and `-p`, and their long forms (`--seqSys`,
+   `--len`, `--fcov`, `--rcount`, `--mflen`, `--sdev`, `--rndSeed`, `--paired`). ART's `-c` is stored as reads or read pairs
+   per reference sequence (not a total), with `-amp` its `-f` is reads per amplicon (not coverage), and the read layout is
+   left alone when a fragment size is given without `-p`. The page lists what it
+   filled and every flag it did not use, with the reason; it never guesses a value, and a command from another program fills
+   nothing. Fields the command does not mention stay as they are.
+8. **Open the results.** Errors in the table appear in the wizard's Validation list and stop Save and run like any other
+   error. The list also says when the taxon names have not been checked yet (open the Simulation step so the taxonomy loads) and
+   when a filled form has not been written to a file. After the run, open a graded library's `.fillet` file in the Fillet viewer, choose the Simulation Summary tab and press
+   Explorer to open the Simulation Explorer. A run graded later with `fillet score-simulation` writes
+   `<prefix>.simulation_reads.tsv` and `<prefix>.simulation_summary.tsv`; with `--sample` (the command the wizard writes has it)
+   it also stores the grades in a plain `.fillet` file, which is what the Explorer reads. A `.fillet` in the zip container only
+   gets the tables.
+
+Common errors: a read header with no accession before the first colon (the check reports 0 percent); an accession given to two
+taxa (the table stops you); an accession missing from the NT accession index and the manifest (listed as unresolved, and the run
+refuses to grade if fewer than the minimum fraction resolve); an index from a different NT snapshot than the one the simulation
+was built from (the check reports taxids that disagree).
+
+**A worked example (a New Zealand-like case).** A small moa-era simulation: the focal bird is the little bush moa, plus a kiwi,
+a parrot and a conifer, all damaged to look about 600 years old. On the Simulation step the table has four rows. *Anomalopteryx
+didiformis*, taxid 8811, accession NC_002779.1, 230000 read pairs, damage on. *Apteryx australis*, taxid 8822, accession
+MN356385.1, 4200 read pairs, damage on. *Strigops habroptilus*, taxid 2489341, accession NC_005931.1, 4200 read pairs, damage on.
+*Podocarpus totara*, taxid 56901, accession NC_020361.1, 13800 read pairs, damage on. Each accession is the sequence the reads of
+that taxon were cut from, so it is also the text before the first colon in their read headers. Press *Check the simulation*:
+every accession should resolve. In block 5 paste a command with the settings that were used, for example
+`gargammel --loc 3.807 --scale 0.35 --minsize 20 --maxsize 150 -rl 75 -ss HS25 -damage 0.03,0.25,0.01,0.30 -o nz_sim data/`, and press *Read
+the command*. The page fills the log-normal location and scale, the shortest and longest fragment (and sets the distribution to
+log-normal), the read length, the error profile and the four damage numbers (with the model set to Briggs-Johnson), and lists
+`-o nz_sim` as not used. Then add what a command cannot say: simulated age 600, and a note about the bacterial background. Choose
+a folder and press *Write files*. The folder now holds `<run>_ground_truth_manifest.csv`, `<run>_simulation_design.tsv` and
+`<run>_simulation_metadata.tsv` (with a small `.json` record next to it), and the run is pointed at the manifest and the metadata.
+In the report, the metadata appears next to the grades, so a reader can see how the reads were made.
 
 ---
 
@@ -2352,7 +2467,7 @@ The central panel displays detected taxa as a Reingold-Tilford (RT) phylogenetic
 - **Badge strip**: a short row of small icons beside the node (never on top of it), at a fixed screen size (default 12 px) at every zoom. Four families, in this order: the **evidence tier** symbol (a shape with a black outline: gold hexagon T1, pentagon T2, square T3, diamond T4, triangle T5, red X T6, the same shape set as the MetaMerge heatmap legend, `fillet.tier_symbols`); **your review mark** (a rounded tag: green check, grey question mark, red cross, violet open C); **ecological context** (teal disc with a circle and grid lines = on the regional list, teal disc with a bone = fossil record, hollow orange ring with an exclamation mark = flagged as implausible here or an organelle gap; see the Plausibility Audit tab); **read caveats** (amber disc with a wave = at least half of the direct reads conflicted, amber half-filled disc = deconvolved node, both together = split disc with a wave). Display > Node badges turns each family on or off, sets the size (9 to 20 px), the detail level (Auto shows only the tier symbol and warnings while zoomed out and the full strip when zoomed in, hovered or selected; Always all; Warnings only; Hidden) and the colour intensity. The Legend dock paints the very same icons with the number of nodes in the open file and lists only what is present unless Show all entries is ticked.
 - **Spider lines** radiate from nodes when "show spider" is enabled — miniature radar charts at each node showing the 7-spoke authenticity profile.
 
-**Simulation ground-truth manifest and unresolved taxa.** Simulation scoring needs each simulated read's true taxid. It is looked up from the read's source accession in the NT accession index (`--simulation-nt-index` / `--nt-index`) and, for accessions the index does not cover, in a ground-truth manifest CSV/TSV (`--simulation-ground-truth-manifest` / `--manifest`). Put an explicit `taxid` column in the manifest (`accession,spp,taxid`): it is used in preference to the species name, which can fail to resolve when a name is a synonym or has been renamed. Accessions match regardless of version suffix and of the RefSeq `NZ_` prefix (`NZ_CP060822.1` matches an index entry `CP060822.1`). A species name that is not a current scientific name is resolved through NCBI synonyms (with a warning naming the current name); a merged taxid is replaced by its current taxid, and a deleted taxid falls back to the species name. Any manifest accession or species that still cannot be resolved is never dropped silently: a preflight check at run start prints a warning (or stops the run with `--simulation-strict` / `fillet score-simulation --strict`), the scoring step prints how many read rows were excluded, and `{prefix}.simulation_unresolved_truth.tsv` lists each unresolved accession with its reason and its excluded read counts (the file is written header-only when everything resolved). Simulation summaries produced by earlier versions silently excluded the reads of unresolved taxa, so per-taxon and overall figures from those runs omit those taxa.
+**Simulation ground-truth manifest and unresolved taxa.** Simulation scoring needs each simulated read's true taxid. It is looked up from the read's source accession in the NT accession index (`--simulation-nt-index` / `--nt-index`) and, for accessions the index does not cover, in a ground-truth manifest CSV/TSV (`--simulation-ground-truth-manifest` / `--manifest`). Put an explicit `taxid` column in the manifest (`accession,spp,taxid`): it is used in preference to the species name, which can fail to resolve when a name is a synonym or has been renamed. Accessions match regardless of version suffix and of the RefSeq `NZ_` prefix (`NZ_CP060822.1` matches an index entry `CP060822.1`). A species name that is not a current scientific name is resolved through NCBI synonyms (with a warning naming the current name); a merged taxid is replaced by its current taxid, and a deleted taxid falls back to the species name. Any manifest accession or species that still cannot be resolved is never dropped silently: a preflight check at run start prints a warning (or stops the run with `--simulation-strict` / `fillet score-simulation --strict`), the scoring step prints how many read rows were excluded, and `{prefix}.simulation_unresolved_truth.tsv` lists each unresolved accession with its reason and its excluded read counts (the file is written header-only when everything resolved). Simulation summaries produced by earlier versions silently excluded the reads of unresolved taxa, so per-taxon and overall figures from those runs omit those taxa. The manifest is keyed by accession (not read name): an accession listed more than once with conflicting truth (different taxids) prints a warning naming each pair of lines (the later row is used) and, with `--simulation-strict`, stops the run at the preflight. `--simulation-strict` is fatal only up front, before any alignment or classification; at scoring time it never discards finished work: every sample's outputs and `.fillet` file are still written, the unresolved truth is listed in `simulation_unresolved_truth.tsv` and recorded in `pipeline_summary.json` and the `.fillet` provenance, and `fillet batch` / `fillet metagenome` exit non-zero once all samples have finished. (The standalone `fillet score-simulation --strict` still stops before writing, as it has no other work to protect.)
 
 **Simulation-truth colouring.** For a run scored against simulated ground truth (`--simulation` or `fillet score-simulation`), the colour-by entries "Simulation truth (pie per node)" and "Simulation truth (dominant outcome)" colour each node by the outcome of the simulated reads that were *called at that node* (direct calls only; clade totals still set the node size). Each read is graded against the taxon it was truly simulated from: a node where every called read is an exact species hit is the "exact species match" colour; a genus or family node shows the reads called exactly there as "correct ancestor" (when the node lies on the true lineage) or as a wrong call (when it does not). Duplicate reads dropped before classification (true negatives) and unclassified reads have no called node and never colour a node; they appear only in the Details panel and the simulation summary.
 
@@ -2512,7 +2627,7 @@ Right-clicking any node and selecting **Inspect reads** opens the read inspector
 
 The inspector is particularly useful for adjudicating borderline taxa — if all the reads for a suspicious taxon are 25 bp and show no damage, that is far less convincing than 60–80 bp reads with strong terminal damage.
 
-**The large alignment window ("Large view alignment").** The button in the inspector header opens a resizable, zoomable alignment window for the selected taxon (several can be open). Zoomed out it shows read depth, zoomed in it shows each read, and at 8 px per base it shows letters. Reading the letters needs each read's strand; files written by current versions store it, and for older files the window looks it up in the reference with `blastdbcmd`, for the reads on screen only, in the background. The NT BLAST database is located in this order: the choice remembered from **Reference database...** (QSettings key `alignment/blastdb`), the environment variable `FILLET_NT_BLASTDB`, the database recorded in the file (`pipeline_params`, `classify/blast_db_dir`); there is no built-in default, so if none of these is set the window says no reference database is configured (set `FILLET_NT_BLASTDB` or use **Reference database...**). The status bar says which database is used and whether lookups are running or failed. The gene track reads GenBank records cached under `~/.cache/fillet/annotations` (or `$FILLET_ANNOT_CACHE`); **Fetch annotations** downloads one record from NCBI efetch only after you confirm the dialog, which shows the address and a size estimate. The **View** and **Tracks** menus set the display mode (dots for matches, letters, letters only at differences), base colour scheme (standard, Clustal-like, colour-blind-safe, monochrome), mismatch highlight, read order (start, identity, posterior, strand, damage), row height, letter size, kb or bp ruler, background shading by identity, a crosshair column, and which tracks (overview, coverage, reference, consensus or sequence logo, genes) are shown; the choices are remembered and used by the PNG/SVG export. A horizontal scroll bar tracks the visible range; pointing at a read outlines it and shows its ID, identity and strand; clicking opens the read popup (wrapped, selectable text with copy buttons). On a large reference the window stays responsive: opening, reading the reference list, indexing, loading reads, strand lookups, letter decoding, reference-letter fetches and the gene track all run in the background (the bottom bar names the step and has a Cancel button), a paint draws at most 3,000 read boxes (an even subset with the note "showing N of M reads at this zoom; zoom in"), the picture stays in place with an "updating" line while the reads of a new view load, and windows already seen are kept so panning back is immediate.
+**The large alignment window ("Large view alignment").** The button in the inspector header opens a resizable, zoomable alignment window for the selected taxon (several can be open). Zoomed far out it shows read depth as orange bars, a little closer the reads of each row that touch are merged into solid orange blocks, zoomed in it shows each read as an orange box, and at 8 px per base it shows letters. The aligned part of a read is orange (lighter for the reverse strand, grey while the strand is unknown), distinct from the mismatch, damage and insertion colours. Reading the letters needs each read's strand; files written by current versions store it, and for older files the window looks it up in the reference with `blastdbcmd`, for the reads on screen only, in the background. The NT BLAST database is located in this order: the choice remembered from **Reference database...** (QSettings key `alignment/blastdb`), the environment variable `FILLET_NT_BLASTDB`, the database recorded in the file (`pipeline_params`, `classify/blast_db_dir`); there is no built-in default, so if none of these is set the window says no reference database is configured (set `FILLET_NT_BLASTDB` or use **Reference database...**). The status bar says which database is used and whether lookups are running or failed. The gene track reads GenBank records cached under `~/.cache/fillet/annotations` (or `$FILLET_ANNOT_CACHE`); **Fetch annotations** downloads one record from NCBI efetch only after you confirm the dialog, which shows the address and a size estimate. The **View** and **Tracks** menus set the display mode (dots for matches, letters, letters only at differences), base colour scheme (standard, Clustal-like, colour-blind-safe, monochrome), mismatch highlight, read order (start, identity, posterior, strand, damage), row height, letter size, kb or bp ruler, background shading by identity, a crosshair column, and which tracks (overview, coverage, reference, consensus or sequence logo, genes) are shown; the choices are remembered and used by the PNG/SVG export. A horizontal scroll bar tracks the visible range; pointing at a read outlines it and shows its ID, identity and strand; clicking opens the read popup (wrapped, selectable text with copy buttons). On a large reference the window stays responsive: opening, reading the reference list, indexing, loading reads, strand lookups, letter decoding, reference-letter fetches and the gene track all run in the background (the bottom bar names the step and has a Cancel button), a paint draws at most 3,000 read boxes (an even subset with the note "showing N of M reads at this zoom; zoom in"), the picture stays in place with an "updating" line while the reads of a new view load, and windows already seen are kept so panning back is immediate.
 
 ### 11.9 The Virtual Unclassified Branch
 
@@ -3638,7 +3753,7 @@ The following are documented behaviours that were reviewed and deliberately kept
 
 ---
 
-*This manual documents Fillet v1.1.1. The algorithmic descriptions in Sections 7–9 describe the core classification logic, which is stable across versions.*
+*This manual documents Fillet v1.1.2. The algorithmic descriptions in Sections 7–9 describe the core classification logic, which is stable across versions.*
 
 *For the latest changes, see `CHANGELOG.md` in the repository. For questions and bug reports, open an issue at the Fillet GitHub repository (https://github.com/tjmurchie/Fillet/issues) or use `Help → Report a Bug` in the GUI.*
 
@@ -3738,4 +3853,4 @@ Tier 1 also requires that the taxon's reads are not piled up on a single locus (
 
 ## Appendix C. Benchmark Scenarios
 
-The benchmark scenarios are twelve gargammel-simulated ancient metagenomes modelled on six regions: Yukon (seven libraries, including `Yukon_up_bac_euk_damage`, the most complex, with bacteria, eukaryotes and ancient damage), Patagonia, Ontario, Western Europe, New Zealand and East Africa. Nine of them (Yukon, Patagonia, Ontario and Western Europe) were used for calibration; two (New Zealand and East Africa) were held out and never used for tuning. Every simulated read has known source taxa, so calls can be scored exactly. Tables in this manual that name a region refer to these libraries.
+The benchmark scenarios are fourteen gargammel-simulated ancient metagenomes modelled on eight regions: Yukon (seven libraries, including `Yukon_up_bac_euk_damage`, the most complex, with bacteria, eukaryotes and ancient damage), Patagonia, Ontario, Western Europe, New Zealand, East Africa, Marine and Australia. Nine of them (Yukon, Patagonia, Ontario and Western Europe) were used for calibration; four (New Zealand, East Africa, Marine and Australia) were held out and never used for tuning the classifier defaults, and `Yukon_up_bac_euk_damage` was in the development set but not the calibration set. The tables in Appendix A were produced before Marine and Australia were added and cover up to twelve libraries; the fourteen-library results are in `docs/BENCHMARK.md`. Every simulated read has known source taxa, so calls can be scored exactly. Tables in this manual that name a region refer to these libraries.

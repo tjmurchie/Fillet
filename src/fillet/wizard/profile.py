@@ -210,6 +210,30 @@ def _apply_known(
     return True
 
 
+SIMULATION_TABLE = "simulation"
+#: sub-table of ``[simulation]`` that holds the grading options of a BLIND run. They are kept out of the normal option tables so
+#: that an older Fillet (which does not know about blind runs and emits every option it finds there) cannot grade the run itself.
+BLIND_OPTIONS_KEY = "blind_options"
+
+
+def _grading_ids() -> Tuple[str, ...]:
+    from .simgrade import GRADING_OPTIONS            # local: simgrade imports emit, which imports this module
+    return GRADING_OPTIONS
+
+
+def _grading_of(state: WizardState) -> str:
+    from .simgrade import grading_of
+    return grading_of(state.simulation)
+
+
+def _check_grading_value(state: WizardState) -> None:
+    value = state.simulation.get("grading")
+    if value is not None and str(value).strip().lower() not in ("now", "blind"):
+        state.messages.append(ImportMessage(
+            "warning", "bad_value", "[simulation] grading = %r is not `now` or `blind`; it is treated as `now` (the run grades itself)"
+            % (value,), "grading"))
+
+
 def state_from_raw(raw: Mapping[str, Any], cat: Optional[Catalogue] = None) -> WizardState:
     """Build a WizardState from an already migrated profile mapping."""
     cat = cat or load_catalogue()
@@ -235,6 +259,14 @@ def state_from_raw(raw: Mapping[str, Any], cat: Optional[Catalogue] = None) -> W
     state.launch = launch                       # must be set first: pins keep equal-to-default values
     state.provenance = copy.deepcopy(dict(raw.get("provenance", {})))
     state.wizard_ui = copy.deepcopy(dict(raw.get("wizard", {})))
+    sim_table = raw.get("simulation")
+    blind_values: Dict[str, Any] = {}
+    if isinstance(sim_table, dict):
+        state.simulation = copy.deepcopy(sim_table)         # the record of a simulated community (see fillet.wizard.simtable)
+        held = state.simulation.pop(BLIND_OPTIONS_KEY, None)  # a blind run keeps its grading options only here (see to_profile_dict)
+        if isinstance(held, dict):
+            blind_values = dict(held)
+        _check_grading_value(state)
     tally = {"dropped": 0}
     unknown: List[Tuple[str, str]] = []
     for table in TABLE_ORDER:
@@ -251,6 +283,16 @@ def state_from_raw(raw: Mapping[str, Any], cat: Optional[Catalogue] = None) -> W
             unknown.append((table, key))
     if launch_yes is not None:
         _apply_known(state, cat, "launch", "yes", launch_yes, ["launch", "yes"], tally)
+    for key, value in blind_values.items():                 # re-hydrate the grading options of a blind run
+        if key in _grading_ids():
+            _apply_known(state, cat, "inputs", key, value, [SIMULATION_TABLE, BLIND_OPTIONS_KEY, key], tally)
+    if _grading_of(state) == "blind":                       # a file from before this rule: drop the plain copies on the next save
+        for table in TABLE_ORDER:
+            values = raw.get(table)
+            if isinstance(values, dict):
+                for key in values:
+                    if key in _grading_ids():
+                        state.relocated.append([table, key])
     _load_config_tables(state, cat, raw.get("config", {}), tally)
     for table, key in unknown:
         pool = [_key_for(r) for r in cat.records if r.scope in ("run", "prepare", "site")]
@@ -340,6 +382,12 @@ def to_profile_dict(state: WizardState) -> Dict[str, Any]:
         default = defaults.get(rec.id)
         if default is not None and default.source not in ("auto", "runtime") and default.value is not None:
             values[rec.id] = default.value
+    blind_values: Dict[str, Any] = {}
+    if values.get("simulation") and _grading_of(state) == "blind":
+        for gid in _grading_ids():                       # a blind run: the grading options live ONLY under [simulation]
+            if gid in values:
+                value = values.pop(gid)
+                blind_values[gid] = list(value) if isinstance(value, tuple) else value
     tables: Dict[str, Dict[str, Any]] = {t: {} for t in TABLE_ORDER + ("launch",)}
     order = {r.id: i for i, r in enumerate(cat.records)}
     for rid in sorted(values, key=lambda k: (order.get(k, 10 ** 9), k)):
@@ -354,6 +402,10 @@ def to_profile_dict(state: WizardState) -> Dict[str, Any]:
     for table in TABLE_ORDER:
         if tables[table]:
             out[table] = tables[table]
+    if state.simulation or blind_values:
+        out["simulation"] = copy.deepcopy(state.simulation)
+        if blind_values:
+            out["simulation"][BLIND_OPTIONS_KEY] = blind_values
     cfg = state.changed_config()
     if cfg:
         out["config"] = _nest_config(cfg)

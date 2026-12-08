@@ -175,11 +175,12 @@ def test_full_screen_toggle_restores_geometry():
     w.resize(1000, 700)
     w.show()
     QApplication.processEvents()
-    assert not w.isFullScreen()
+    # 1.1.2: F11 / the button fill ONE monitor (no Qt.WindowFullScreen: it would span both monitors of a remote display)
+    assert not w.isFullScreen() and not w._filled
     assert w.toggle_full_screen() is True
-    assert w.isFullScreen()
+    assert w._filled and not w.isFullScreen()
     assert w.toggle_full_screen() is False
-    assert not w.isFullScreen()
+    assert not w._filled and not w.isFullScreen()
     assert any(sc.key().toString() == "F11" for sc in w._shortcuts)
     w.close_forced()
 

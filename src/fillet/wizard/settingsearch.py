@@ -173,6 +173,15 @@ def _snippet(rec: Record) -> str:
     return text if len(text) <= 110 else text[:107].rstrip() + "..."
 
 
+# Options whose catalogue page (which also fixes the order of the emitted command line, so it is left alone) is no
+# longer where the wizard shows them: the simulation mark, the truth manifest and the description file are on the Samples
+# page; the grading settings (NT index, minimum resolution fraction, strict) are on the Simulation page.
+SEARCH_PAGE_OVERRIDES = {
+    "simulation": "samples", "simulation-ground-truth-manifest": "samples", "simulation-metadata": "samples",
+    "simulation-nt-index": "simulation", "simulation-min-resolution-fraction": "simulation", "simulation-strict": "simulation",
+}
+
+
 def search(query: str, workflow: str = "batch", *, pages: Optional[Iterable[str]] = None, limit: int = DEFAULT_LIMIT,
            catalogue: Optional[Catalogue] = None) -> List[Hit]:
     """Ranked hits for *query* among the settings of *workflow*.
@@ -192,14 +201,15 @@ def search(query: str, workflow: str = "batch", *, pages: Optional[Iterable[str]
         rec = entry.rec
         if not rec.applies_to(workflow) or rec.id in unwired:
             continue
-        if allowed is not None and rec.page not in allowed:
+        page = SEARCH_PAGE_OVERRIDES.get(rec.id, rec.page)
+        if allowed is not None and page not in allowed:
             continue
         score, where = score_entry(entry, qwords)
         if score <= 0:
             continue
         flag = (rec.cli or {}).get("flags", [""])[0] if rec.cli else ""
-        hit = Hit(id=rec.id, label=rec.label or rec.id, page=rec.page, group=entry.group, flag=flag or "",
+        hit = Hit(id=rec.id, label=rec.label or rec.id, page=page, group=entry.group, flag=flag or "",
                   level=rec.level, score=score, why=where, snippet=_snippet(rec))
-        scored.append((-score, order.get(rec.page, 99), len(hit.label), hit.label.lower(), hit))
+        scored.append((-score, order.get(page, 99), len(hit.label), hit.label.lower(), hit))
     scored.sort(key=lambda t: t[:4])
     return [t[4] for t in scored[:limit]]

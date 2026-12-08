@@ -22,6 +22,7 @@ from fillet.wizard import fossiltable as ft
 from fillet.wizard.emit import Sheet, SheetError, read_sheet
 
 from .style import GLYPH_ERROR, GLYPH_OK, GLYPH_WARNING, SPACE_M, SPACE_S, auto_fit_columns, repolish
+from .widgets import saved_notice
 from .widgets.help_header import ROLE_CUE, ROLE_HELP
 from .widgets.path_field import PathField
 from .widgets.sample_table import R_TOOLTIP, ROLE_CHOICES, ROLE_COLUMN_KIND, SheetModel, make_table_view
@@ -872,7 +873,7 @@ class FossilPage(WizardPageBase):
             self._loading = False
         self._set_option(target)
         self._update_status()
-        self.status.setText("%s saved to %s" % (GLYPH_OK, target))
+        saved_notice.mark_saved(self.status, "%s saved to %s" % (GLYPH_OK, target), target)
         return True
 
     def flush(self) -> bool:

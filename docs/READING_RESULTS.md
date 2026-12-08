@@ -47,8 +47,7 @@ never gives T1.
 - The T1 guard (on by default) caps a species-level T1 at T2 ("capped at T2: ...") when the regional table has only genus-level
   evidence for it, or when a much more abundant same-family sister (20 times the reads) has clearly longer fragments (7 nt or more),
   the signature of a rare relative standing in for an abundant one. It changes the tier only, never the reads. It was chosen after the
-  fact on the simulated benchmark; the benchmark numbers above are without it. Turn it off with `c6_t1_guard = false` or on the
-  wizard's Advanced page.
+  fact on the simulated benchmark. Turn it off with `--no-t1-guard`, `c6_t1_guard = false` or on the wizard's Advanced page.
 
 Files made by older versions keep the scheme they were made with (`c5` or `legacy`); the GUI quotes each file's own scheme.
 Benchmark precision tables and the older schemes are in the manual (section 9.3 and its appendices).
@@ -64,7 +63,7 @@ families, placed clockwise from the upper right (tier, review, context, caveat):
 | Family | Badge | Meaning |
 |---|---|---|
 | 1 Evidence tier | symbols in section 2 | The taxon's tier |
-| 2 Your review | green check, grey `?`, red cross, violet C | Your own right-click mark (reviewed, uncertain, rejected, contaminant). A viewer note only; it does not change the tier |
+| 2 Your review | green check, grey `?`, red cross, violet C | Your own right-click mark (reviewed, uncertain, rejected, contaminant). A viewer note only, except that a contaminant mark shows the taxon as T6 (your mark) in the viewer and its exports; the computed tier stays in the file and comes back when you remove the mark |
 | 3 Ecological context | teal disc with grid lines | On the regional species list |
 | 3 Ecological context | teal disc with a bone | A fossil or palaeo record supports the taxon |
 | 3 Ecological context | hollow orange ring with `!` | Flagged by an implausibility gate or an organelle gap (see the Plausibility Audit tab) |

@@ -10,7 +10,7 @@
 
 [![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL--3.0-blue.svg)](LICENSE)
 [![Python ≥3.10](https://img.shields.io/badge/python-%E2%89%A53.10-blue)](https://www.python.org)
-[![Version](https://img.shields.io/badge/version-1.1.1-orange)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-1.1.2-orange)](CHANGELOG.md)
 
 Fillet is part of the [TackleBox](https://github.com/tjmurchie/TackleBox) suite of targeted
 ancient DNA research tools developed at the [Hakai Institute](https://www.hakai.org/).
@@ -28,33 +28,55 @@ possible "DNA fish". TackleBox is the toolset for that targeted approach, and Fi
 slices up the catch, with built-in confidence thresholds that tell you how much you can trust each call. A full GUI lets you
 explore, export, share and reproduce the results.
 
-**Benchmark results (most complex scenario: simulated Yukon bacteria + eukaryotes + ancient damage):**
+## How well does it work?
 
-| Classifier | TAS | TAS-FN | Recall | Divergence |
-|---|---|---|---|---|
-| **Fillet** | **0.896** | **0.721** | **0.907** | **0.012** |
-| MEGAN | 0.697 | 0.119 | 0.782 | 0.085 |
-| aMeta-MALT | 0.491 | 0.328 | 0.663 | 0.172 |
-| HoLi | −0.140† | −0.352† | 0.361 | 0.500 |
-| MALT | −0.275 | −0.234 | 0.268 | 0.543 |
-| Kraken2 | −0.286 | −0.282 | 0.257 | 0.543 |
+<!-- bioRxiv link: add when posted -->
+> **The benchmark is described in the Fillet preprint (bioRxiv, 2026).** The numbers below are the ones in the preprint. If a
+> number here ever differs from the preprint, the preprint is right. The full write-up, with tables and every figure, is in
+> [docs/BENCHMARK.md](docs/BENCHMARK.md).
 
-- **Recall**: how much of each read's true lineage was recovered (0 = no shared ancestry with the true taxon; 1 = exact
-  species match). Higher is better.
-- **Divergence**: how far a call reaches into the *wrong* branch beyond any real shared ancestry (0 = a correct call or a
-  conservative ancestor-level call; 1 = a confident, fully wrong-branch call). Lower is better.
-- **TAS** (Taxonomic Accuracy Score) = Recall − Divergence, between −1 and +1, over each classifier's own classified reads.
-  **TAS-FN** is the same measure over *all* simulated reads, so reads a classifier never calls also count against it.
-  Higher is better for both.
 
-† HoLi over-classifies by 2.5× (see the figure below), so its TAS is negative here even though it scores well on easier scenarios.
+Fillet was tested on fourteen simulated ancient metagenomes in which the true source of every read is known (made with
+gargammel, with realistic fragment lengths and deamination damage).
 
-![Fate of all simulated reads, up+bac+euk+damage scenario](docs/assets/simulated_read_fate_phase14.png)
+- **Most reads get a name, and almost none are on the wrong branch.** Over the fourteen libraries, Fillet classified 85.8% of
+  unique reads, 67.6% of them to genus or better, and only 0.19% of its calls sat on a wrong branch of the tree.
+- **More of the true lineage is recovered than by the alignment workflows tested.** On the same four libraries, Fillet
+  scored a taxonomic accuracy score over all reads (TAS-FN, 0 to 1, higher is better) of 0.825, against 0.707 for megablast
+  plus MEGAN and 0.094 for BLASTn plus MEGAN, with a wrong-branch rate of 0.025% against 0.270% for megablast. On six Yukon
+  libraries it scored 0.850, against 0.634 for aMeta with KrakenUniq, 0.483 for aMeta with MALT and 0.161 or lower for
+  MALT, Eager+Kraken2 and an archived BLASTn run.
+- **Sharing one database build keeps the cost down.** In a seven-library Yukon batch Fillet needed about 72 CPU-hours per
+  library, against 100 to 1,603 CPU-hours per dataset for BLASTn. A single library that builds its own reference database costs more than
+  megablast, so the saving comes from sharing the build.
+- **Top-tier calls held up.** Of 1,242 taxon calls, seven were false positives, all sister-genus calls within the correct
+  family. In version 1.1.0 none of the 459 taxa in the top evidence tier (T1) is one of them, though the rule that
+  achieves this was fitted after the fact on the same libraries.
 
-_Benchmark note: results from gargammel-simulated aDNA datasets, with simulation design and ground-truth taxa derived from
-scenarios used in Murchie et al. (2026; Nature Communications, 17, 4868). These are Fillet-specific benchmarks conducted
-independently of that study. All six rows (table and figure) are scored the same way (the Taxonomic Accuracy Score). Fillet's
-row is a final-gated rerun of the current code._
+![Dot plot comparing Fillet with megablast plus MEGAN, BLASTn plus MEGAN and archived pipelines on three measures: accuracy over all reads (TAS-FN), wrong-branch calls as a percentage of classified reads, and percentage of reads classified to genus or better. Fillet sits furthest toward the ideal on the first and third measures and among the lowest on the second.](docs/assets/benchmark/benchmark_comparators.png)
+
+_Fillet compared with the other methods on the same simulated reads. Filled symbols are all reads, open symbols are
+non-bacterial reads only. Blocks show the like-for-like set (Patagonia plus three Yukon libraries, 4.55 million read pairs),
+the six pooled Yukon libraries (6.9 million read pairs) and Fillet over all fourteen libraries (15.4 million read pairs). The
+archived pipelines were run for the Yukon libraries only._
+
+![Four panels of per-read accuracy by method: lineage recall against lineage divergence, share of unique reads classified, mean recall, and wrong taxa among taxa with at least a minimum number of reads. Fillet classifies the largest share of reads; panel d compares the number of wrong taxa at several minimum-read floors.](docs/assets/benchmark/benchmark_accuracy.png)
+
+_Accuracy per unique input read. Fillet is pooled over all fourteen simulated libraries; every other method is shown only
+for the libraries on which it was run (four to six). Reads a method leaves unclassified count as zero recall, so a method
+cannot look good by discarding hard reads._
+
+**Limits of these results.** All numbers come from simulated ancient metagenomes, not real samples, so real data may be
+harder. Nine of the fourteen libraries were
+used to calibrate the defaults and the evidence-tier thresholds; the head-to-head comparisons use mostly those
+calibration libraries, and no comparison on the out-of-sample libraries has been run yet. The comparators were run on
+subsets (megablast and BLASTn on four to five libraries, the archived pipelines on six Yukon libraries only), each at one
+setting, and the archived pipelines used their own, older or smaller (organelle-only) databases. On the Yukon libraries BLASTn is about as precise as Fillet, but on the four like-for-like libraries its wrong-branch rate (0.310%) is about twelve times Fillet's, and it recovers about a tenth
+as much of the true lineage. The T1 guard in version 1.1.0 was fitted after the benchmark, on the same libraries. A blinded
+390-species community has not been run yet. Cost is covered in [docs/BENCHMARK.md](docs/BENCHMARK.md#cost): Fillet is not
+claimed to be cheaper than megablast or faster than k-mer classifiers.
+
+[Read the full benchmark write-up.](docs/BENCHMARK.md)
 
 ---
 
@@ -98,7 +120,12 @@ that runs the GUI.
 The one table of sizes, RAM and times (about 2.5 to 3 TB of free disk and a 46 to 57 h first run, mostly the one-off database
 build) is the [Resources table](docs/INSTALLATION.md#resources).
 
-## Install
+## Quick start: use the launch wizard
+
+The launch wizard is the recommended way to set up a run. It asks for your samples, databases and the few settings that matter,
+checks everything, saves a run profile and shows you the exact command before anything starts.
+
+**1. Install** (Python 3.10 or newer; details in [docs/INSTALLATION.md](docs/INSTALLATION.md)):
 
 ```bash
 git clone https://github.com/tjmurchie/Fillet.git
@@ -106,20 +133,59 @@ cd Fillet
 conda config --set channel_priority strict   # one time; environment.yml uses only conda-forge + bioconda
 conda env create -f environment.yml      # LAST, BLAST+, fastp, KrakenUniq, Jellyfish, samtools
 conda activate fillet
-pip install -e ".[gui]"                  # Qt GUI + core (use pip install -e . for the pipeline only)
-fillet --version                         # Fillet 1.1.1
+pip install -e ".[gui]"                  # core + Qt GUI and wizard (use pip install -e . for the pipeline only)
+fillet --version                         # Fillet 1.1.2
 ```
 
 Requires Python 3.10 or newer (the environment installs 3.11) and a conda-style installer such as
 [Miniforge](https://github.com/conda-forge/miniforge) or micromamba. Do not use Anaconda's `defaults` channel. Full details,
 the list of programs and which are optional, and the GUI fix for RHEL/Rocky 9 are in [docs/INSTALLATION.md](docs/INSTALLATION.md).
 
+**2. Open the wizard.**
+
+```bash
+fillet wizard                            # a window; add --text for a terminal version that needs no GUI packages
+```
+
+The steps are listed on the left. You choose what to do (a batch, one sample, reclassify alignments, set up databases or set
+up a site), pick your databases (or let the wizard download and build them), load your sample sheet, say how ecological
+plausibility is checked, and confirm the few key decisions, each with a recommended answer. The **Review** page lists every
+check and every setting that differs from the defaults. **Save and launch** writes a run profile (`<name>.fillet_run.toml`), a
+launch script and a README, and shows the exact `fillet` command. Errors block saving. Warnings you can acknowledge.
+
+**3. Run it.** Start the run from the wizard (in a `screen` session, which survives logout, is the recommended choice), or later
+from a terminal:
+
+```bash
+fillet run --profile my_run.fillet_run.toml --check     # validate the profile without a window
+fillet run --profile my_run.fillet_run.toml             # run it
+fillet wizard --monitor                                 # follow a run that is going
+```
+
+**4. Open the result** in the viewer (a batch writes `Libraries/Batched-Compare/batch.fltcomp`; one sample writes
+`Libraries/<sample>.fillet`):
+
+```bash
+fillet gui results/Libraries/Batched-Compare/batch.fltcomp
+```
+
+The step-by-step tutorial, with what to choose on each wizard page and why, is
+[docs/GETTING_STARTED.md](docs/GETTING_STARTED.md). The wizard's own guide is [docs/WIZARD.md](docs/WIZARD.md).
+
+**New in 1.1.2:** the launch wizard has a Simulation step, with ready-made templates, for recording a simulated dataset (taxa,
+reference accessions, how it was simulated) and grading it, `--simulation-strict` now also applies when each library is
+scored, and the wizard says plainly that its "grade later" option is not a blind benchmark. The Top Taxa table has per-column
+width sliders, the Alignment window draws reads in orange with solid blocks when zoomed out and taller reads, the wizard
+"Fill this monitor (F11)" button makes it fill just one monitor, and the README and benchmark documentation are refreshed with the preprint's numbers.
+Classification output is unchanged. See
+[CHANGELOG.md](CHANGELOG.md).
+
 **New in 1.1.1:** the viewer cache is now built by default at export (`[export] gui_cache`, display only; classification is
 unchanged), the viewer offers to build it for older files, bottom panels follow a node-click loading policy, the Coverage tab
 is redesigned, and an opt-in RefKing locus fix is available (`--refking-locus-fix`, off by default). See
 [CHANGELOG.md](CHANGELOG.md).
 
-## Your first ten minutes
+## Your first ten minutes (no databases needed)
 
 Before you download any database, run Fillet on the toy data in [`examples/synthetic/`](examples/synthetic/README.md). It takes
 seconds, needs no databases and shows what a result looks like. It is a toy, so the numbers mean nothing biologically.
@@ -132,15 +198,10 @@ fillet gui demo_out/fillet.fillet
 The tree shows evidence-tier symbols on the node rims; click one for its spider chart. Then read
 [docs/READING_RESULTS.md](docs/READING_RESULTS.md).
 
-## Quick start on real data
+## The same run from the command line
 
-Prefer a guided setup. `fillet wizard` (or `fillet wizard --text` in a terminal) explains the databases Fillet needs, helps you
-set them up, loads your sample sheet, asks the few decisions that change results most (reference set, damage handling and,
-for a batch, one shared database), each with a recommended answer, checks everything (`fillet run --check` runs the same
-checks without a window), saves a run profile and a launch script, and can start the run so it survives logout. Follow a run
-later with `fillet wizard --monitor`. See [docs/WIZARD.md](docs/WIZARD.md).
-
-Or on the command line, for one sample:
+The wizard builds one of these commands for you and shows it on the Review and Save and launch pages. If you prefer to type
+it yourself, this is the shape. For one sample:
 
 ```bash
 fillet metagenome \
@@ -167,7 +228,8 @@ fillet batch \
     --names       /path/to/names.dmp \
     --kraken-db   /path/to/kraken_db/ \
     --blast-db-dir /path/to/ncbi_nt/ \
-    --threads     16
+    --threads     16 \
+    --yes
 
 fillet batch-status --outdir results/
 fillet gui results/Libraries/Batched-Compare/batch.fltcomp
@@ -189,7 +251,8 @@ in [docs/GETTING_STARTED.md](docs/GETTING_STARTED.md), section 2.
 4. Each taxon carries an evidence tier, T1 (strongly supported) to T6 (flagged), drawn as a symbol. T1 is strong support, not
    a guarantee. A default-on "T1 guard" caps a T1 species at T2 when only genus-level regional evidence exists or a much more
    abundant same-family sister has longer fragments (reason shown as "capped at T2"; tiers only, never the reads; switch it off
-   with `c6_t1_guard = false` or the wizard's Advanced page).
+   with `--no-t1-guard`, `c6_t1_guard = false` or the wizard's Advanced page). A taxon you mark as a contaminant in the viewer
+   shows as T6 (your mark; the computed tier is kept).
 5. The badges around each node's rim have four families: evidence tier, your review mark, ecological context and read caveats.
 6. [docs/READING_RESULTS.md](docs/READING_RESULTS.md) is the one place that explains the symbols, badges and spider chart;
    [docs/OUTPUT_STRUCTURE.md](docs/OUTPUT_STRUCTURE.md) explains every output file.
@@ -282,7 +345,7 @@ Every option, with its default and the reason for it, is in [docs/OPTIONS_REFERE
 | Read this | For |
 |---|---|
 | [docs/INSTALLATION.md](docs/INSTALLATION.md) | Install paths, external tools, GUI on servers, the Resources table |
-| [docs/GETTING_STARTED.md](docs/GETTING_STARTED.md) | Databases, a single sample, a batch, monitoring, the GUI, plots |
+| [docs/GETTING_STARTED.md](docs/GETTING_STARTED.md) | The wizard tutorial first, then the same run on the command line: databases, a sample, a batch, monitoring, the GUI, plots |
 | [docs/WIZARD.md](docs/WIZARD.md) | The launch wizard page by page, run profiles, monitoring |
 | [docs/READING_RESULTS.md](docs/READING_RESULTS.md) | Tier symbols, badges, the spider chart, what T1 does and does not mean |
 | [docs/OUTPUT_STRUCTURE.md](docs/OUTPUT_STRUCTURE.md) | What is in the output folder |
@@ -293,9 +356,10 @@ Every option, with its default and the reason for it, is in [docs/OPTIONS_REFERE
 
 ## Citation
 
-If you use Fillet, please cite the software while the paper is in preparation:
+If you use Fillet, please cite the Fillet preprint (bioRxiv, 2026) and the software version you ran:
+<!-- bioRxiv link: add when posted -->
 
-> Murchie TJ et al. Fillet v1.1.1. https://github.com/tjmurchie/Fillet
+> Murchie TJ et al. Fillet v1.1.2. https://github.com/tjmurchie/Fillet
 
 ## License
 

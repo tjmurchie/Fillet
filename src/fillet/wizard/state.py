@@ -113,6 +113,9 @@ class WizardState:
     compute: Dict[str, Any] = field(default_factory=dict)
     # The [site] table of a site-preparation profile (name, mode, lat, lon, ...; see fillet.wizard.sitegeo).
     site: Dict[str, Any] = field(default_factory=dict)
+    # The [simulation] table: the record of a simulated community (the files written and one sub-table per taxon; see
+    # fillet.wizard.simtable). Not a catalogue option; older Fillet versions keep it as an unknown table.
+    simulation: Dict[str, Any] = field(default_factory=dict)
     # Option values keyed by catalogue id; only values that differ from the effective default
     # (plus pinned ids). Threads are stored as intent ("auto" is never stored).
     options: Dict[str, Any] = field(default_factory=dict)
@@ -129,6 +132,9 @@ class WizardState:
     messages: List[ImportMessage] = field(default_factory=list)
     read_only: bool = False
     relocated: List[List[str]] = field(default_factory=list)
+    # Not persisted: True while the Simulation step has the NCBI taxonomy loaded and checks the taxon names of the truth table (the
+    # Validation panel says "not checked yet" otherwise).
+    sim_taxa_checked: bool = field(default=False, repr=False, compare=False)
 
     # ---------------------------------------------------------------- catalogue / defaults
 

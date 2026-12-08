@@ -198,6 +198,8 @@ register(Explainer(
         "- T: the {{#tier.legend|evidence tier badge}}. The sub-rows under a species show assembly readiness A to D instead, which is a "
         "different scale: see {{#assembly.readiness|Assembly readiness}}.",
         "- Search filters by name. This tab does not use the evidence-tier filter.",
+        "- Columns button: shows one slider per column (Name, Rank, Reads, T) to set its width in the narrow dock, and Reset to go back to "
+        "automatic widths. Dragging a header edge still works. The widths are remembered between sessions.",
     ),
     related=("tier.legend", "assembly.readiness", "details.reads"),
     source=(f"{_TOP}:33-74", f"{_TOP}:76-86", f"{_TOP}:338-365", f"{_TOP}:423-447"),
@@ -312,8 +314,12 @@ register(Explainer(
         "large alignment window. You can keep several windows open at once.",
         "- Pick the reference sequence in the top box, and choose whether to show only reads assigned to this taxon or every hit on that "
         "reference. Zoom with the mouse wheel or the + and - buttons, drag to move, and use Fit to see the whole reference.",
-        "- The view changes with zoom. Zoomed out you see read depth as bars. Zoomed in you see each read as a box, with mismatches and "
-        "insertions or deletions marked. Zoomed in further, you see letters: dots where the read matches, coloured letters where it differs.",
+        "- The view changes with zoom. Zoomed far out you see read depth as orange bars. Zoomed out a little, reads that touch in a row "
+        "are merged into solid orange blocks, so dense stretches stand out and gaps stay visible. Zoomed in you see each read as its own "
+        "box, with mismatches and insertions or deletions marked. Zoomed in further, you see letters: dots where the read matches, coloured letters where it differs.",
+        "- The part of a read that lines up with the reference is orange (the reverse strand a lighter orange; grey while the strand is "
+        "unknown). The grey bar beside a read is the soft-clipped part that did not align. Mismatch colours (red, purple, green, black or "
+        "white) never use orange, so a difference stays visible on an orange read.",
         "- Colour the reads by strand, identity, posterior or damage. With Damage colours on, a C to T difference near the 5' end of a read and "
         "a G to A difference near the 3' end get their own colours, because that is where ancient damage shows up.",
         "- Click a read for its details: length, strand, where it lines up, identity, score, posterior, the taxon it was assigned to and "

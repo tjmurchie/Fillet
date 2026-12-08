@@ -84,7 +84,7 @@ def make_window():
 def test_site_page_is_in_the_page_list_after_prepare_dbs():
     keys = [spec[1] for spec in PAGE_SPECS]
     assert keys.index("site") == keys.index("prepare_dbs") + 1
-    assert sorted(PAGE_ORDER) == list(range(15)) and KEY_TO_ID["site"] == 6
+    assert sorted(PAGE_ORDER) == list(range(16)) and KEY_TO_ID["site"] == 6
     assert dict((spec[1], spec[5]) for spec in PAGE_SPECS)["site"] == ("prepare-site",)
 
 

@@ -1,6 +1,6 @@
 # Fillet Installation Guide
 
-**Package**: `fillet` v1.1.1 (see `pyproject.toml`)  
+**Package**: `fillet` v1.1.2 (see `pyproject.toml`)  
 **Python**: 3.10+ (3.11 recommended)  
 **Platforms**: 64-bit Linux, macOS (Linux strongly recommended for full tool support)
 
@@ -27,6 +27,7 @@ other pages link here. Times were measured once on a 128-core Linux server with 
 | KrakenUniq screening database | about 680 to 740 GB when finished; 0.4 to 1.5 TB while building, depending on the build tier | about 20 to 23 h with about 100 threads | about the size of the finished database for the `hpc` tier (about 0.7 TB); the `workstation` and `server` tiers need less | One time; `fillet build-kraken-db` |
 | Alignment (LAST) database | about 450 to 560 GB for a regional batch | about 40 to 48 h to build | peak about 0.5 TiB with a 467 GB database; smaller databases need proportionally less | Built once per batch by `fillet batch` and shared by every library in it |
 | One library, after the databases exist | outputs only | roughly 4 to 10 h | as above | Alignment is fastest when the database stays in memory |
+| Cost per library when libraries share one build | outputs only | about 10.6 h wall time per library for a seven-library Yukon batch | peak about 0.5 TiB | About 72 CPU-hours per library in that batch; a single-library batch carries the whole build, about 440 to 490 CPU-hours. See [BENCHMARK.md](BENCHMARK.md#cost) |
 | Whole first run | about 2.5 to 3 TB free disk plus outputs | 46 to 57 h wall time, including the 40 to 48 h one-off alignment database build, which is shared by all libraries in the batch | | |
 
 Minimums and typical hosts:
@@ -104,7 +105,7 @@ conda activate fillet          # micromamba: micromamba activate fillet
 # 4. Install Fillet with the GUI (use  pip install -e .  for the command-line pipeline only)
 pip install -e ".[gui]"
 
-# 5. Verify (should print: Fillet 1.1.1)
+# 5. Verify (should print: Fillet 1.1.2)
 fillet --version
 ```
 
@@ -375,8 +376,8 @@ Infrastructure Sweden (NBIS) Figshare repository:
 https://figshare.scilifelab.se/articles/dataset/KrakenUniq_NT_database/
 ```
 
-Download and extract to a directory, then pass `--krakenuniq-db /data/krakenuniq-nt/` to
-`fillet metagenome`. This database is correspondingly much larger (~2.6 TB) than Option A's
+Download and extract to a directory, then pass `--kraken-db /data/krakenuniq-nt/` to
+`fillet metagenome` or `fillet batch`. This database is correspondingly much larger (~2.6 TB) than Option A's
 filtered default.
 
 ---
@@ -386,7 +387,7 @@ filtered default.
 After setup, confirm each tool is accessible:
 
 ```bash
-fillet --version          # Fillet 1.1.1
+fillet --version          # Fillet 1.1.2
 fillet versions           # Fillet, Python, every program and Python package, with paths ("not found" for optional ones)
 fastp --version
 lastdb --version          # 1650
@@ -406,6 +407,19 @@ If any tool prints "command not found", ensure the conda environment is activate
 conda activate fillet
 which fastp  # should point into your conda env
 ```
+
+### Check your setup
+
+Two checks look at the whole setup for you, so you do not have to run each tool by hand:
+
+- **In the launch wizard**, the Welcome page lists every tool Fillet needs under "Detected on this computer" (found or not
+  found, and what to do if it is missing). **Check tools again** looks again and **Show versions** asks each tool for its
+  version. A missing tool does not stop you preparing a run on one computer and running it on another. The Review page
+  repeats the checks for the run you are setting up.
+- **On the command line**, `fillet run --profile my_run.fillet_run.toml --check` runs the same checks on a saved wizard
+  profile without opening a window. It exits with 0 when there are no errors and 1 when there are. Add `--tiers
+  cheap,medium,heavy` to choose which checks run (the heavy checks call `blastdbcmd` and probe tool versions). To see the
+  versions of everything Fillet uses, run `fillet versions`.
 
 ---
 
@@ -504,8 +518,8 @@ Key flags:
 | `--nodes` / `--names` | NCBI `nodes.dmp` / `names.dmp` paths (alternative: `--taxonomy-tsv` for a single curated TSV) |
 | `--em-iterations` | EM refinement iterations (default: 1; 0 = disable/streaming mode, use for files >1 GB) |
 | `--min-length` | Minimum read length after trimming (default: 24 bp; 35 bp is a stricter example value, not the default) |
-| `--contaminants-file` | TSV of known contaminant taxids to flag |
-| `--depth-file` | CSV mapping sample IDs to sequencing depth for RPM normalization |
+| `--contaminants-file` | (`fillet classify`) TSV of known contaminant taxids to flag |
+| `--depth-file` | (`fillet classify`) CSV mapping sample IDs to sequencing depth for RPM normalization |
 
 For batch processing of multiple samples, see `fillet batch --help` and the
 [GETTING_STARTED.md](GETTING_STARTED.md) guide.

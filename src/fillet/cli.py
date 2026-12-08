@@ -382,7 +382,8 @@ def add_simulation_args(p: argparse.ArgumentParser) -> None:
         help="Grade this run's own calls against ART/gargammel simulation ground truth "
              "(auto-recovered from read IDs -- no manual per-species read-count file "
              "needed) and write {prefix}.simulation_reads.tsv/.simulation_summary.tsv "
-             "alongside the usual outputs. Requires --simulation-nt-index. See "
+             "alongside the usual outputs. Requires --simulation-nt-index and/or "
+             "--simulation-ground-truth-manifest. See "
              "'fillet score-simulation' to run this later against an existing run instead.",
     )
     p.add_argument(
@@ -416,11 +417,15 @@ def add_simulation_args(p: argparse.ArgumentParser) -> None:
     )
     p.add_argument(
         "--simulation-strict", dest="sim_strict", action="store_true", default=False,
-        help="Fail (instead of warning) if any reference accession/species in the ground "
-             "truth cannot be resolved to a taxid -- checked up front against the "
-             "ground-truth manifest, and again at scoring time. Without it, unresolved "
-             "accessions are excluded from scoring with a loud WARNING and listed in "
-             "{prefix}.simulation_unresolved_truth.tsv.",
+        help="Treat any reference accession/species in the ground truth that cannot be "
+             "resolved to a taxid as a failure instead of a warning. Fatal up front, "
+             "before any alignment/classification, against the ground-truth manifest "
+             "(also for an accession listed twice with conflicting truth). At scoring "
+             "time finished work is never thrown away: each sample's outputs and .fillet "
+             "are still written, the unresolved truth is listed in "
+             "{prefix}.simulation_unresolved_truth.tsv, and the run exits non-zero once "
+             "every sample has finished. Without it, unresolved accessions are excluded "
+             "from scoring with a loud WARNING and listed in that file.",
     )
     p.add_argument(
         "--simulation-metadata", dest="sim_metadata_file", default=None, metavar="FILE",
@@ -3850,9 +3855,35 @@ def _run_inline_simulation_scoring(
     sim_strict = getattr(args, "sim_strict", False)
     dedup_unresolved: Dict[str, int] = {}
 
-    def _strict_abort(exc: Exception) -> None:
-        print(f"Error: --simulation-strict: {exc}", file=sys.stderr)
-        raise SystemExit(1)
+    # --simulation-strict at SCORING time never aborts here: this sample's
+    # classification outputs are already written, but its .fillet is written
+    # AFTER this hook returns, so an abort would lose the .fillet (and, in a
+    # batch, kill every later library). Instead the scoring is retried
+    # non-strictly so the normal outputs/.fillet/unresolved-truth file are all
+    # written, the failure is recorded (strict_failures -> args attribute ->
+    # pipeline summary/provenance), and the process exits non-zero at the end
+    # (cmd_classify returns 1; fillet batch/metagenome exit 1 after every
+    # sample has finished). Strict stays fatal at PREFLIGHT (before any compute).
+    strict_failures: List[str] = []
+
+    def _strict_record(exc: Exception) -> None:
+        msg = str(exc)
+        if msg not in strict_failures:
+            strict_failures.append(msg)
+            print(f"Error: --simulation-strict: {args.prefix}: {msg} -- outputs for this "
+                  f"sample are still being written; the run will exit non-zero.",
+                  file=sys.stderr)
+
+    def _strict_or_retry(call):
+        """call(strict) -> result. Strict first; on UnresolvedTruthError record it
+        and redo the identical call non-strictly so the outputs can be written."""
+        try:
+            return call(sim_strict)
+        except UnresolvedTruthError as e:
+            if not sim_strict:
+                raise
+            _strict_record(e)
+            return call(False)
 
     # Row-preserving scoring straight off the in-memory `assignments` list --
     # NOT via a {read_id: ...} dict (see score_simulation_from_read_rows's
@@ -3889,14 +3920,15 @@ def _run_inline_simulation_scoring(
     sim_dedup_dropped_path = getattr(args, "sim_dedup_dropped_path", None)
     if sim_dedup_dropped_path:
         try:
-            tn_scores, _n_dropped_rows, _n_dropped_distinct = score_dedup_dropped_as_tn(
-                lambda: iter_dedup_dropped_ids(sim_dedup_dropped_path), tax,
-                sim_nt_index, min_resolution_fraction=min_resolution_fraction,
-                manifest_path=sim_manifest, strict=sim_strict,
-                unresolved_counts=dedup_unresolved,
-            )
-        except UnresolvedTruthError as e:
-            _strict_abort(e)
+            def _dedup_call(strict_flag):
+                dedup_unresolved.clear()
+                return score_dedup_dropped_as_tn(
+                    lambda: iter_dedup_dropped_ids(sim_dedup_dropped_path), tax,
+                    sim_nt_index, min_resolution_fraction=min_resolution_fraction,
+                    manifest_path=sim_manifest, strict=strict_flag,
+                    unresolved_counts=dedup_unresolved,
+                )
+            tn_scores, _n_dropped_rows, _n_dropped_distinct = _strict_or_retry(_dedup_call)
         except (FileNotFoundError, ValueError) as e:
             print(f"[Fillet] WARNING: --simulation could not incorporate dedup-dropped "
                   f"reads for {args.prefix} (continuing without true-negative "
@@ -3904,19 +3936,23 @@ def _run_inline_simulation_scoring(
             tn_scores = []
 
     try:
-        sim_result = score_simulation_from_read_rows(
+        sim_result = _strict_or_retry(lambda strict_flag: score_simulation_from_read_rows(
             _assignment_pairs, tax, sim_nt_index,
             min_resolution_fraction=min_resolution_fraction,
             manifest_path=sim_manifest, source_desc=f"{args.prefix} read assignments",
             query_fasta_path=_query_fasta_path,
             extra_scores=tn_scores or None,
-            strict=sim_strict, dedup_unresolved_counts=dedup_unresolved,
-        )
-    except UnresolvedTruthError as e:
-        _strict_abort(e)
+            strict=strict_flag, dedup_unresolved_counts=dedup_unresolved,
+        ))
     except ValueError as e:
         print(f"[Fillet] WARNING: --simulation scoring skipped for {args.prefix}: {e}",
               file=sys.stderr)
+        if sim_strict:
+            # Nothing could be graded (e.g. resolution fraction below threshold:
+            # a real library in a simulation batch). Same non-fatal-now,
+            # non-zero-at-the-end treatment as unresolved truth.
+            _strict_record(e)
+            setattr(args, "__sim_strict_failure__", "; ".join(strict_failures))
         return None
 
     # Final-gated scoring: same ground truth, but the CALLED side is each
@@ -3943,7 +3979,7 @@ def _run_inline_simulation_scoring(
         )
 
     try:
-        sim_result_final = score_simulation_from_read_rows(
+        sim_result_final = _strict_or_retry(lambda strict_flag: score_simulation_from_read_rows(
             _final_pairs, tax, sim_nt_index,
             min_resolution_fraction=min_resolution_fraction,
             manifest_path=sim_manifest, source_desc=f"{args.prefix} final classifications",
@@ -3952,10 +3988,8 @@ def _run_inline_simulation_scoring(
             # dropped-as-duplicate reads never reached classification at all,
             # so there's no raw-vs-final distinction for them.
             extra_scores=tn_scores or None,
-            strict=sim_strict, dedup_unresolved_counts=dedup_unresolved,
-        )
-    except UnresolvedTruthError as e:
-        _strict_abort(e)
+            strict=strict_flag, dedup_unresolved_counts=dedup_unresolved,
+        ))
     except ValueError as e:
         sim_result_final = None
         print(f"[Fillet] WARNING: --simulation final-gated scoring skipped for "
@@ -4036,6 +4070,15 @@ def _run_inline_simulation_scoring(
             print(f"[Fillet] WARNING: --simulation-metadata could not be read for "
                   f"{args.prefix} (continuing without it): {e}", file=sys.stderr)
             sim_metadata = {}
+
+    if strict_failures:
+        # Surfaced to the caller (cmd_classify -> exit code; run_metagenome_pipeline ->
+        # pipeline_summary.json / .fillet provenance / batch exit code) only now,
+        # after every normal output above has been written.
+        setattr(args, "__sim_strict_failure__", "; ".join(strict_failures))
+        print(f"[Fillet] ERROR: --simulation-strict: {args.prefix}: simulation truth was NOT "
+              f"fully resolved (see {sim_unresolved_path.name}). All outputs were still "
+              f"written; this run will exit non-zero.", file=sys.stderr)
 
     return read_rows, taxon_rows, sim_metadata
 
@@ -4750,6 +4793,10 @@ def cmd_classify(args: argparse.Namespace) -> int:
             print(f"[Fillet] Serve large viewer with: fillet serve-viewer --db {outdir / (args.prefix + '.fillet')} --port 8765")
     if tracker is not None:
         finalize_benchmark_tracker(tracker, outdir, benchmark_output, verbose)
+    if getattr(args, "__sim_strict_failure__", None):
+        # --simulation-strict at scoring time: outputs (incl. the .fillet) are all
+        # written above; only the exit status reports the unresolved truth.
+        return 1
     return 0
 
 
@@ -5319,6 +5366,7 @@ def cmd_batch(args: argparse.Namespace) -> int:
         sim_manifest=getattr(args, "sim_manifest", None),
         sim_min_resolution_fraction=getattr(args, "sim_min_resolution_fraction", 0.5),
         sim_metadata_file=getattr(args, "sim_metadata_file", None),
+        sim_strict=getattr(args, "sim_strict", False),
         no_damage_plots=getattr(args, "no_damage_plots", False),
         damage_plots_top_n=getattr(args, "damage_plots_top_n", 20),
         damage_plots_max_tier=getattr(args, "damage_plots_max_tier", 3),
@@ -5362,6 +5410,10 @@ def cmd_batch(args: argparse.Namespace) -> int:
     # A failed replicate-group merge does not stop the batch, but the run as a
     # whole must not look successful to a script or scheduler.
     if (batch_result or {}).get("merged_group_errors"):
+        return 1
+    # --simulation-strict: unresolved ground truth at scoring time. All samples
+    # ran to completion and wrote their outputs; the exit status carries it.
+    if (batch_result or {}).get("simulation_strict_failures"):
         return 1
     return 0
 
@@ -5454,7 +5506,7 @@ def cmd_metagenome(args: argparse.Namespace) -> int:
     }
 
     _readme_start(args.outdir, args)  # crash-safe: a killed run still has 00_README.txt
-    run_pipeline(
+    _pipeline_result = run_pipeline(
         [sample],
         outdir=args.outdir,
         use_shared_db=False,
@@ -5516,6 +5568,7 @@ def cmd_metagenome(args: argparse.Namespace) -> int:
         sim_manifest=getattr(args, "sim_manifest", None),
         sim_min_resolution_fraction=getattr(args, "sim_min_resolution_fraction", 0.5),
         sim_metadata_file=getattr(args, "sim_metadata_file", None),
+        sim_strict=getattr(args, "sim_strict", False),
         no_damage_plots=getattr(args, "no_damage_plots", False),
         damage_plots_top_n=getattr(args, "damage_plots_top_n", 20),
         damage_plots_max_tier=getattr(args, "damage_plots_max_tier", 3),
@@ -5564,6 +5617,8 @@ def cmd_metagenome(args: argparse.Namespace) -> int:
     except OSError:
         pass  # purely descriptive index file -- never block a real run over it
     _readme_finish(args.outdir, args)
+    if (_pipeline_result or {}).get("simulation_strict_failures"):
+        return 1  # --simulation-strict: unresolved truth at scoring time (outputs were written)
     return 0
 
 
@@ -5885,7 +5940,7 @@ def cmd_batch_metagenome(args: argparse.Namespace) -> int:
     }
     for _od in {s["outdir"] for s in samples if s.get("outdir")}:
         _readme_start(_od, args)  # crash-safe: a killed run still has 00_README.txt
-    run_batch_metagenome_pipeline(
+    _bmet_result = run_batch_metagenome_pipeline(
         samples,
         shared_db_outdir=args.shared_db_dir,
         kraken_db=getattr(args, "kraken_db", None),
@@ -5921,6 +5976,7 @@ def cmd_batch_metagenome(args: argparse.Namespace) -> int:
         sim_manifest=getattr(args, "sim_manifest", None),
         sim_min_resolution_fraction=getattr(args, "sim_min_resolution_fraction", 0.5),
         sim_metadata_file=getattr(args, "sim_metadata_file", None),
+        sim_strict=getattr(args, "sim_strict", False),
         no_damage_plots=getattr(args, "no_damage_plots", False),
         damage_plots_top_n=getattr(args, "damage_plots_top_n", 20),
         damage_plots_max_tier=getattr(args, "damage_plots_max_tier", 3),
@@ -5967,6 +6023,8 @@ def cmd_batch_metagenome(args: argparse.Namespace) -> int:
         except OSError:
             pass  # purely descriptive index file -- never block a real run over it
         _readme_finish(_outdir, args)
+    if (_bmet_result or {}).get("simulation_strict_failures"):
+        return 1  # --simulation-strict: unresolved truth at scoring time (outputs were written)
     return 0
 
 

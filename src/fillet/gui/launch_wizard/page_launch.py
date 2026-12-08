@@ -25,7 +25,7 @@ from fillet.wizard import emit, launch, monitor, pagecore, prelaunch, readiness,
 from fillet.wizard.issues import ALL_TIERS
 
 from .style import SPACE_M, SPACE_S, set_property
-from .widgets import prelaunch_dialog
+from .widgets import prelaunch_dialog, saved_notice
 from .widgets.issue_list import IssueList, scrolled
 from .widgets.path_field import PathField
 from .widgets.run_console import RunConsole
@@ -780,7 +780,7 @@ class LaunchPage(WizardPageBase):
         self.saved_commands_path = path
         self.commands_status.setText("Commands saved. The file is %s" % path)
         self.commands_status.setVisible(True)
-        self.status_label.setText("Commands saved to %s" % path)
+        saved_notice.mark_saved(self.status_label, "Commands saved to %s" % path, path)
         return path
 
     def expected_files(self) -> List[str]:

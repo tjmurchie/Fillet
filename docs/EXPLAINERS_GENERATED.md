@@ -23,7 +23,7 @@ Every `?` button and "Learn more" link in the Fillet GUI opens one of the pages 
 - **Plausibility audit**: [Plausibility audit](#explainer-plausibility-audit)
 - **Run dialog**: [Classification settings (RELIC-LCA)](#explainer-run-relic-lca), [Aligner and screening settings](#explainer-run-aligner-screening), [Damage mode](#explainer-run-damage-mode), [EM iterations](#explainer-run-em-iterations), [Min alignment length](#explainer-run-min-aln-len), [Min bitscore](#explainer-run-min-bitscore), [Min node posterior](#explainer-run-min-node-posterior), [Min % identity](#explainer-run-min-pident), [Top bitscore fraction](#explainer-run-top-bitscore-fraction)
 - **Export**: [The authenticity overview PDF](#explainer-export-auth-overview), [Export theme](#explainer-export-theme)
-- **Simulation summary and explorer**: [The Simulation Explorer](#explainer-sim-explorer), [FP magnets](#explainer-sim-fp-magnets), [Per-Taxon table](#explainer-sim-per-taxon), [Scorecard](#explainer-sim-scorecard), [Simulation summary tab](#explainer-sim-summary), [Cross-scenario comparison](#explainer-sim-cross-scenario), [Confusion breakdown](#explainer-sim-fp-confusion), [Origin vs Called](#explainer-sim-fp-origin-called), [FP reads and the alignment inspector](#explainer-sim-fp-reads), [Severity bands](#explainer-sim-severity)
+- **Simulation summary and explorer**: [The Simulation Explorer](#explainer-sim-explorer), [FP magnets](#explainer-sim-fp-magnets), [Per-Taxon table](#explainer-sim-per-taxon), [Scorecard](#explainer-sim-scorecard), [Setting up a simulation run (launch wizard)](#explainer-sim-setup), [Simulation summary tab](#explainer-sim-summary), [The simulation truth table](#explainer-sim-truth-table), [Cross-scenario comparison](#explainer-sim-cross-scenario), [Confusion breakdown](#explainer-sim-fp-confusion), [Origin vs Called](#explainer-sim-fp-origin-called), [FP reads and the alignment inspector](#explainer-sim-fp-reads), [Severity bands](#explainer-sim-severity)
 
 ## Tree view
 
@@ -650,6 +650,7 @@ The Top Taxa tab lists the most read-rich taxa in each kingdom. Click a row to s
 - Reads: the clade read count (the taxon and everything below it). See [Direct, clade and weighted reads](#explainer-details-reads).
 - T: the [evidence tier badge](#explainer-tier-legend). The sub-rows under a species show assembly readiness A to D instead, which is a different scale: see [Assembly readiness](#explainer-assembly-readiness).
 - Search filters by name. This tab does not use the evidence-tier filter.
+- Columns button: shows one slider per column (Name, Rank, Reads, T) to set its width in the narrow dock, and Reset to go back to automatic widths. Dragging a header edge still works. The widths are remembered between sessions.
 
 See also: [The tier legend and badges](#explainer-tier-legend), [Assembly readiness](#explainer-assembly-readiness), [Direct, clade and weighted reads](#explainer-details-reads)
 
@@ -753,7 +754,8 @@ Pick a taxon and see its reads: the inspector's Alignment tab lists each read wi
 
 - Open it with the Large view alignment button in the inspector header (next to the tabs), or right-click a taxon in the tree or the list and choose Open large alignment window. You can keep several windows open at once.
 - Pick the reference sequence in the top box, and choose whether to show only reads assigned to this taxon or every hit on that reference. Zoom with the mouse wheel or the + and - buttons, drag to move, and use Fit to see the whole reference.
-- The view changes with zoom. Zoomed out you see read depth as bars. Zoomed in you see each read as a box, with mismatches and insertions or deletions marked. Zoomed in further, you see letters: dots where the read matches, coloured letters where it differs.
+- The view changes with zoom. Zoomed far out you see read depth as orange bars. Zoomed out a little, reads that touch in a row are merged into solid orange blocks, so dense stretches stand out and gaps stay visible. Zoomed in you see each read as its own box, with mismatches and insertions or deletions marked. Zoomed in further, you see letters: dots where the read matches, coloured letters where it differs.
+- The part of a read that lines up with the reference is orange (the reverse strand a lighter orange; grey while the strand is unknown). The grey bar beside a read is the soft-clipped part that did not align. Mismatch colours (red, purple, green, black or white) never use orange, so a difference stays visible on an orange read.
 - Colour the reads by strand, identity, posterior or damage. With Damage colours on, a C to T difference near the 5' end of a read and a G to A difference near the 3' end get their own colours, because that is where ancient damage shows up.
 - Click a read for its details: length, strand, where it lines up, identity, score, posterior, the taxon it was assigned to and its other hits. Long lines (such as the reason) wrap, the text can be selected, and the buttons copy the details, the reason, the alignment, the read ID or the read as FASTA, or jump to the read's ledger row. Pointing at a read outlines it and tints its row, and a small tooltip gives its ID, identity and strand.
 - Display (toolbar and View menu): dots for matches, every letter, or letters only where the read differs from the reference. Bases colours the letters (standard A green, C blue, G yellow, T red; a Clustal-like scheme; a colour-blind-safe scheme; or monochrome). Mismatch chooses how a difference is marked (highlighted cell, coloured letter, or outline box). Order stacks the reads by start, or groups them by identity, posterior, strand or damage. The View menu also sets row height, letter size, kb or bp on the ruler, shading by identity and a crosshair column with a position readout. The Tracks menu shows or hides the overview, coverage, reference, consensus (letters or sequence logo) and gene tracks. Your choices are remembered.
@@ -1330,6 +1332,28 @@ A high recall with a low TAS means many calls were made but they were wrong. The
 
 See also: [The Simulation Explorer](#explainer-sim-explorer), [Simulation summary tab](#explainer-sim-summary), [Per-Taxon table](#explainer-sim-per-taxon)
 
+<a id="explainer-sim-setup"></a>
+### Setting up a simulation run (launch wizard)
+
+*Id `sim.setup`*
+
+> The launch wizard's Simulation step records which organisms were simulated, so the run can be graded against them.
+
+The Simulation step of the launch wizard appears after Samples when you tick 'This is a simulated dataset with known ground truth'. It records a simulation you already made: it lists the simulated organisms and writes the files the run grades against. It does not make reads.
+
+- Make the simulation outside Fillet (gargammel or ART) and keep the read headers in the form accession:strand:start:end:fragment/mate. The accession in front of the first colon names the reference sequence the read came from.
+- On the step, each row is one simulated taxon with its reference accession or accessions. The step writes a ground-truth manifest (accession, species, taxid; one row per accession) and a design table that keeps every column of the record, and points the run at the manifest.
+- The table is saved in the run profile and in drafts, so a saved run can be opened and re-run later.
+- Grading is chosen on the same step: at the end of the run, or later (the run does not read or apply the truth, and the wizard writes the command that grades it later). This is not a blind benchmark: the output does not hide the truth, read names carry the accession they were cut from. Grading later is approximate and not comparable with grading at the end of the run (raw calls only, no final-gated tables, no duplicate-read accounting). The NT accession index, the minimum resolution fraction and strict mode are set there too. See [The truth table](#explainer-sim-truth-table) for the columns.
+- The Check the simulation button looks every accession up and can read the first 2,000 read names of a reads file, to confirm that their headers carry accessions that are in the table.
+- The last block describes how the reads were made (simulator, read length, fragment lengths, damage model and rates). It writes the metadata file that the run stores with its results; the file never changes a score. Paste the gargammel or ART command line to fill the form: only the flags Fillet is sure about are used, and the rest are listed as not used. The blind grade-later command carries the metadata file too.
+
+After the run, [the Simulation Explorer](#explainer-sim-explorer) shows how the calls compare with this truth.
+
+**Limits.** The page records a simulation. Only the Check the simulation button looks at the reads, and only their first names.
+
+See also: [The simulation truth table](#explainer-sim-truth-table), [The Simulation Explorer](#explainer-sim-explorer), [Simulation summary tab](#explainer-sim-summary)
+
 <a id="explainer-sim-summary"></a>
 ### Simulation summary tab
 
@@ -1362,6 +1386,22 @@ The Explorer button opens [the Simulation Explorer](#explainer-sim-explorer) for
 **Limits.** Only as good as the simulation: the truth is whatever organisms and damage the simulator was told to use.
 
 See also: [The Simulation Explorer](#explainer-sim-explorer), [Per-Taxon table](#explainer-sim-per-taxon), [Colour by](#explainer-tree-color-by), [Evidence tier](#explainer-tier-evidence)
+
+<a id="explainer-sim-truth-table"></a>
+### The simulation truth table
+
+*Id `sim.truth_table`*
+
+> One row per simulated taxon: name, taxid, the reference accessions its reads were cut from, and optional counts.
+
+The accession is what matters most: the reads of a simulation carry the accession of the reference sequence they came from, and Fillet looks it up to find the true taxon. The manifest is that lookup.
+
+- Scientific name and taxid: the true taxon. Both are written to the manifest; the taxid is what grading compares with. The offline taxonomy lookup fills one from the other.
+- Accessions: every reference accession the taxon was simulated from, separated by semicolons. Each becomes one manifest row. One accession cannot name two taxa.
+- Library, group, read pairs, percent of library, damage and notes are kept in the design table for the record. The engine takes the number of reads of each taxon from the reads themselves, so it does not need them.
+- The checks under the table list an unknown taxon, a repeated taxon, an accession given to two taxa, a malformed accession, and a library whose proportions do not add up to 100 percent (within 0.5).
+
+See also: [Setting up a simulation run (launch wizard)](#explainer-sim-setup)
 
 <a id="explainer-sim-cross-scenario"></a>
 ### Cross-scenario comparison

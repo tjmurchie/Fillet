@@ -119,13 +119,14 @@ def test_each_zoom_step_returns_fast_and_settles(app, win):
         assert time.perf_counter() - t < HANDLER_BUDGET_S
 
 
-def test_per_paint_box_cap_and_sampled_message(app, win):
+def test_per_paint_box_cap_and_sampled_message(app, win, monkeypatch):
     w, _prov = win
     open_window(app, w)
     c = w.canvas
+    monkeypatch.setattr(ac, "BLOCKS_BELOW_PX_PER_BP", 0.0)       # this test is about the per-read box cap, not block mode
     c.set_view(HOT - 2500, HOT + 2500)
     assert pump(app, lambda: settled(c), 30.0)
-    c.render_png("/tmp/_w68_dense.png")
+    c.render_png("/tmp/_w68_dense.png", size=(1200, 1400))      # taller default rows show fewer lanes per screen
     st = c.draw_stats
     assert st["visible"] > MAX_BOXES, "the fixture's pile-up must put more than the cap in view"
     assert st["drawn"] <= MAX_BOXES and st["sampled"] and st["drawn"] < st["estimated"]

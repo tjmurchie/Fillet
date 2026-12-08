@@ -25,7 +25,7 @@ ALL_TIERS = (TIER_CHEAP, TIER_MEDIUM, TIER_HEAVY)
 DEFAULT_TIERS = (TIER_CHEAP, TIER_MEDIUM)
 
 PAGES = (
-    "welcome", "mode", "samples", "databases", "prepare_dbs", "site", "plausibility",
+    "welcome", "mode", "samples", "databases", "prepare_dbs", "site", "simulation", "plausibility",
     "key-decisions", "advanced", "compute", "review", "launch",
 )
 
@@ -174,6 +174,15 @@ CODES: Dict[str, Tuple[str, str]] = {
     "SITE_NO_SOURCES": ("error", "both the modern and the fossil records are switched off"),
     "SITE_PALAEO_YOUNG": ("warning", "the fossil layer is skipped for samples this young"),
     "SITE_GBIF_UNAVAILABLE": ("warning", "modern records cannot be fetched; the table will use fossil records only"),
+    # simulation (the truth table of a simulated dataset)
+    "SIM_TABLE_ERROR": ("error", "a row of the simulation truth table has an error"),
+    "SIM_TABLE_WARNING": ("warning", "a row of the simulation truth table needs a look"),
+    "SIM_TABLE_EMPTY": ("warning", "the data are marked as simulated but the truth table is empty"),
+    "SIM_NOT_WRITTEN": ("warning", "the simulation truth table has not been written to files, so the run cannot use it"),
+    "SIM_BLIND_NO_TRUTH": ("warning", "a blind simulation has no manifest and no NT index, so there is nothing to grade with later"),
+    "SIM_TAXA_UNCHECKED": ("info", "the taxon names of the simulation table have not been checked against the taxonomy yet"),
+    "SIM_META_WARNING": ("warning", "a field of the simulation metadata form needs a look"),
+    "SIM_META_NOT_WRITTEN": ("warning", "the simulation metadata has not been written to a file, so the run cannot use it"),
 }
 
 

@@ -872,11 +872,11 @@
           "type": "string"
         },
         "simulation": {
-          "description": "Grades the run's calls against simulated ground truth recovered from read names.",
+          "description": "Grades the run's calls against simulated ground truth, looked up from the source accession in each simulated read's name.",
           "type": "boolean"
         },
         "simulation-ground-truth-manifest": {
-          "description": "A table that maps simulated read names to taxa, used instead of the NT accession index for grading.",
+          "description": "A table that maps the accessions of the simulated source sequences (not read names) to their true taxa. It is tried after the NT accession index.",
           "type": "string"
         },
         "simulation-metadata": {
@@ -884,7 +884,7 @@
           "type": "string"
         },
         "simulation-min-resolution-fraction": {
-          "description": "The least fraction of read names that must resolve to a taxon before grading proceeds.",
+          "description": "The least fraction of distinct source accessions (taken from the read names) that must resolve to a taxon before grading proceeds.",
           "maximum": 1.0,
           "minimum": 0.0,
           "type": "number"
@@ -894,7 +894,7 @@
           "type": "string"
         },
         "simulation-strict": {
-          "description": "Stops the run, instead of warning, if any reference accession or species in the ground truth cannot be resolved to a taxon.",
+          "description": "Treats ground truth that cannot be resolved to a taxon as a failure instead of a warning: the run stops up front, or exits with an error once all outputs are written.",
           "type": "boolean"
         }
       },

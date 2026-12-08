@@ -397,6 +397,11 @@ doc = "FILLET_MANUAL.md"
 heading = "8.13 Step 11: Blank/Negative Control Integration"
 max_paragraphs = 4
 
+[topics.simulation]
+[[topics.simulation.sections]]
+doc = "FILLET_MANUAL.md"
+heading = "2.2 Setting up a simulation run"
+
 [topics.databases]
 intro = '''
 ## The reference data Fillet uses

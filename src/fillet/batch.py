@@ -228,6 +228,14 @@ class BatchProgress:
         return counts
 
 
+def _remember_resumed_strict_failure(progress: "BatchProgress", lib_id: str, into: Dict[str, str]) -> None:
+    """A library skipped on resume keeps the ``--simulation-strict`` failure its first run recorded in ``batch_progress.json``:
+    collect it so the rerun reports it and still exits non-zero (it is cleared when the library is run again and scores cleanly)."""
+    failure = progress.get_field(lib_id, "simulation_strict_failure")
+    if failure:
+        into[lib_id] = str(failure)
+
+
 _VALID_FROM_STAGES = {"screen", "build-db", "align", "classify"}
 
 
@@ -1476,6 +1484,7 @@ def run_pipeline(
     sim_manifest: Optional[str] = None,
     sim_min_resolution_fraction: float = 0.5,
     sim_metadata_file: Optional[str] = None,
+    sim_strict: bool = False,
     no_damage_plots: bool = False,
     damage_plots_top_n: int = 20,
     damage_plots_max_tier: int = 3,
@@ -1754,6 +1763,9 @@ def run_pipeline(
 
     batch_start = time.time()
     results: List[Dict[str, Any]] = []
+    # Strict-scoring failures of libraries that were complete in an earlier invocation and are skipped on resume: read back from the
+    # run state (batch_progress.json) so a rerun still reports them and exits non-zero until the library is re-scored.
+    resumed_strict_failures: Dict[str, str] = {}
     n_complete = 0
     n_failed = 0
     shared_db_prefix: Optional[Path] = None  # set in shared-DB mode
@@ -1846,6 +1858,7 @@ def run_pipeline(
         sim_manifest=sim_manifest,
         sim_min_resolution_fraction=sim_min_resolution_fraction,
         sim_metadata_file=sim_metadata_file,
+        sim_strict=sim_strict,
         no_damage_plots=no_damage_plots,
         damage_plots_top_n=damage_plots_top_n,
         damage_plots_max_tier=damage_plots_max_tier,
@@ -2240,6 +2253,7 @@ def run_pipeline(
 
             if resume and cur_status == "complete":
                 n_complete += 1
+                _remember_resumed_strict_failure(progress, lib_id, resumed_strict_failures)
                 display.sample_done(lib_id, 0.0, weight=_sample_weights.get(lib_id))
                 if verbose:
                     print(f"  ✓  [{idx}/{n_samples}]  {lib_id}  — already complete")
@@ -2386,7 +2400,8 @@ def run_pipeline(
                 stats.complete(lib_id)
                 progress.set_status(lib_id, "complete",
                                     completed_at=time.strftime("%Y-%m-%dT%H:%M:%S"),
-                                    sqlite=sample_result.get("sqlite_path"))
+                                    sqlite=sample_result.get("sqlite_path"),
+                                    simulation_strict_failure=sample_result.get("simulation_strict_failure") or None)
                 _sample_elapsed = time.time() - _sample_t0
                 n_complete += 1
                 reads_done = sample_result.get("reads_assigned", 0) or 0
@@ -2463,6 +2478,7 @@ def run_pipeline(
 
             if resume and progress.status(lib_id) == "complete":
                 n_complete += 1
+                _remember_resumed_strict_failure(progress, lib_id, resumed_strict_failures)
                 display.sample_done(lib_id, 0.0, weight=_sample_weights.get(lib_id))
                 if verbose:
                     print(f"  ✓  [{idx:>{len(str(n_samples))}}/{n_samples}]  {lib_id}  — already complete")
@@ -2574,7 +2590,8 @@ def run_pipeline(
                 stats.complete(lib_id)
                 progress.set_status(lib_id, "complete",
                                     completed_at=time.strftime("%Y-%m-%dT%H:%M:%S"),
-                                    sqlite=sample_result.get("sqlite_path"))
+                                    sqlite=sample_result.get("sqlite_path"),
+                                    simulation_strict_failure=sample_result.get("simulation_strict_failure") or None)
                 _sample_elapsed = time.time() - _sample_t0
                 n_complete += 1
                 reads_done = sample_result.get("reads_assigned", 0) or 0
@@ -2640,6 +2657,7 @@ def run_pipeline(
     merged_groups = get_merged_groups(samples)
     fltmerge_paths: List[str] = []
     merged_group_errors: Dict[str, str] = {}
+    simulation_strict_failures: Dict[str, str] = {}
     if merge_at_end and merged_groups and n_complete > 0:
         from .align import merge_mafs
         results_by_lib = {r["library_id"]: r for r in results if r.get("status") == "complete"}
@@ -2709,6 +2727,7 @@ def run_pipeline(
                     sim_manifest=sim_manifest,
                     sim_min_resolution_fraction=sim_min_resolution_fraction,
                     sim_metadata_file=sim_metadata_file,
+                    sim_strict=sim_strict,
                     no_damage_plots=no_damage_plots,
                     damage_plots_top_n=damage_plots_top_n,
                     damage_plots_max_tier=damage_plots_max_tier,
@@ -2717,6 +2736,8 @@ def run_pipeline(
                     sqlite_viewer=sqlite_viewer,
                     verbose=verbose,
                 )
+                if merge_result.get("simulation_strict_failure"):
+                    simulation_strict_failures[group_name] = str(merge_result["simulation_strict_failure"])
                 # Rename output .fillet → .fltmerge to distinguish merged type
                 fillet_out = Path(merge_result.get("fillet_path", ""))
                 if fillet_out.exists() and fillet_out != fltmerge_out:
@@ -2858,6 +2879,36 @@ def run_pipeline(
             config_path=config,
         )
 
+    # --simulation-strict failures at scoring time (unresolved ground truth): the
+    # affected samples' outputs and .fillet files were still written and every
+    # other sample ran; the run as a whole is reported as failed (cmd_batch /
+    # cmd_metagenome exit 1). Same visibility treatment as failed merges.
+    for _r in results:
+        if _r.get("simulation_strict_failure"):
+            simulation_strict_failures.setdefault(
+                str(_r.get("library_id")), str(_r["simulation_strict_failure"]))
+    # Libraries skipped on resume keep the failure recorded in the run state, so the exit code does not turn to 0 on a rerun.
+    _resumed_only = {k: v for k, v in resumed_strict_failures.items() if k not in simulation_strict_failures}
+    for _lib, _err in _resumed_only.items():
+        simulation_strict_failures[_lib] = _err
+    if simulation_strict_failures:
+        _ss_lines = [f"--simulation-strict: ground truth NOT fully resolved for "
+                     f"{len(simulation_strict_failures)} sample(s) (outputs were still written):"]
+        _ss_lines += [f"  {g}: {err}" for g, err in sorted(simulation_strict_failures.items())]
+        if _resumed_only:
+            _ss_lines.append(f"  ({len(_resumed_only)} of them recorded by an earlier run and skipped on resume; fix the truth and "
+                             f"re-score them by running without resume, or by removing their entry from batch_progress.json)")
+        print()
+        for _line in _ss_lines:
+            print(f"  !  {_line}")
+        print()
+        if batch_bookkeeping:
+            try:
+                with open(outdir / "batch_run_log.txt", "a", encoding="utf-8") as _rl:
+                    _rl.write("\n" + "\n".join(_ss_lines) + "\n")
+            except OSError:
+                pass
+
     # Failed replicate-group merges: on stdout (which --log-file tees) whether
     # or not verbose, and in batch_run_log.txt, so they cannot be missed
     # among the mid-run stderr output.
@@ -2889,6 +2940,7 @@ def run_pipeline(
         "n_samples": n_samples,
         "n_complete": n_complete,
         "n_failed": n_failed,
+        "simulation_strict_failures": simulation_strict_failures,
         "merged_sqlite": str(merged_sqlite) if merged_sqlite else None,
         "merged_group_errors": merged_group_errors,
         "stats_tsv": str(outdir / "batch_stats.tsv"),
@@ -2989,6 +3041,7 @@ def run_batch_pipeline(
     sim_manifest: Optional[str] = None,
     sim_min_resolution_fraction: float = 0.5,
     sim_metadata_file: Optional[str] = None,
+    sim_strict: bool = False,
     no_damage_plots: bool = False,
     damage_plots_top_n: int = 20,
     damage_plots_max_tier: int = 3,
@@ -3121,6 +3174,7 @@ def run_batch_pipeline(
         sim_manifest=sim_manifest,
         sim_min_resolution_fraction=sim_min_resolution_fraction,
         sim_metadata_file=sim_metadata_file,
+        sim_strict=sim_strict,
         no_damage_plots=no_damage_plots,
         damage_plots_top_n=damage_plots_top_n,
         damage_plots_max_tier=damage_plots_max_tier,

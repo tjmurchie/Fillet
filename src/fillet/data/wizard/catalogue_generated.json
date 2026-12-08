@@ -13249,7 +13249,7 @@
     "classify"
    ],
    "config": null,
-   "help": "Grade this run's own calls against ART/gargammel simulation ground truth (auto-recovered from read IDs -- no manual per-species read-count file needed) and write {prefix}.simulation_reads.tsv/.simulation_summary.tsv alongside the usual outputs. Requires --simulation-nt-index. See 'fillet score-simulation' to run this later against an existing run instead.",
+   "help": "Grade this run's own calls against ART/gargammel simulation ground truth (auto-recovered from read IDs -- no manual per-species read-count file needed) and write {prefix}.simulation_reads.tsv/.simulation_summary.tsv alongside the usual outputs. Requires --simulation-nt-index and/or --simulation-ground-truth-manifest. See 'fillet score-simulation' to run this later against an existing run instead.",
    "id": "simulation",
    "scope": "run"
   },
@@ -13534,7 +13534,7 @@
     "classify"
    ],
    "config": null,
-   "help": "Fail (instead of warning) if any reference accession/species in the ground truth cannot be resolved to a taxid -- checked up front against the ground-truth manifest, and again at scoring time. Without it, unresolved accessions are excluded from scoring with a loud WARNING and listed in {prefix}.simulation_unresolved_truth.tsv.",
+   "help": "Treat any reference accession/species in the ground truth that cannot be resolved to a taxid as a failure instead of a warning. Fatal up front, before any alignment/classification, against the ground-truth manifest (also for an accession listed twice with conflicting truth). At scoring time finished work is never thrown away: each sample's outputs and .fillet are still written, the unresolved truth is listed in {prefix}.simulation_unresolved_truth.tsv, and the run exits non-zero once every sample has finished. Without it, unresolved accessions are excluded from scoring with a loud WARNING and listed in that file.",
    "id": "simulation-strict",
    "scope": "run"
   },

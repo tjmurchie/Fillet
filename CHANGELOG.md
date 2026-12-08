@@ -2,6 +2,110 @@
 
 All notable changes to Fillet are documented here.
 
+## [1.1.2] - 2026-12-08
+
+Classification and evidence-tier output are identical to 1.1.1 at default settings. No classifier or tiering code was changed
+(`relic_lca`, `evidence_tier`, `tier_overlay`, `io` and `report` are untouched). The engine changes below affect only the
+simulation-scoring path (`--simulation` and `--simulation-strict`), which is off by default. The main addition is a launch wizard
+step for recording a simulated dataset and grading it.
+
+### Added
+
+- **Top Taxa: a Columns button with one width slider per column (Name, Rank, Reads, T) and a Reset button**, so the table is readable in the narrow right dock. Dragging header edges still works; Name still stretches with the dock; widths are remembered between sessions.
+- **Launch wizard: a Simulation step for recording a simulated community (new page id 15).** It appears right after Samples
+  only when "This is a simulated dataset with known ground truth" is ticked, in the batch, single-sample and reclassify
+  workflows. It records an existing simulation (it does not make reads): a table of the simulated taxa (scientific name and
+  NCBI taxid with the offline taxonomy lookup, group, the reference accession(s) the reads were simulated from, optional
+  library, read pairs, proportion, damage on/off and notes), with Add taxon, Paste rows, Load file (design table or any
+  ground-truth manifest layout the engine reads), Add row, Remove rows, Clear and Look up taxa. Problems are shown inline: an
+  unknown taxon, a repeated taxon, an accession given to two taxa, a malformed accession, proportions that do not add up to
+  100 percent per library, with a visible total. The page writes the ground-truth manifest (`accession,spp,taxid`, one row per
+  accession, read back by `load_ground_truth_manifest`) and a design table (TSV) with the full record into a chosen folder, and
+  sets `--simulation-ground-truth-manifest`. The table is kept in the profile as an optional `[simulation]` table and therefore
+  in drafts. New modules `wizard/simtable.py`, `wizard/simgrade.py`, `wizard/simmeta.py`, `gui/launch_wizard/page_simulation.py`;
+  new help page `simulation` and manual section 2.2 ("Setting up a simulation run"). No command-line option was added or removed.
+- **Simulation step: grade at the end of the run, or grade later.** "Grade later" makes the run without any grading option and
+  writes the exact `fillet score-simulation` command (and a small file next to the manifest) that grades it afterwards. This is
+  NOT a blind benchmark, and the page, help and manual say so: read names carry the source accession and are stored in the run's
+  tables and `.fillet` files, and a later grade is approximate and not comparable with grading at the end of the run (raw calls
+  only, no final-gated tables, no duplicate-read accounting). The radio button is labelled "Grade later (the run is not given the
+  truth)". The grading options of such a run are kept only under `[simulation.blind_options]` in the saved profile, so an older
+  Fillet or `fillet run --profile` cannot emit them and grade the run itself; an unknown `[simulation] grading` value is reported
+  instead of silently meaning "at the end of the run".
+- **Simulation step: "Describe how it was simulated" and a checker.** A small form records the simulator, read layout and length,
+  fragment-length distribution, damage model and rates, coverage and notes, and writes the two-column file that
+  `--simulation-metadata` reads. A "Paste a command" box reads a `gargammel` or `art_illumina` command line, fills only the fields
+  it is sure about (art_illumina long forms such as `--paired` included; gargammel `--minsize`/`--maxsize`) and lists every flag it
+  did not use. "Check the simulation" resolves every accession (NT accession index, then the table's own taxids and names) and
+  previews read names; it runs in the background, is linear in the table size, and reports lines as `OK`, `!` (warning) or
+  `x` (error).
+
+### Fixed
+
+- **Launch wizard: Save (bottom right) now opens a real Save as dialog and says what it wrote.** It used to ask only for a
+  folder, so there was no way to type a file name and no sign afterwards of what had been saved. The dialog is titled "Save the
+  run profile as", starts at `<run name>.fillet_run.toml`, and the name you type becomes the run name, so the launch script,
+  README and manifest are named to match and are written next to it. Replacing another run's files still asks first. A list of
+  every file written (with Open folder and Copy path) is shown afterwards, and the Launch page status line names the profile.
+- **Launch wizard: the template and simulation-manifest saves also ask for a file name (Save as).** "Write a template file..."
+  and the simulation page's folder question were folder choosers; they now start with the default file name, the design table
+  is written beside a manifest under the same stem, and the full paths written are listed. Single-file saves (fossil table,
+  plausibility region, commands, metadata export) keep their status line and now carry the full path in its tooltip.
+- **`--simulation-strict` now reaches the scoring step of `fillet batch`, `fillet metagenome` and `fillet batch-metagenome`.** It
+  used to be forwarded only to the run-start check; during per-library scoring strict was silently off.
+- **Strict never discards finished work at scoring time.** Strict stays fatal at preflight. When scoring finds unresolved truth,
+  or cannot grade a library at all (for example a real library in a simulation batch, resolved fraction below the minimum), the
+  normal outputs, `simulation_unresolved_truth.tsv` and the `.fillet` file are still written, the failure is recorded in
+  `pipeline_summary.json` and the `.fillet` provenance, the remaining libraries run, and the command exits with status 1 at the end.
+  The failure survives a resume: a rerun that skips a completed library reads it back from `batch_progress.json` and still exits
+  non-zero. Behaviour with strict off is unchanged.
+- **Wrong help text for the simulation truth manifest.** The manifest maps the accessions of the simulated source sequences (not
+  read names) to taxa, and is tried after the NT accession index; the minimum resolution fraction counts distinct accessions.
+  Corrected in the wizard catalogue, options reference, schema descriptions, command-line help and manual.
+- **Wizard: the simulated-dataset tick box was hidden under the sample table, and Full screen (F11) did nothing on some displays.**
+  The box now sits at the top of the Samples step in every workflow, with a note that it adds the Simulation step, and shows the
+  manifest and metadata file boxes there. The button is now "Fill this monitor (F11)": it makes the wizard fill the ONE real monitor
+  it is on (asked of the X server, so two monitors that a remote display shows as one wide screen are not spanned), keeping the
+  title bar. The wizard is a plain top-level window (not a dialog-type one), a second press restores the exact earlier size, position
+  and maximised state, both buttons and the menu entry stay in step, it works from every page, and it says so on screen when the
+  window manager does not let the window fill the monitor.
+- **Wizard: templates and format help for the two simulation files.** Create template buttons (Samples and Simulation steps) write
+  a ready-to-edit ground-truth manifest (with a README), simulation metadata and design table that load through the engine's own readers;
+  a picked file that lacks required columns is reported by name; Format help lists the columns.
+- **Duplicate manifest rows no longer overwrite silently.** An accession listed more than once with conflicting truth prints a
+  warning listing both rows and is an error at the preflight under `--simulation-strict`. The later row is still the one used.
+
+### Changed
+
+- **Alignment window: orange reads, taller rows, solid blocks when zoomed out.** The aligned part of each read is now drawn
+  orange (the old default was blue for the forward strand; the reverse strand is a lighter orange, unresolved reads stay grey),
+  distinct from the mismatch, damage (C to T red, G to A purple) and insertion (green) colours, in the light and dark themes.
+  Default row heights are larger (Compact 8, Normal 12, Expanded 17 px per read; the View menu row height still chooses). Between
+  0.22 and 0.6 pixels per base, reads that touch within 1.5 px in a lane are merged into one block, so dense stretches read as
+  solid blocks (every read in view counts, none is sampled away); the depth view below 0.22 px/bp is also orange. Zoomed in, each
+  read is still its own box. No data loading or classification change.
+- **Simulation grading settings live in one place in the launch wizard** (the Simulation step; Strict also stays on Advanced).
+  The duplicate "Simulation grading" section on the Compute page is removed. Saved profiles and drafts that carry any
+  `simulation-*` key load, round-trip and launch as before.
+- **Packaging.** `pyproject.toml` declares the licence as the SPDX expression `AGPL-3.0-or-later` (requires setuptools 77 or newer
+  to build).
+
+### Documentation
+
+- **Benchmark section rebased onto the preprint.** The README "How well does it work?" section (replacing the old
+  TAS / TAS-FN / Recall / Divergence table), the new docs/BENCHMARK.md (comparison tables, evidence-tier precision, cost, limits;
+  five figures under docs/assets/benchmark/), docs/DESIGN.md, FILLET_MANUAL.md and docs/INSTALLATION.md now carry the preprint's
+  fourteen-library numbers, and say where the benchmark has limits.
+- **Wizard-first tutorial.** The README quick start and docs/GETTING_STARTED.md lead with the launch wizard (page-by-page
+  tutorial with four screenshots, then the same run on the command line); docs/WIZARD.md names the Welcome page controls;
+  docs/READING_RESULTS.md mentions `--no-t1-guard` and the user-set T6 mark.
+
+### Not changed (documented limit)
+
+- Grading later cannot match grading at the end of the run, because the run only writes the list of duplicate-dropped reads and
+  the final-gated scoring tables when it is made with `--simulation`. Making `fillet score-simulation` equivalent would be an
+  engine change and is not part of this release.
+
 ## [1.1.1] - 2026-12-07
 
 Classification and evidence-tier output are identical to 1.1.0 at default settings (verified on the Yukon and Ontario

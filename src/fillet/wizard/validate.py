@@ -401,6 +401,9 @@ def _rule_issues(state: WizardState, ns: Optional[argparse.Namespace], cat: Cata
                           page=page, field=rec.id, source="catalogue")]
         return []
     if rule.startswith("requires:"):
+        from . import simgrade
+        if rec.id in simgrade.GRADING_OPTIONS and simgrade.is_blind(state):
+            return []         # a blind run is made without the grading options; they are used later by score-simulation
         wanted = [cat.find(x) for x in rule[9:].split("|")]
         wanted = [w for w in wanted if w is not None]
         if wanted and not any(_truthy_set(_effective(state, ns, w)) for w in wanted):
@@ -912,6 +915,68 @@ def _site_issues(state: WizardState, tiers: Sequence[str]) -> List[Issue]:
     return out
 
 
+# ------------------------------------------------------------------------------------------ simulation
+
+def _simulation_issues(state: WizardState, sheet: Optional[Sheet], tiers: Sequence[str]) -> List[Issue]:
+    """Checks of the simulation truth table of a run whose data are marked as simulated (the table the Simulation page keeps).
+
+    The same row checks the page shows (:func:`fillet.wizard.simtable.validate`, without the taxonomy, which only the page
+    loads), so an error in the table blocks Save and launch like any other error. The page itself says when the taxonomy
+    could not check the names."""
+    from . import simtable as st
+    if state.workflow not in ("batch", "metagenome", "classify") or not state.options.get("simulation"):
+        return []
+    table = dict(getattr(state, "simulation", None) or {})
+    grid = st.table_from_state(table)
+    libs: List[str] = []
+    if sheet is not None:
+        col = st.column_of(sheet.columns, "library_id")
+        if col is not None:
+            libs = [str(r[col]).strip() for r in sheet.rows if col < len(r) and str(r[col]).strip()]
+    out: List[Issue] = []
+    rows = st.content_rows(grid)
+    for p in st.validate(grid, libraries=libs, note_unchecked=False):
+        text = ("row %d: %s" % (p.row + 1, p.text)) if p.row is not None else p.text
+        out.append(issue("SIM_TABLE_ERROR" if p.severity == "error" else "SIM_TABLE_WARNING", text, page="simulation",
+                         field="sheet", row=p.row, source="simulation"))
+    manifest = str(state.options.get("simulation-ground-truth-manifest") or "")
+    has_acc = any(st.split_accessions(str(v.get("accessions", ""))) for v in (table.get("taxa") or {}).values()
+                  if isinstance(v, Mapping))
+    from . import simgrade, simmeta
+    if simgrade.is_blind(state) and not manifest and not has_acc and not state.options.get("simulation-nt-index"):
+        out.append(issue("SIM_BLIND_NO_TRUTH", "this is a blind simulation, but it has no truth manifest and no NT accession index, so "
+                         "there is nothing to grade with later; list the taxa with their accessions on the Simulation step, or name "
+                         "a manifest or an index", page="simulation", field="grading", source="simulation"))
+    form = simmeta.form_from_state(table)
+    for p in simmeta.problems(form):
+        out.append(issue("SIM_META_WARNING", p.text, page="simulation", field="metadata", source="simulation"))
+    if TIER_MEDIUM in tiers and form:
+        meta_file = str(table.get(simmeta.METADATA_FILE_KEY) or "")
+        if not meta_file or not os.path.isfile(os.path.expanduser(meta_file)):
+            out.append(issue("SIM_META_NOT_WRITTEN", "the simulation metadata form is filled in but has not been written to a file, so "
+                             "the run would not record it; open the Simulation step and use Write the metadata file, or go Next with a "
+                             "folder chosen", page="simulation", field="metadata", source="simulation"))
+    if not rows:
+        if not manifest:
+            out.append(issue("SIM_TABLE_EMPTY", "the data are marked as simulated, but no taxon is listed on the Simulation step "
+                             "and no truth manifest is named; list the simulated taxa, or turn the simulation mark off",
+                             page="simulation", field="sheet", source="simulation"))
+        return out
+    if not getattr(state, "sim_taxa_checked", False):
+        files = "" if (state.options.get("nodes") and state.options.get("names")) else \
+            " (no NCBI taxonomy is set on the Databases step, so they cannot be checked at all)"
+        out.append(issue("SIM_TAXA_UNCHECKED", "taxon names not checked yet; open the Simulation step: it loads the taxonomy and checks "
+                         "every name and taxid of the table%s" % files, page="simulation", field="sheet", source="simulation"))
+    if TIER_MEDIUM in tiers and not st.error_count(st.validate(grid, libraries=libs, note_unchecked=False)):
+        written = [str(table.get("manifest") or ""), str(table.get("design_table") or "")]
+        needed = [w for i, w in enumerate(written) if i == 1 or has_acc]
+        if any(not w or not os.path.isfile(os.path.expanduser(w)) for w in needed):
+            out.append(issue("SIM_NOT_WRITTEN", "the truth table has not been written to files (the manifest and the design table), "
+                             "so the run would not use it; open the Simulation step and use Write files, or go Next with a folder "
+                             "chosen", page="simulation", field="folder", source="simulation"))
+    return out
+
+
 # -------------------------------------------------------------------------------------- heavy tier
 
 def _run_with_timeout(func: Callable[[], Any], seconds: int) -> Any:
@@ -1042,6 +1107,8 @@ def validate(
         if plausmodel.regional_table_missing(state):
             issues.append(issue("PLAUSIBILITY_REGIONAL_NO_TABLE", plausmodel.REGIONAL_NO_TABLE_MESSAGE, page="plausibility",
                                 field=plausmodel.REGIONAL_ID, fix=plausmodel.REGIONAL_NO_TABLE_FIX, source="plausibility"))
+    if state.workflow not in PREPARE_WORKFLOWS and state.workflow != SITE_WORKFLOW:
+        issues.extend(timer.run("simulation", lambda: _simulation_issues(state, sheet, tiers)))
     if state.workflow not in PREPARE_WORKFLOWS:
         issues.extend(timer.run("options", lambda: _option_issues(state, ns, tiers)))
         if ns is not None:

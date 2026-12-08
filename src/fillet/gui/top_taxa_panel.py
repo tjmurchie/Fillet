@@ -14,11 +14,12 @@ from typing import Dict, List, Optional, Set, Tuple
 try:
     from qtpy.QtWidgets import (
         QWidget, QVBoxLayout, QHBoxLayout, QLabel, QScrollArea, QFrame,
-        QLineEdit, QSizePolicy, QPushButton, QComboBox,
+        QLineEdit, QSizePolicy, QPushButton, QComboBox, QGridLayout,
         QTreeWidget, QTreeWidgetItem, QHeaderView, QAbstractItemView, QApplication,
+        QSlider,
     )
     from qtpy.QtGui import QColor, QFont, QBrush, QCursor
-    from qtpy.QtCore import Qt, Signal, QTimer, QObject, QThread
+    from qtpy.QtCore import Qt, Signal, QTimer, QObject, QThread, QEvent, QSettings
 except ImportError:
     raise
 
@@ -100,6 +101,49 @@ _COL_TOOLTIPS = [
     "see the spider chart's C and A. Sub-rows show assembly readiness A-D instead (a different scale).",
 ]
 
+# Column-width sliders (2026-12-07).  Per column: (slider min, slider max, slider value shown while the column is automatic).
+# Name is "Stretch" by default and rank/reads/T are "ResizeToContents"; moving a slider overrides that column with a fixed width
+# (Name then still grows to fill the dock when the dock is wider than the width asked for), Reset returns every column to automatic.
+_COL_SLIDER_RANGES: List[Tuple[int, int, int]] = [(60, 400, 160), (30, 160, 60), (30, 120, 50), (18, 60, 28)]
+_COL_WIDTHS_KEY = "topTaxa/columnWidths"        # "name=200,rank=70" -- only the columns the user has overridden
+
+
+def _encode_widths(widths: Dict[int, int]) -> str:
+    return ",".join(f"{_COL_HEADERS[c].lower()}={int(w)}" for c, w in sorted(widths.items()) if 0 <= c < len(_COL_HEADERS))
+
+
+def _decode_widths(text) -> Dict[int, int]:
+    out: Dict[int, int] = {}
+    names = [h.lower() for h in _COL_HEADERS]
+    for part in str(text or "").split(","):
+        key, _, val = part.partition("=")
+        key = key.strip().lower()
+        try:
+            w = int(val)
+        except ValueError:
+            continue
+        if key in names:
+            col = names.index(key)
+            lo, hi, _d = _COL_SLIDER_RANGES[col]
+            out[col] = max(lo, min(hi, w))
+    return out
+
+
+class _NameFillFilter(QObject):
+    """Keeps the Name column at max(chosen width, whatever is left of the viewport) so it still stretches when the dock grows."""
+
+    def __init__(self, panel, tree):
+        super().__init__(tree)
+        self._panel, self._tree = panel, tree
+
+    def eventFilter(self, obj, ev):
+        if ev.type() == QEvent.Resize:
+            try:
+                self._panel._fit_name_column(self._tree)
+            except Exception:
+                pass
+        return False
+
 
 # ── panel ─────────────────────────────────────────────────────────────────────
 
@@ -129,6 +173,13 @@ class TopTaxaPanel(QWidget):
         self._stats_token: int = 0
         self._stats_jobs: dict = {}
         self._stats_items: dict = {}
+        self._trees: list = []                       # live kingdom trees (column-width sliders resize their headers)
+        self._col_widths: Dict[int, int] = {}        # user-chosen fixed widths; absent column = automatic
+        self._col_sliders: list = []
+        try:
+            self._col_widths = _decode_widths(QSettings("TackleBox", "Fillet").value(_COL_WIDTHS_KEY, ""))
+        except Exception:
+            self._col_widths = {}
         self._build_ui()
 
     # ── public API ─────────────────────────────────────────────────────────
@@ -189,8 +240,51 @@ class TopTaxaPanel(QWidget):
         )
         self._search.textChanged.connect(self._on_search)
         search_row.addWidget(self._search, 1)
+        self._cols_btn = QPushButton("Columns")
+        self._cols_btn.setCheckable(True)
+        self._cols_btn.setToolTip("Show sliders to set the width of each column (you can also drag the header edges).")
+        self._cols_btn.setStyleSheet(
+            f"QPushButton {{ background: {_C_HDR}; color: {_C_TEXT}; border: 1px solid {_C_BDR}; border-radius: 3px; "
+            "font-size: 8pt; padding: 2px 6px; } "
+            f"QPushButton:checked {{ background: {_C_BDR}; }}"
+        )
+        self._cols_btn.toggled.connect(lambda on: self._cols_row.setVisible(bool(on)))
+        search_row.addWidget(self._cols_btn)
         search_row.addWidget(ExplainerButton("toptaxa.table"))      # W41a
         outer.addLayout(search_row)
+
+        # Collapsible column-width row: one slider per column + Reset.
+        self._cols_row = QFrame()
+        self._cols_row.setStyleSheet(
+            f"QFrame {{ background: {_C_HDR}; border: 1px solid {_C_BDR}; border-radius: 3px; }} "
+            f"QLabel {{ color: {_C_DIM}; font-size: 7pt; border: none; background: transparent; }}"
+        )
+        grid = QGridLayout(self._cols_row)
+        grid.setContentsMargins(4, 2, 4, 2)
+        grid.setSpacing(4)
+        for col, (lo, hi, dflt) in enumerate(_COL_SLIDER_RANGES):
+            lbl = QLabel(_COL_HEADERS[col])
+            lbl.setToolTip(_COL_TOOLTIPS[col])
+            sl = QSlider(Qt.Horizontal)
+            sl.setRange(lo, hi)
+            sl.setValue(self._col_widths.get(col, dflt))
+            sl.setToolTip(f"Width of the {_COL_HEADERS[col]} column in pixels ({lo}-{hi}). Reset returns it to automatic.")
+            sl.setMinimumWidth(30)
+            sl.valueChanged.connect(lambda v, c=col: self._on_col_slider(c, v))
+            grid.addWidget(lbl, col // 2, (col % 2) * 2)
+            grid.addWidget(sl, col // 2, (col % 2) * 2 + 1)
+            self._col_sliders.append(sl)
+        self._reset_btn = QPushButton("Reset")
+        self._reset_btn.setToolTip("Return every column to its automatic width.")
+        self._reset_btn.setStyleSheet(
+            f"QPushButton {{ background: {_C_BG}; color: {_C_TEXT}; border: 1px solid {_C_BDR}; border-radius: 3px; "
+            "font-size: 7pt; padding: 1px 5px; }"
+        )
+        self._reset_btn.clicked.connect(self.reset_column_widths)
+        grid.addWidget(self._reset_btn, 0, 4, 2, 1)
+        self._cols_row.setVisible(bool(self._col_widths))
+        self._cols_btn.setChecked(bool(self._col_widths))
+        outer.addWidget(self._cols_row)
 
         # Scroll area contains kingdom sections
         self._scroll = QScrollArea()
@@ -244,6 +338,7 @@ class TopTaxaPanel(QWidget):
         QTimer.singleShot(50, self._refresh_display)
 
     def _refresh_display(self) -> None:
+        self._trees = []
         content = QWidget()
         content.setStyleSheet(f"background: {_C_BG};")
         vbox = QVBoxLayout(content)
@@ -339,6 +434,9 @@ class TopTaxaPanel(QWidget):
             "font-size: 7pt; border: none; padding: 2px; }"
         )
         tree.setUniformRowHeights(True)
+        tree.viewport().installEventFilter(_NameFillFilter(self, tree))
+        self._trees.append(tree)
+        self._apply_widths_to_tree(tree)
 
         for node in rows:
             item = QTreeWidgetItem(tree)
@@ -351,6 +449,61 @@ class TopTaxaPanel(QWidget):
         tree.itemDoubleClicked.connect(self._on_row_dbl_clicked)
         tree.setMinimumHeight(min(len(rows), _MAX_PER_KINGDOM) * 21 + 26)
         return tree
+
+    # ── column-width sliders ─────────────────────────────────────────────────
+
+    def column_widths(self) -> Dict[int, int]:
+        """User-chosen fixed widths (column index -> px); columns not listed are automatic."""
+        return dict(self._col_widths)
+
+    def _apply_widths_to_tree(self, tree: QTreeWidget) -> None:
+        hdr = tree.header()
+        for col in range(len(_COL_HEADERS)):
+            if col in self._col_widths:
+                hdr.setSectionResizeMode(col, QHeaderView.Interactive)
+                hdr.resizeSection(col, self._col_widths[col])
+            else:
+                hdr.setSectionResizeMode(col, QHeaderView.Stretch if col == 0 else QHeaderView.ResizeToContents)
+        self._fit_name_column(tree)
+
+    def _fit_name_column(self, tree: QTreeWidget) -> None:
+        """With a fixed Name width, let the column still absorb spare viewport width (the Stretch behaviour)."""
+        if 0 not in self._col_widths:
+            return
+        hdr = tree.header()
+        others = sum(hdr.sectionSize(c) for c in range(1, hdr.count()))
+        want = max(self._col_widths[0], tree.viewport().width() - others)
+        if hdr.sectionSize(0) != want:
+            hdr.resizeSection(0, want)
+
+    def _on_col_slider(self, col: int, value: int) -> None:
+        self._col_widths[col] = int(value)
+        self._trees = [t for t in self._trees if _alive(t)]
+        for tree in self._trees:
+            self._apply_widths_to_tree(tree)
+        self._save_widths()
+
+    def reset_column_widths(self) -> None:
+        self._col_widths = {}
+        for col, sl in enumerate(self._col_sliders):
+            sl.blockSignals(True)
+            sl.setValue(_COL_SLIDER_RANGES[col][2])
+            sl.blockSignals(False)
+        self._trees = [t for t in self._trees if _alive(t)]
+        for tree in self._trees:
+            self._apply_widths_to_tree(tree)
+        self._save_widths()
+
+    def _save_widths(self) -> None:
+        try:
+            st = QSettings("TackleBox", "Fillet")
+            if self._col_widths:
+                st.setValue(_COL_WIDTHS_KEY, _encode_widths(self._col_widths))
+            else:
+                st.remove(_COL_WIDTHS_KEY)
+            st.sync()
+        except Exception:
+            pass
 
     def _add_dummy_child(self, item: QTreeWidgetItem) -> None:
         dummy = QTreeWidgetItem(["Loading…"])
@@ -621,6 +774,14 @@ def _index_nodes_by_taxid(node: dict, out: Dict[str, dict]) -> None:
         out[taxid] = node
     for child in node.get("children") or []:
         _index_nodes_by_taxid(child, out)
+
+
+def _alive(widget) -> bool:
+    try:
+        widget.objectName()
+        return True
+    except RuntimeError:
+        return False
 
 
 def _fmt_reads(n: int) -> str:

@@ -187,6 +187,96 @@ TIPS: Dict[str, Entry] = {
         "Adds the typed taxon to the table with the chosen scope, ages, evidence and source.",
         "", "A record for chosen samples adds one row per ticked sample.", "Press it once for each taxon."),
 
+    # ---- simulation page
+    "simulation/taxon to add": (
+        "A simulated organism to add: start typing a scientific name or an NCBI taxid and pick a match from the list.",
+        "Picking a match fills in the scientific name and the taxid, so the truth is written exactly.",
+        "Without a taxonomy on the Databases page the text is added as typed and cannot be checked.",
+        "Use it to list the organisms one by one; paste rows instead when they are already in a spreadsheet."),
+    "simulation/add taxon": (
+        "Adds the typed organism as a new row of the table, with its name and taxid filled in from the lookup.", "",
+        "The accessions, read counts and damage are filled in the table afterwards.", "Press it once for each organism."),
+    "simulation/load file...": (
+        "Reads a design table or a ground-truth manifest (TSV, CSV or XLSX) into the table.",
+        "A manifest or table you already have does not have to be typed in again.",
+        "The table is replaced after a question. A manifest with one accession per row becomes one row per taxon. The file is not changed.",
+        "Use it when the simulation was already documented in a file."),
+    "simulation/load samples manifest": (
+        "Reads the ground-truth manifest that the Samples page names into the table.", "",
+        "The table is filled from the file; the file is not changed.", "Use it when you picked a manifest on the Samples page first."),
+    "simulation/paste rows": (
+        "Adds the rows copied from a spreadsheet (tab-separated) or a CSV in the clipboard to the end of the table. A header line "
+        "matches the columns by name.", "",
+        "Without a header line the cells are taken in the order name, taxid, group, accessions, read pairs, percent, damage, notes.",
+        "Use it for a list that already exists in a spreadsheet."),
+    "simulation/add row": ("Adds an empty row at the end of the table.", "", "", ""),
+    "simulation/remove rows": ("Removes the selected rows from the table (Undo brings them back).", "",
+                               "The files change only when they are written.", ""),
+    "simulation/clear table": ("Removes every row from the table after a question (Undo brings them back).", "", "", ""),
+    "simulation/look up taxa": (
+        "Fills a missing taxid from a name that matches one taxon, and a missing name from a taxid, using the NCBI taxonomy of this run.",
+        "A taxid is what grading compares with.", "A name that matches no taxon, or several, is left as it is and listed as a problem.",
+        "Use it after pasting names without taxids."),
+    "simulation/undo": ("Undoes the last change to the table (Ctrl+Z).", "", "", ""),
+    "simulation/redo": ("Redoes the change you undid (Ctrl+Y).", "", "", ""),
+    "simulation/write files": (
+        "Writes the ground-truth manifest and the design table into the folder and points the run at the manifest.",
+        "The run reads files, so the table only counts once it is written.",
+        "After the first write, later changes to the table are written to the same files as you make them.",
+        "Use it once the table is complete."),
+
+    "simulation/1 taxa": ("Scrolls to block 1, the table of simulated taxa.", "", "Nothing is changed.", "Use it on this long page."),
+    "simulation/2 files": ("Scrolls to block 2, where the manifest and design table are written.", "", "Nothing is changed.",
+                           "Use it on this long page."),
+    "simulation/3 grading": ("Scrolls to block 3, the grading choice and its settings.", "", "Nothing is changed.", "Use it on this long page."),
+    "simulation/4 check": ("Scrolls to block 4, the check of the simulation.", "", "Nothing is changed.", "Use it on this long page."),
+    "simulation/5 describe": ("Scrolls to block 5, the form that describes how the reads were made, and opens it.", "",
+                              "Nothing is changed.", "Use it on this long page."),
+    "simulation/grade at the end of the run": (
+        "The run grades its own calls against the truth when it finishes.",
+        "It gives the grades without a second step.", "The run sees the grading options, so it is not blind.",
+        "Use it for ordinary simulation runs."),
+    "simulation/grade later (the run is not given the truth)": (
+        "Makes the run without any grading option, and writes the command that grades it afterwards.",
+        "The run does not read or apply the truth; the manifest is not an input of the run.",
+        "Read names still carry the accession, and a later grade is approximate: raw calls only, not comparable with grading at the end.",
+        "Use it when you want the run itself made without the truth (this is not a blind benchmark: see the note on the page)."),
+    "simulation/grade later command": (
+        "The exact fillet score-simulation command that grades this run later.",
+        "It is also written to a small file next to the manifest.", "It is only shown here; the wizard never runs it.",
+        "Copy it and run it once per library after the run."),
+    "simulation/copy": ("Copies the grade-later command to the clipboard.", "",
+                        "Nothing is run by copying it.", "Paste it in a terminal after the run has finished."),
+    "simulation/go to the databases step": (
+        "Opens the Databases step, where the NT folder is chosen.",
+        "The simulation NT index is looked for next to the NT folder.",
+        "The index itself is built in the Set up databases mode (step 3), not on the Databases step.",
+        "Use it when the status line says the index is not built or not found."),
+    "simulation/use the index found": (
+        "Names the index found next to the NT folder as the simulation NT index.",
+        "Grading uses the index only when it is named.", "", "Use it when the status line reports an index that is not yet named."),
+    "simulation/check the simulation": (
+        "Looks every accession of the table up and, when reads files are chosen, reads their first 2,000 names.",
+        "It shows before the run whether the truth can be resolved and whether the read headers match the table.",
+        "It runs in the background and changes nothing.",
+        "Use it before a long run."),
+    "simulation/simulator command": (
+        "The gargammel or art_illumina command line that made the reads. Paste it here.",
+        "It saves typing the settings again.", "Nothing is run. The text is kept in the profile and in the record file.",
+        "Use it together with the Read the command button."),
+    "simulation/read the command": (
+        "Fills the metadata form from the pasted command, using only the flags it is sure about.",
+        "It lists what it filled and each flag it did not use, with the reason, and never guesses a value.",
+        "Fields the command does not mention stay as they are; a command from another program fills nothing.",
+        "Use it after pasting the command, then check the values."),
+    "simulation/clear the form": (
+        "Empties every field of the metadata form and the pasted command.", "",
+        "The file written earlier stays on disk, but the run no longer uses it.", "Use it to start the description again."),
+    "simulation/write the metadata file": (
+        "Writes the metadata form to its file in the folder of block 2 and points the run at it.",
+        "The run reads a file, so the form only counts once it is written.",
+        "After the first write, later changes are written to the same file as you make them.", "Use it once the form is filled in."),
+
     # ---- table viewer window and the buttons that open it
     "*/view / edit table...": (
         "Opens the table in a window where you can scroll through every row, filter, sort and edit cells.",

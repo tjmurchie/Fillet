@@ -66,9 +66,9 @@ def _walk(win):
 # ------------------------------------------------------------------------------------------ page order
 
 def test_page_ids_cover_every_design_page():
-    assert list(ID) == ["tutorial", "welcome", "mode", "prepare_dbs", "site", "databases", "samples", "map", "fossil", "plausibility",
-                        "key-decisions", "advanced", "compute", "review", "launch"]
-    assert sorted(PAGE_ORDER) == list(range(15))
+    assert list(ID) == ["tutorial", "welcome", "mode", "prepare_dbs", "site", "databases", "samples", "simulation", "map", "fossil",
+                        "plausibility", "key-decisions", "advanced", "compute", "review", "launch"]
+    assert sorted(PAGE_ORDER) == list(range(16))
     assert ID["tutorial"] == 0 and ID["welcome"] == 1
 
 
@@ -567,7 +567,7 @@ def test_save_writes_the_expected_files_into_the_chosen_folder(make_window, tmp_
     state = gold.batch_minimal()
     win = make_window(state)
     target = tmp_path / "files"
-    monkeypatch.setattr(window_module.QFileDialog, "getExistingDirectory", staticmethod(lambda *a, **k: str(target)))
+    monkeypatch.setattr(window_module, "save_dialog", lambda *a, **k: (str(target / "minimal.fillet_run.toml"), ""))
     win.restart()
     win.state.description = "edited before saving"
     win._mark_dirty()
@@ -584,7 +584,7 @@ def test_save_writes_the_expected_files_into_the_chosen_folder(make_window, tmp_
 
 def test_save_cancelled_writes_nothing(make_window, tmp_path, monkeypatch):
     win = make_window(gold.batch_minimal())
-    monkeypatch.setattr(window_module.QFileDialog, "getExistingDirectory", staticmethod(lambda *a, **k: ""))
+    monkeypatch.setattr(window_module, "save_dialog", lambda *a, **k: ("", ""))
     assert win.save() is None
     assert win.is_dirty() is False
     assert list(tmp_path.iterdir()) == []
@@ -606,7 +606,7 @@ def test_save_button_is_not_finish_and_is_wired(make_window, tmp_path, monkeypat
     assert save_button.text() == "Save"
     assert save_button is not win.button(QWizard.WizardButton.FinishButton)
     folder = tmp_path / "viabutton"
-    monkeypatch.setattr(window_module.QFileDialog, "getExistingDirectory", staticmethod(lambda *a, **k: str(folder)))
+    monkeypatch.setattr(window_module, "save_dialog", lambda *a, **k: (str(folder / "minimal.fillet_run.toml"), ""))
     win.restart()
     save_button.click()
     assert (folder / "minimal.fillet_run.toml").is_file()
@@ -653,7 +653,7 @@ def test_close_when_dirty_save_writes_then_closes(make_window, monkeypatch, tmp_
     asked = _answer(monkeypatch, "Save")
     win = make_window(gold.batch_minimal())
     win.show()
-    monkeypatch.setattr(window_module.QFileDialog, "getExistingDirectory", staticmethod(lambda *a, **k: str(tmp_path)))
+    monkeypatch.setattr(window_module, "save_dialog", lambda *a, **k: (str(tmp_path / "minimal.fillet_run.toml"), ""))
     win._mark_dirty()
     win.reject()
     assert asked and not win.isVisible()
@@ -720,7 +720,7 @@ def test_help_menu_entries_and_f1_and_diagnostics(make_window):
     win = make_window()
     win.restart()
     labels = [a.text() for a in win._help_menu.actions() if a.text()]
-    assert labels == ["Manual overview", "Glossary", "Keyboard shortcuts", "Full screen (F11)", "Copy diagnostics", "Open log folder"]
+    assert labels == ["Manual overview", "Glossary", "Keyboard shortcuts", "Fill this monitor (F11)", "Copy diagnostics", "Open log folder"]
     win.show_shortcuts()
     assert "Ctrl+PgDown" in win.current_page().help_panel.plain_text()
     win.show_help_for_focus()

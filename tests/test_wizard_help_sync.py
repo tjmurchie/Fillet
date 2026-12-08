@@ -38,7 +38,7 @@ FORBIDDEN = [
     re.compile(r"\b(?:tyler|murchie|claude|anthropic)\b", re.I),
 ]
 TOPICS = ("overview", "stage0", "stage1", "stage2", "stage3", "stage4", "stage5", "mode", "samples", "databases",
-          "prepare_dbs", "site", "plausibility", "key_decisions", "advanced", "compute", "review", "launch", "reports")
+          "prepare_dbs", "simulation", "site", "plausibility", "key_decisions", "advanced", "compute", "review", "launch", "reports")
 
 
 @pytest.fixture(scope="module")
@@ -182,7 +182,7 @@ def test_every_catalogue_manual_topic_exists():
 def test_every_wizard_page_has_an_intro():
     window = (REPO_ROOT / "src" / "fillet" / "gui" / "launch_wizard" / "window.py").read_text(encoding="utf-8")
     keys = re.findall(r'^\s*\(\d+, "([a-z_-]+)"', window, flags=re.M)
-    assert len(keys) == 15
+    assert len(keys) == 16
     assert keys[0] == "tutorial"
     for key in keys:
         assert helpcore.page_markdown(key) is not None, key

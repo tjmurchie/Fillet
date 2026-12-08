@@ -2,8 +2,9 @@
 
 **For**: new users  
 **Goal**: get you from raw FASTQ to classified results and a working GUI session  
+**Start here**: the launch wizard tutorial in section 1 (after the install steps); sections 2 to 5 give the same steps on the command line  
 **Depth**: practical how-to, not theory — see [FILLET_MANUAL.md](../FILLET_MANUAL.md) for algorithm details  
-**Version**: 1.1.1
+**Version**: 1.1.2
 
 ---
 
@@ -124,7 +125,7 @@ samtools --version
 
 ```bash
 conda activate fillet
-fillet --version          # should print: Fillet 1.1.1
+fillet --version          # should print: Fillet 1.1.2
 fillet versions           # every required program should show a version, not "not found"
 python -c "import qtpy.QtWidgets"   # GUI install only; an ImportError about libharfbuzz: see the note above
 ```
@@ -144,10 +145,13 @@ The three relaxed filters are only there because the toy has a few reads; real r
 a small tree with evidence-tier symbols; click a node for its spider chart. Read [READING_RESULTS.md](READING_RESULTS.md) to
 learn what the symbols mean, then set up the real databases (section 2).
 
-### The quickest way: the launch wizard
+### The recommended way: a first run with the launch wizard
 
-Once Fillet is installed with the GUI packages, the launch wizard sets up and starts a run for you: it asks for
-the samples, databases and a few key decisions, checks everything, and saves a run profile and a launch script.
+The launch wizard is the easiest and safest way to set up a run. It asks for your samples, databases and the few settings
+that matter, checks everything as you go, and saves a run profile and a launch script. It shows you the exact command before
+anything starts, so you always know what will run. It never changes how Fillet classifies reads.
+
+You need Fillet installed with the GUI packages (`pip install -e ".[gui]"`, step 2 above).
 
 ```bash
 fillet wizard                        # opens the wizard window
@@ -155,37 +159,127 @@ fillet wizard my_run.fillet_run.toml # opens it on a saved profile
 fillet wizard --text                 # terminal version; needs no GUI packages
 ```
 
-From the main Fillet window, use **File > New analysis (launch wizard)...** (Ctrl+Shift+N) or the **Run...** button.
-If the GUI packages are missing, `fillet wizard` says so in one line and points to `fillet wizard --text`.
+From the main Fillet window, use **File > New analysis (launch wizard)...** (Ctrl+Shift+N) or the **Run...** button. If the GUI
+packages are missing, `fillet wizard` says so in one line and points to `fillet wizard --text`.
 
-A saved profile can be checked and run without the window: `fillet run --profile my_run.fillet_run.toml --check`.
-The full guide, including the profile format, is in [WIZARD.md](WIZARD.md), and every option with its default and the
-reason for it is in [OPTIONS_REFERENCE.md](OPTIONS_REFERENCE.md). The sections below describe the same steps on the
-command line.
+![The Welcome page of the launch wizard: the step list on the left, what Fillet needs, and the tools found on this computer.](assets/wizard/wizard_01_welcome.png)
 
-**Wizard walkthrough in brief.**
+The steps are listed on the left. Click one to jump to it. A coloured mark beside each step tells you if it has an error or a
+warning. The panel on the right explains the page; press F1 on any setting for its explanation, and Ctrl+K to search every
+setting. **Back** keeps what you typed. The validation panel in the step list shows the errors and warnings for the whole run
+and lets you jump straight to the setting that needs attention. The pages below are in the order you meet them.
 
-1. **Pre-setup and Welcome.** Read what Fillet needs (NCBI nt, NCBI taxonomy, a KrakenUniq screening database and an
-   optional plausibility table) and see which tools were found on this computer. Skip the introduction with
-   `--skip-presetup` (terminal version) once you know it.
-2. **Mode.** Name the run and choose: batch (a sample sheet), single sample, reclassify existing alignments, set up
-   databases, or set up a site (plausibility table only).
-3. **Databases.** Choose the three databases, or pick a matching set from the local registry. The wizard shows snapshot
-   dates and warns when the screening database was not built from the NT snapshot and taxonomy you chose.
-4. **Samples**, **Map** and optionally **Fossil**. Point to the sample sheet and check it as a table; add blank controls,
-   platform and UDG treatment for every library. For a batch, the Map page places the samples on a world map (offline by
-   default) and sets the search area for the plausibility check. Fossil lists organisms already known from the site.
-5. **Plausibility.** Choose none, one curated regional table (recommended when you have one), or per-sample tables built
-   from each site's location and age.
-6. **Key decisions.** Three cards (two for a single sample) with recommended answers: the reference set, damage handling and, for a batch, one shared database. Six more are under "More key decisions" or on the page where they belong. Leaving every card alone keeps Fillet's defaults.
-7. **Advanced and Compute.** Every other option (filter box on top; Ctrl+K searches all settings) and the thread count
-   and output folder.
-8. **Review.** Shows the settings that differ from the defaults and why, the readiness checks (missing programs, memory,
-   disk) and previews of the files that will be written. Errors block saving.
-9. **Save and launch.** Saves `<name>.fillet_run.toml`, `launch_<name>.sh` and a README, then starts the run in a screen
-   session (recommended), in the background with nohup, in a terminal window, in the wizard window, or not at all. Follow
-   it later with `fillet batch-status --outdir DIR` or `fillet wizard --monitor`, and open the finished `.fillet`
-   database with `fillet gui` (section 7).
+**1. Pre-setup and Welcome.** Pre-setup explains the three databases Fillet needs (NCBI nt, NCBI taxonomy, a KrakenUniq
+screening database) and the optional plausibility table, with rough sizes and times (see the
+[Resources table](INSTALLATION.md#resources)). You can skip it. Welcome lists the tools found on this computer ("Detected on
+this computer"; **Check tools again** looks again, **Show versions** asks each tool for its version). Missing tools do not stop
+you preparing a run on one computer and running it on another. **Open an existing profile...** and the **Recent** links reopen
+an earlier run.
+
+**2. Mode.** Name the run and choose what to do: *Batch of libraries from a sheet (recommended)*, *Single sample*,
+*Reclassify existing alignments*, *Set up databases*, or *Set up a site (plausibility table)*. Choose a batch when you have
+more than one library: the reference database is built once and shared, which saves days.
+
+**3. Set up databases (only if you chose it).** Tick what to download or build and where it goes. The wizard writes a script
+that runs `fillet download-nt`, `fillet update-taxonomy` and `fillet build-kraken-db`, and registers the results. If you
+already have the databases, skip this and go to Databases.
+
+**4. Databases.** Give the folders of the three databases, or press **Use this set** on a matching set from the local registry
+(the screening database together with the NT snapshot and taxonomy it was built from). The page shows snapshot dates and warns
+when the screening database was not built from the NT snapshot and taxonomy you chose. For a batch, keep *One shared RefKing
+database (recommended)*. Choose *Reuse an existing LAST database* only to resume an earlier batch.
+
+![The Databases page: the status of the three databases, the Set up... buttons and the fields for each folder.](assets/wizard/wizard_03_databases.png)
+
+**5. Samples.** For a batch, load the sample sheet (**Load metadata file...**, or start a new sheet or paste from Excel). The
+sheet appears as a table you can edit. The *Libraries* tab holds the columns a run needs (`library_id`, `r1_path`, `r2_path`,
+`platform`); *Full metadata* shows every column. For every library, fill in the platform, the UDG treatment and, if you ran
+them, which libraries are blanks (negative controls). Fillet uses the blanks to flag contaminants, so add them whenever you
+have them. For a single sample you point to the reads (FASTQ, BAM or FASTA) or to existing alignment files instead. If your
+data are simulated reads with known ground truth, tick *This is a simulated dataset with known ground truth*. A **Simulation**
+step then appears right after Samples, where you record what was simulated (the taxa and their reference accessions) and choose
+to grade the run's calls against the truth at the end of the run, or to grade later with `fillet score-simulation`. Grading
+later is not a blind benchmark. This is for benchmarks, not for real samples.
+
+![The Samples page: the sample sheet loaded as an editable table, with the Libraries and Full metadata tabs.](assets/wizard/wizard_02_samples.png)
+
+**6. Map (batch only).** Place the samples on the map and set the area the plausibility check covers. Be generous with the
+area. The map works offline from bundled data; finer detail online is off unless you tick it.
+
+**7. Fossil (optional).** List organisms you already know were at the site from the excavation. Taxa listed here are treated as
+confirmed by the plausibility step.
+
+**8. Plausibility.** Ecological plausibility weighs each taxon by how plausible it is for the site and age. It is on by
+default. Choose *per-sample tables* (built from each sample's location and age; needs the FlyGuide tool and a network
+connection for modern GBIF records), or *one curated regional table* for an offline or exactly repeatable run, or none. **Check
+plausibility setup** tests what the per-sample mode needs without starting anything. If a check fails, the page offers three
+safe alternatives.
+
+**9. Key decisions.** Three cards (two for a single sample) with a recommended answer and the reason: the reference set, how to
+use ancient-DNA damage (default *auto*, which applies damage weighting only to libraries detected as ancient) and, for a batch,
+one shared database. Leaving every card alone keeps Fillet's defaults, which are the ones the benchmark used.
+
+![The Key decisions page: one card per decision, each with a recommended answer and the reason for it.](assets/wizard/wizard_04_key_decisions.png)
+
+**10. Advanced and Compute.** Advanced holds every other option, grouped as in the pipeline, with its default and what it does
+(filter box on top). By default LAST aligns each read over its whole length (`lastal -T 1`), so terminal damage is measured
+rather than clipped away. The evidence-tier settings are here too, including the T1 guard (on by default, with a switch to
+turn it off). Compute sets the threads and the output folder.
+
+**11. Review.** The summary, every setting that differs from the defaults and why, the readiness checks and previews of the
+files that will be written. The checks are the same ones `fillet run --check` runs. **Run full check (slow)** also probes the
+tool versions and the BLAST database. Errors block saving. Warnings need one confirmation.
+
+**12. Save and launch.** Choose a folder. (The Save button at the bottom right of the window opens a Save as dialog instead:
+type the profile's file name and place; the other files are named after it.) **Save** writes `<name>.fillet_run.toml` (the profile), `launch_<name>.sh` and a
+README. **Save and check** (the default) saves, then runs every validation tier. **Show command** displays the exact `fillet`
+command, with a Copy button. **Save and run** starts the run in the way you choose: a `screen` session (recommended; it
+survives logout), in the background with nohup, in a terminal window, in the wizard window, or not at all. It is disabled
+while errors remain.
+
+**Drafts and profiles.** The wizard autosaves a draft of the run you are setting up. After a crash the next start offers
+*Recover your work*. A saved profile can be reopened (`fillet wizard my_run.fillet_run.toml`), checked and run without a window
+(`fillet run --profile my_run.fillet_run.toml --check`) and kept with your results as a record of what you ran. Every save also
+writes a reproducibility manifest. See [WIZARD.md](WIZARD.md) for the profile format, monitoring (`fillet wizard --monitor`),
+resuming and the database registry, and [OPTIONS_REFERENCE.md](OPTIONS_REFERENCE.md) for every option with its default and
+reason.
+
+When the run finishes, open the result with `fillet gui` (section 7): `Libraries/<sample>.fillet` for one sample, or
+`Libraries/Batched-Compare/batch.fltcomp` for a batch.
+
+### The same run from the command line
+
+Everything the wizard does is a plain `fillet` command. This is what the wizard shows on its Review and Save and launch pages
+for a batch and for one sample (paths are examples; the wizard turns `--threads` into a number when it starts the run):
+
+```bash
+fillet batch \
+  --metadata samples.tsv \
+  --blast-db-dir /data/ncbi-nt/nt \
+  --kraken-db /data/kraken/nt_db \
+  --names /data/taxonomy/names.dmp \
+  --nodes /data/taxonomy/nodes.dmp \
+  --threads 32 \
+  --yes \
+  --outdir results
+
+fillet metagenome \
+  --fastq-r1 MySample_R1.fastq.gz \
+  --fastq-r2 MySample_R2.fastq.gz \
+  --sample-id MySample \
+  --blast-db-dir /data/ncbi-nt/nt \
+  --kraken-db /data/kraken/nt_db \
+  --names /data/taxonomy/names.dmp \
+  --nodes /data/taxonomy/nodes.dmp \
+  --threads 32 \
+  --yes \
+  --outdir results/MySample
+```
+
+Settings you did not change are left out, so they keep Fillet's defaults. To see the command for a saved profile without
+running it, use `fillet run --profile my_run.fillet_run.toml --print-command`. The database set-up that the *Set up databases*
+mode writes is the three commands in section 2 (`fillet download-nt`, `fillet update-taxonomy`, `fillet build-kraken-db`).
+Sections 2 to 5 below describe each step on the command line in more detail.
 
 ---
 
@@ -347,6 +441,11 @@ fillet metagenome \
 | Single-end FASTQ | `--fastq-r1 reads.fastq.gz` (omit `--fastq-r2`) |
 | Already trimmed + merged FASTA | `--query merged.fasta` (skips Stage 0 preprocessing) |
 | BAM file (e.g. from nf-core/eager) | `--bam sample.bam` |
+
+### Alignment
+
+LAST aligns each read over its whole length by default (`lastal -T 1`, the `--last-whole-read` setting), so terminal
+deamination is measured rather than clipped away. Pass `--no-last-whole-read` to restore local alignment.
 
 ### Platform flag
 
@@ -1137,8 +1236,9 @@ endogenous content, or any clade where species identity matters.
 
 ### Run deconvolution
 
-Deconvolution runs automatically during `fillet metagenome` (unless `--no-deconvolve` is set).
-To run it after the fact:
+A within-clade deconvolution step runs by default at the end of `fillet metagenome`, `fillet batch` and `fillet classify`
+(skip it with `--no-deconvolve`). It is display only: it shows in the viewer but never changes which taxa are called or
+their evidence tiers. To run the targeted re-analysis after the fact:
 
 ```bash
 fillet deconvolve \

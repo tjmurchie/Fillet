@@ -559,7 +559,7 @@ def test_the_basis_reaches_the_batch_command(tmp_path):
 def test_map_page_is_in_the_batch_flow_after_samples_and_only_for_batch():
     from fillet.gui.launch_wizard.window import KEY_TO_ID, PAGE_ORDER, PAGE_SPECS
     order = [spec[1] for spec in PAGE_SPECS]
-    assert order.index("map") == order.index("samples") + 1
+    assert order.index("map") == order.index("samples") + 2 and order[order.index("samples") + 1] == "simulation"   # the conditional Simulation step sits between
     spec = [s for s in PAGE_SPECS if s[1] == "map"][0]
     assert spec[5] == ("batch",) and KEY_TO_ID["map"] in PAGE_ORDER
     page = MapPage()

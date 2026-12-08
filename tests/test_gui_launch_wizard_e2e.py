@@ -229,7 +229,8 @@ def _walk_and_save(state, folder, monkeypatch):
 
 def _expected_pages(workflow):
     from fillet.gui.launch_wizard.window import PAGE_SPECS
-    return [pid for pid, key, _t, _s, _st, flows in PAGE_SPECS if flows is None or workflow in flows]
+    # the Simulation step is conditional (only when the samples are marked as a simulated dataset): none of these scenarios is
+    return [pid for pid, key, _t, _s, _st, flows in PAGE_SPECS if (flows is None or workflow in flows) and key != "simulation"]
 
 
 @pytest.mark.parametrize("scenario", ["batch_minimal", "metagenome_pe_fastq", "classify_tabular", "prepare_databases"])

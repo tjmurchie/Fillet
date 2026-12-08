@@ -752,6 +752,7 @@ def run_metagenome_pipeline(
     sim_min_resolution_fraction: float = 0.5,
     sim_dedup_dropped_path: Optional[str] = None,
     sim_metadata_file: Optional[str] = None,
+    sim_strict: bool = False,
     after_dedup_override: Optional[int] = None,
     no_damage_plots: bool = False,
     damage_plots_top_n: int = 20,
@@ -2030,6 +2031,7 @@ def run_metagenome_pipeline(
         sim_min_resolution_fraction=sim_min_resolution_fraction,
         sim_dedup_dropped_path=sim_dedup_dropped_path or prep_stats.get("dedup_dropped_path"),
         sim_metadata_file=sim_metadata_file,
+        sim_strict=sim_strict,
         no_damage_plots=no_damage_plots,
         damage_plots_top_n=damage_plots_top_n,
         damage_plots_max_tier=damage_plots_max_tier,
@@ -2096,6 +2098,13 @@ def run_metagenome_pipeline(
     classify_args.t1_guard_off = bool(_overrides.get("t1_guard_off", False))
 
     cmd_classify(classify_args)
+    # --simulation-strict at scoring time: cmd_classify finished writing every
+    # output (and the .fillet) and recorded the failure instead of aborting.
+    # Carried on the result so the caller (run_pipeline) can finish every other
+    # sample and exit non-zero at the END of the run.
+    _sim_strict_failure = getattr(classify_args, "__sim_strict_failure__", None)
+    if _sim_strict_failure:
+        result["simulation_strict_failure"] = str(_sim_strict_failure)
 
     # cmd_classify writes the .fillet flat in outdir; if it landed there instead of
     # Libraries/, move it so the v0.9 directory structure is correct.
@@ -2210,6 +2219,9 @@ def run_metagenome_pipeline(
             # [summary] keys) so popups/tooltips can quote the thresholds this run really used.
             from .evidence_tier import tier_params_for_record as _tier_params
             _params.update(_tier_params(_load_config(config)))
+            if result.get("simulation_strict_failure"):
+                # Only present when --simulation-strict failed at scoring time.
+                _params["simulation_strict_failure"] = str(result["simulation_strict_failure"])
             write_pipeline_params(sqlite_path, "classify", _params)
         except Exception:
             pass  # non-fatal
@@ -2292,6 +2304,8 @@ def run_metagenome_pipeline(
             n_assignment_rows=_n_assignment_rows,
             n_maf_reads=_n_maf_reads,
         )
+        if result.get("simulation_strict_failure"):
+            _ps_dict["simulation_strict_failure"] = str(result["simulation_strict_failure"])
         _ps_path = _dirs.run_dir / "pipeline_summary.json"
         _ps_path.parent.mkdir(parents=True, exist_ok=True)
         _ps_path.write_text(json.dumps(_ps_dict, indent=2, default=str), encoding="utf-8")
@@ -2527,6 +2541,7 @@ class AlignClassifyConfig:
     sim_manifest: Optional[str] = None
     sim_min_resolution_fraction: float = 0.5
     sim_metadata_file: Optional[str] = None
+    sim_strict: bool = False
     no_damage_plots: bool = False
     damage_plots_top_n: int = 20
     damage_plots_max_tier: int = 3
@@ -3716,6 +3731,7 @@ def run_batch_metagenome_pipeline(
     sim_min_resolution_fraction: float = 0.5,
     sim_dedup_dropped_path: Optional[str] = None,
     sim_metadata_file: Optional[str] = None,
+    sim_strict: bool = False,
     no_damage_plots: bool = False,
     damage_plots_top_n: int = 20,
     damage_plots_max_tier: int = 3,
@@ -3889,6 +3905,7 @@ def run_batch_metagenome_pipeline(
         sim_manifest=sim_manifest,
         sim_min_resolution_fraction=sim_min_resolution_fraction,
         sim_metadata_file=sim_metadata_file,
+        sim_strict=sim_strict,
         no_damage_plots=no_damage_plots,
         damage_plots_top_n=damage_plots_top_n,
         damage_plots_max_tier=damage_plots_max_tier,
@@ -4162,6 +4179,9 @@ def run_batch_metagenome_pipeline(
     for _i in range(_n_parallel):
         _slot_pool.put(_i)
 
+    # --simulation-strict failures at scoring time (outputs were still written).
+    _sim_strict_failures: Dict[str, str] = {}
+
     def _run_one(s: Dict) -> tuple:
         sid = s["sample_id"]
         gid = s.get("group_id", "default")
@@ -4174,7 +4194,7 @@ def run_batch_metagenome_pipeline(
             _fos_taxa, _fos_ev = filter_fossil_taxa_for_sample(
                 _fossil_records, s.get("site_name"), s.get("age_BP")
             ) if _fossil_records else (None, [])
-            run_sample_align_classify(
+            _sac_result = run_sample_align_classify(
                 s, align_classify_cfg_aligned,
                 query=screened[sid]["query"],
                 sample_id=sid,
@@ -4191,6 +4211,8 @@ def run_batch_metagenome_pipeline(
                 verbose=(verbose and _n_parallel == 1),
             )
             elapsed = time.time() - t0
+            if (_sac_result or {}).get("simulation_strict_failure"):
+                _sim_strict_failures[sid] = str(_sac_result["simulation_strict_failure"])
             if display is not None:
                 display.slot_done(slot, elapsed, success=True)
             elif verbose:
@@ -4241,3 +4263,12 @@ def run_batch_metagenome_pipeline(
         raise RuntimeError(
             f"[batch] Phase 3 — {len(errors)} sample(s) failed:\n{msg}"
         )
+
+    if _sim_strict_failures:
+        print()
+        print(f"  !  --simulation-strict: ground truth NOT fully resolved for "
+              f"{len(_sim_strict_failures)} sample(s) (outputs were still written):")
+        for _sid, _err in sorted(_sim_strict_failures.items()):
+            print(f"  !    {_sid}: {_err}")
+        print()
+    return {"simulation_strict_failures": _sim_strict_failures}

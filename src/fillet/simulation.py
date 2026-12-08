@@ -438,6 +438,11 @@ class GroundTruthManifest:
     # Accessions exactly as written in the manifest, in file order (used by
     # preflight_ground_truth to check every row without the dual keys above).
     accessions: List[str] = field(default_factory=list)
+    # Human-readable descriptions of accessions listed more than once with
+    # CONFLICTING truth (different taxid, or different species when neither row
+    # has a taxid). Empty for a clean manifest. The later row still wins in
+    # ``entries`` (historic behaviour) but is now reported, never silent.
+    conflicts: List[str] = field(default_factory=list)
 
     def lookup(self, acc: str) -> Optional[Tuple[Optional[str], Optional[str]]]:
         """Entry for *acc*: exact, then version-stripped, then NZ_/version-normalised."""
@@ -446,6 +451,51 @@ class GroundTruthManifest:
             or self.entries.get(acc.split(".", 1)[0])
             or self.entries.get(_norm_acc(acc))
         )
+
+
+def _fmt_pair(pair: Tuple[Optional[str], Optional[str]]) -> str:
+    taxid, species = pair
+    bits = []
+    if taxid:
+        bits.append(f"taxid {taxid}")
+    if species:
+        bits.append(f"species {species!r}")
+    return ", ".join(bits) or "(nothing)"
+
+
+def _manifest_pairs_conflict(
+    a: Tuple[Optional[str], Optional[str]], b: Tuple[Optional[str], Optional[str]],
+) -> bool:
+    """True when two manifest rows for the same accession disagree about the truth:
+    different taxids, or (neither row has a taxid) different species names. A row
+    with a taxid vs a row with only a species name cannot be compared offline and
+    is not flagged; exact repeats are harmless and not flagged."""
+    if a[0] and b[0]:
+        return str(a[0]).strip() != str(b[0]).strip()
+    if not a[0] and not b[0] and a[1] and b[1]:
+        return a[1].strip().casefold() != b[1].strip().casefold()
+    return False
+
+
+_WARNED_MANIFEST_CONFLICTS: Set[Tuple[str, int, int]] = set()
+
+
+def _warn_manifest_conflicts(path: Path, conflicts: List[str]) -> None:
+    """Loud WARNING (once per manifest file version: scoring reloads the manifest
+    for every library) listing the conflicting duplicate rows."""
+    try:
+        st = path.stat()
+        key = (str(path.resolve()), st.st_size, st.st_mtime_ns)
+    except OSError:
+        key = (str(path), 0, 0)
+    if key in _WARNED_MANIFEST_CONFLICTS:
+        return
+    _WARNED_MANIFEST_CONFLICTS.add(key)
+    shown = "\n  ".join(conflicts[:20])
+    more = f"\n  ... +{len(conflicts) - 20} more" if len(conflicts) > 20 else ""
+    _warn(f"{path}: {len(conflicts)} accession(s) listed more than once with CONFLICTING "
+          f"truth; the LATER row silently used to win and still does, so check which is "
+          f"right (--simulation-strict makes this an error at preflight):\n  {shown}{more}")
 
 
 def load_ground_truth_manifest(path: str | Path) -> GroundTruthManifest:
@@ -503,6 +553,7 @@ def load_ground_truth_manifest(path: str | Path) -> GroundTruthManifest:
         )
 
     manifest = GroundTruthManifest()
+    seen_rows: Dict[str, Tuple[int, Tuple[Optional[str], Optional[str]]]] = {}
     for lineno, row in enumerate(reader, start=2):  # header is line 1
         acc = (row.get(acc_col) or "").strip()
         if not acc:
@@ -515,10 +566,21 @@ def load_ground_truth_manifest(path: str | Path) -> GroundTruthManifest:
                 f"species name -- cannot resolve ground truth for this row"
             )
         pair = (taxid or None, species or None)
+        if acc in seen_rows:
+            prev_line, prev_pair = seen_rows[acc]
+            if _manifest_pairs_conflict(prev_pair, pair):
+                manifest.conflicts.append(
+                    f"accession {acc!r}: line {prev_line} says {_fmt_pair(prev_pair)} but "
+                    f"line {lineno} says {_fmt_pair(pair)} (line {lineno} is used)"
+                )
+        else:
+            seen_rows[acc] = (lineno, pair)
         manifest.entries[acc] = pair
         manifest.entries.setdefault(acc.split(".", 1)[0], pair)
         manifest.entries.setdefault(_norm_acc(acc), pair)
         manifest.accessions.append(acc)
+    if manifest.conflicts:
+        _warn_manifest_conflicts(path, manifest.conflicts)
     return manifest
 
 
@@ -644,6 +706,12 @@ def preflight_ground_truth(
     :class:`UnresolvedTruthError` instead of returning a non-empty result.
     """
     manifest = load_ground_truth_manifest(manifest_path)
+    if strict and manifest.conflicts:
+        raise UnresolvedTruthError(
+            f"{source_desc}: {len(manifest.conflicts)} accession(s) listed more than once with "
+            f"conflicting truth: " + "; ".join(manifest.conflicts[:20])
+            + (f"; ... +{len(manifest.conflicts) - 20} more" if len(manifest.conflicts) > 20 else "")
+        )
     accs = list(dict.fromkeys(manifest.accessions))
     try:
         resolved = resolve_accessions_via_manifest(accs, manifest, taxonomy)

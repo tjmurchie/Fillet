@@ -10,7 +10,7 @@ Fillet replaces brittle hard-threshold LCA with a weighted, auditable evidence m
 
 ## Why not just use MEGAN?
 
-MEGAN's tree GUI is excellent, but its classifier is frustrating for ancient DNA metagenomics: hard parameters create cliff effects, and MEGAN assigns many reads to very broad nodes (Bacteria, root) that RELIC-LCA resolves to genus or family. In benchmarks on simulated ancient DNA (gargammel), Fillet's Taxonomic Accuracy Score (TAS) is 0.896 vs MEGAN's 0.697, with higher recall (0.907 vs 0.782) and lower divergence into wrong-branch calls (0.012 vs 0.085) — see README.md's benchmark table for the full cross-classifier comparison (all rows scored with the Taxonomic Accuracy Score; see the README benchmark note).
+MEGAN's tree GUI is excellent, but its classifier is frustrating for ancient DNA metagenomics: hard parameters create cliff effects, and MEGAN assigns many reads to very broad nodes (Bacteria, root) that RELIC-LCA resolves to genus or family. In benchmarks on simulated ancient DNA (gargammel), on four libraries Fillet's Taxonomic Accuracy Score over all reads (TAS-FN) is 0.825 against 0.707 for megablast plus MEGAN and 0.094 for BLASTn plus MEGAN, and its wrong-branch rate is 0.025% of classified reads against 0.270% and 0.310%. These are simulated data, and the comparison is limited; see [BENCHMARK.md](BENCHMARK.md) for the full results, the library sets and the limits.
 
 Fillet keeps the useful interactive tree idea while making the classifier independent, scriptable, and transparent.
 
@@ -232,7 +232,7 @@ A single-number read-level accuracy metric that distinguishes:
 TAS = recall-rightness - recall-wrongness
 ```
 
-On a mixed bacteria + eukaryote + ancient-damage benchmark scenario: Fillet mean TAS=0.896 (recall-rightness=0.907, recall-wrongness=0.012) vs MEGAN mean TAS=0.697 (recall-rightness=0.782, recall-wrongness=0.085) — see README.md's benchmark table for the full cross-classifier comparison.
+On the simulated benchmark libraries Fillet classified 85.8% of unique reads, 67.6% to genus or better, with 0.19% of calls on a wrong branch; see [BENCHMARK.md](BENCHMARK.md) for the cross-classifier comparison and its limits.
 ---
 
 ## Known limitations

@@ -461,6 +461,8 @@ def build_invocation(
     inv = Invocation(workflow=workflow, argv=[], env=env, python=python, name=name, folder=folder, outdir=ctx.outdir)
     cat = state.catalogue
     values: Dict[str, Any] = dict(state.options)
+    from . import simgrade
+    simgrade.strip_for_blind_run(values, state)           # a blind simulation run is made without the truth (graded later)
     # Detached runs have nobody to confirm a prompt, so --yes is part of the command.
     want_yes = force_yes if force_yes is not None else launch_method(state) in DETACHED_METHODS
     yes_rec = cat.find("yes")

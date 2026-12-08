@@ -20,7 +20,7 @@ CONSENSUS_STYLES = ("Consensus letters", "Sequence logo")
 FONT_SIZES = (0, 8, 9, 10, 11, 12, 14)          # 0 = automatic (fits the column width)
 
 #: row heights in px at (reads LOD, letters LOD)
-ROW_PX = {"Compact": (5, 13), "Normal": (7, 16), "Expanded": (10, 22)}
+ROW_PX = {"Compact": (8, 14), "Normal": (12, 18), "Expanded": (17, 24)}
 
 SETTINGS_PREFIX = "alignment/"
 

@@ -591,18 +591,19 @@ def test_samples_page_simulation_toggle_reveals_and_clears_the_simulation_option
     page.sim_check.setChecked(True)
     assert not page.sim_box.isHidden() and state.options["simulation"] is True
     type_into(page._sim_fields["simulation-ground-truth-manifest"], "/s/truth.csv")
-    page.sim_fraction.setValue(0.8)
+    state.set_option("simulation-min-resolution-fraction", 0.8)        # set on the Simulation page since Stage 1b
+    state.set_option("simulation-nt-index", "/i.tsv.gz")
     assert state.options["simulation-ground-truth-manifest"] == "/s/truth.csv" and state.options["simulation-min-resolution-fraction"] == 0.8
     page.sim_check.setChecked(False)
     assert page.sim_box.isHidden() and not any(k.startswith("simulation") for k in state.options)
-    page.sim_check.setChecked(True)                           # the typed text came back with the box
+    page.sim_check.setChecked(True)                           # the typed text and the grading settings came back with the box
     assert state.options["simulation-ground-truth-manifest"] == "/s/truth.csv"
+    assert state.options["simulation-min-resolution-fraction"] == 0.8 and state.options["simulation-nt-index"] == "/i.tsv.gz"
     page2 = SamplesPage()
     loaded = WizardState(workflow="batch", name="b")
     loaded.set_option("simulation", True)
-    loaded.set_option("simulation-nt-index", "/i.tsv.gz")
     page2.set_state(loaded)
-    assert page2.sim_check.isChecked() and page2._sim_fields["simulation-nt-index"].text() == "/i.tsv.gz"
+    assert page2.sim_check.isChecked() and "simulation-nt-index" not in page2._sim_fields
 
 
 # ------------------------------------------------------------------------------------------- Databases page

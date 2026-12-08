@@ -121,7 +121,7 @@ def test_samples_page_custom_controls_start_at_the_defaults():
     page.set_state(state)
     assert page.polyg.isChecked() is bool(table["poly-g-trim"].value) if "poly-g-trim" in table else not page.polyg.isChecked()
     assert page.sim_check.isChecked() is bool(table["simulation"].value)
-    assert abs(page.sim_fraction.value() - float(table["simulation-min-resolution-fraction"].value)) < 1e-9
+    assert not hasattr(page, "sim_fraction")          # the minimum resolution fraction is on the Simulation page (Stage 1b)
     assert page.platform.currentText() == ""
 
 

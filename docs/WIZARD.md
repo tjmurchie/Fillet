@@ -18,6 +18,9 @@ The wizard covers five kinds of work:
 
 Settings you do not change keep Fillet's defaults, and a profile only lists settings that differ from the defaults.
 
+New here? [GETTING_STARTED.md](GETTING_STARTED.md) walks through the wizard page by page, with what to choose and why, and
+then shows the same run on the command line.
+
 ## Starting the wizard
 
 Once Fillet is installed with the GUI packages (`pip install -e ".[gui]"` from the source folder), start the wizard from a terminal:
@@ -53,12 +56,13 @@ The steps are listed on the left; click one to jump to it (Alt+1 to Alt+9 jump t
 | Page | What you do there |
 |---|---|
 | Pre-setup | A skippable explanation of the three databases Fillet needs (NCBI nt, NCBI taxonomy, KrakenUniq screening database) and of the plausibility table, with buttons to set them up. Sizes and times quoted there were measured on a 128-core, 2 TB RAM Linux server: nt about 1.0 TB (about 13 h to download), full-size KrakenUniq database about 740 GB (about 20 h with about 100 threads), and each regional batch later builds an alignment database of 450-560 GB in 40-48 h. They are single measurements, not guarantees; the one table of sizes and times is the [Resources table](INSTALLATION.md#resources) |
-| Welcome | Read what Fillet needs, check the tools found on this computer (and whether the FlyGuide folder, needed for modern GBIF records in per-sample plausibility, was found; it is optional), open a recent profile |
+| Welcome | Read what Fillet needs and see the tools found on this computer under "Detected on this computer" (**Check tools again** looks again, **Show versions** asks each tool for its version; the FlyGuide folder, needed for modern GBIF records in per-sample plausibility, is listed too and is optional). **Open an existing profile...**, **Import a config TOML...** and the Recent links reopen earlier work |
 | Mode | Name the run and choose what you want to do |
 | Set up databases | Only for the database workflow: choose what to download or build and where it goes |
 | Site | Only for the site workflow: mark a place on the map, give the age, build a plausibility table (see below) |
 | Databases | One-time choice of the three databases (see the local database registry below) |
 | Samples | Point to the sample sheet (batch) or the reads or alignments (single sample, reclassify); the sheet is shown as a table that you can edit. Two tabs: Libraries (the columns a run needs) and Full metadata (every column of the sheet); either can be popped out into its own window |
+| Simulation | Only when the Samples page says the data are a simulated dataset (the tick box is at the top of the Samples page in every workflow; ticking it also shows the manifest and metadata file boxes with Create template and Format help buttons, and the Simulation step has template buttons for the manifest, the metadata and the design table): record what was simulated (a table of taxa with their reference accessions, read counts, proportions and damage, with a taxon type-ahead, paste and load). It writes the ground-truth manifest the run grades against and a design table with the full record, and keeps the table in the profile. It also holds the grading choice (at the end of the run, or "grade later": the run does not read or apply the truth, and the wizard writes the `fillet score-simulation` command that grades it afterwards). Grade later is NOT a blind benchmark: read names still carry the reference accession, the later grade is raw-only (no final-gated tables, no dedup-dropped true negatives), so it is approximate and not comparable with grading at the end of the run. The page also holds the NT accession index, the minimum resolution fraction and Strict, and a Check the simulation button (resolves the accessions, previews read names). A last block, Describe how it was simulated, is a small form (simulator, read length, fragment lengths, damage model and rates, coverage, notes) that writes the file `--simulation-metadata` reads; a Paste a command box fills it from a `gargammel` or `art_illumina` command line (only the flags it is sure about; the rest are listed as not used). Its table errors appear in the Validation list and stop Save and run. See `FILLET_MANUAL.md` section 2.2 |
 | Map | Batch only: place the samples on a world map and set the area (search region) the plausibility check covers; see "Map detail: offline and online" below |
 | Fossil | Optional: list the organisms already known from the excavation (a table with a taxon type-ahead, at site or sample level). Taxa listed here are treated as confirmed by the plausibility step |
 | Plausibility | Highly recommended, done after the sample metadata is loaded: say how ecological plausibility is checked (none, one regional table, or per sample) |
@@ -67,6 +71,10 @@ The steps are listed on the left; click one to jump to it (Alt+1 to Alt+9 jump t
 | Compute | Threads and the output folder |
 | Review | The summary, the settings that differ from the defaults and why, the checks, and previews of the files that will be written |
 | Save and launch | Choose a folder, save, and optionally start the run |
+
+The **Save** button at the bottom right (Ctrl+S) opens a Save as dialog: type the file name for the run profile
+(`<name>.fillet_run.toml`) and choose where it goes. The name becomes the run name, and the launch script, README and
+manifest are written next to it under the same name. A list of every file written is shown afterwards.
 
 Checks run while you work. Errors (for example a missing file) block saving; warnings can be acknowledged. The
 checks are the ones `fillet run --check` runs, so the wizard window and the command line always agree.
@@ -269,7 +277,8 @@ fillet run --profile my_run.fillet_run.toml                  # run it in this pr
 
 `--profile` can be repeated to run several profiles in order; the sequence stops at the first failure. `--strict`
 treats warnings as failures, and `--tiers cheap,medium,heavy` chooses which checks run (the heavy checks call
-`blastdbcmd` and probe tool versions).
+`blastdbcmd` and probe tool versions). `--yes` (`-y`) is passed through to the workflow to skip its confirmation prompt, and
+`--folder DIR` sets where `--emit` writes the generated files (default: next to the profile).
 
 ## Starting a run
 

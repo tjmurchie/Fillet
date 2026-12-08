@@ -35,6 +35,7 @@ except ImportError:     # pragma: no cover - older qtpy layouts
 
 from . import assets, style
 from .draft_support import DraftMixin
+from .widgets import saved_notice
 from .widgets.scroll_page import PlaceholderPage, WizardPageBase
 from .widgets.stepper import Stepper
 from .workers import TaskRunner, ValidationRunner, busy, lower_switch_interval, state_fingerprint
@@ -42,6 +43,10 @@ from .workers import TaskRunner, ValidationRunner, busy, lower_switch_interval, 
 log = logging.getLogger("fillet.gui.launch_wizard")
 
 SETTINGS_GROUP = "launchWizard"
+PROFILE_SUFFIX = ".fillet_run.toml"
+PROFILE_FILTER = "Run profiles (*.fillet_run.toml *.toml);;All files (*)"
+#: the Save as dialog; replaced by tests (a real file dialog cannot be driven offscreen)
+save_dialog: Callable[..., Any] = QFileDialog.getSaveFileName
 RECENT_KEY = SETTINGS_GROUP + "/recentProfiles"
 RECENT_MAX = 10
 SKIP_TUTORIAL_KEY = SETTINGS_GROUP + "/skipTutorial"
@@ -64,6 +69,8 @@ PAGE_SPECS = (
     (4, "databases", "Databases", "Choose the three databases Fillet uses: NCBI nt, NCBI taxonomy and the KrakenUniq screening database.",
      1, RUN_WORKFLOWS),
     (3, "samples", "Samples", "Tell Fillet which libraries to analyse and load their sample metadata.", 0, RUN_WORKFLOWS),
+    (15, "simulation", "Simulation", "Record what was simulated, so Fillet can grade its calls against the truth. Shown only when the "
+     "samples are marked as a simulated dataset.", 0, RUN_WORKFLOWS),
     (14, "map", "Map", "Place the samples on a map and set the area the plausibility check covers.", 5, ("batch",)),
     (13, "fossil", "Fossil", "Optional: list the organisms you already know were at the site from the excavation.", 5, RUN_WORKFLOWS),
     (7, "plausibility", "Plausibility", "Weights taxa by how plausible they are for each site and age. On by default; nothing to build unless you "
@@ -91,7 +98,7 @@ SHORTCUTS_MARKDOWN = """## Keyboard shortcuts
 | Ctrl+K | Search every setting by name, flag or description |
 | Ctrl+F | Filter the settings on the Advanced page |
 | F1 | Help for the focused setting |
-| F11 | Full screen on / off (the window comes back as it was) |
+| F11 | Fill the monitor the wizard is on / back (the window comes back as it was) |
 | Esc | Close a pop-up |
 
 Enter inside a text box never moves to the next step.
@@ -106,6 +113,7 @@ def _default_page(key: str, title: str, subtitle: str, stage: Any, workflows: An
         "welcome": (".page_welcome", "WelcomePage"),
         "mode": (".page_mode", "ModePage"),
         "samples": (".page_samples", "SamplesPage"),
+        "simulation": (".page_simulation", "SimulationPage"),
         "map": (".page_map", "MapPage"),
         "fossil": (".page_fossil", "FossilPage"),
         "databases": (".page_databases", "DatabasesPage"),
@@ -169,12 +177,18 @@ class FilletLaunchWizard(DraftMixin, QWizard):
     """The launch wizard window. See the module docstring."""
 
     draftWritten = Signal(str, bool)        # (time of the draft just written, success); see draft_support
+    fullScreenChanged = Signal(bool)        # the real window state changed (keeps the Fill this monitor buttons in step)
+    fullScreenNote = Signal(str)            # feedback when the window manager did not do what was asked
 
     def __init__(self, state: Any = None, profile_path: Optional[str] = None, *, parent: Any = None,
                  pages: Optional[Dict[str, WizardPageBase]] = None,
                  validate_fn: Optional[Callable[..., Any]] = None,
                  theme: Optional[str] = None, log_path: Optional[str] = None) -> None:
-        super().__init__(parent)
+        # A plain top-level window (not a Dialog-type one): some window managers refuse to full-screen or maximise a
+        # window that announces itself as a dialog, which is what a bare QWizard/QDialog does.
+        W = Qt.WindowType
+        super().__init__(parent, W.Window | W.WindowTitleHint | W.WindowSystemMenuHint | W.WindowMinMaxButtonsHint
+                         | W.WindowCloseButtonHint)
         lower_switch_interval()
         from fillet.wizard.state import WizardState
         self.state: Any = state if state is not None else WizardState()
@@ -191,6 +205,7 @@ class FilletLaunchWizard(DraftMixin, QWizard):
         self.cache_hits = 0
         self.cache_misses = 0
         self.saved_paths: List[str] = []
+        self.last_save_message = ""
         self.save_folder: Optional[str] = None        # where the Save-and-launch page writes (None: the default folder)
         self.open_results_handler: Optional[Callable[[str], None]] = None   # set by a host window that can open a result file
         self._tasks = TaskRunner(self)
@@ -218,6 +233,10 @@ class FilletLaunchWizard(DraftMixin, QWizard):
             self.pages[pid] = page
             self.setPage(pid, page)
             page.state_changed.connect(self._on_state_changed)
+            if hasattr(page, "sync_full_screen"):
+                self.fullScreenChanged.connect(page.sync_full_screen)
+            if hasattr(page, "show_full_screen_note"):
+                self.fullScreenNote.connect(page.show_full_screen_note)
 
         self.stepper = Stepper(self._title_of_key)
         self.stepper.jump_requested.connect(self.jump_to)
@@ -733,7 +752,7 @@ class FilletLaunchWizard(DraftMixin, QWizard):
         menu.addAction(style.escape_amp("Manual overview"), lambda: self.show_help_topic("overview"))
         menu.addAction(style.escape_amp("Glossary"), lambda: self.show_help_topic("glossary"))
         menu.addAction(style.escape_amp("Keyboard shortcuts"), self.show_shortcuts)
-        menu.addAction(style.escape_amp("Full screen (F11)"), self.toggle_full_screen)
+        menu.addAction(style.escape_amp("Fill this monitor (F11)"), self.toggle_full_screen)
         menu.addSeparator()
         menu.addAction(style.escape_amp("Copy diagnostics"), self.copy_diagnostics)
         menu.addAction(style.escape_amp("Open log folder"), self.open_log_folder)
@@ -774,21 +793,139 @@ class FilletLaunchWizard(DraftMixin, QWizard):
         add("Ctrl+K", self.focus_search)
         add("F11", self.toggle_full_screen)
 
-    # ------------------------------------------------------------------ full screen
+    # ------------------------------------------------------------------ fill this monitor
 
-    _normal_geometry: Any = None
+    # No real full screen (Qt's WindowFullScreen spans EVERY monitor when a remote X display shows two monitors as one wide
+    # screen). The wizard instead fills the ONE real monitor it is on (``fillet.gui.monitors`` asks the X server), keeping
+    # its title bar so the window manager keeps working. Names such as ``toggle_full_screen`` / ``fullScreenChanged`` are
+    # kept so the buttons, F11 and the menu stay wired as before.
+
+    _normal_geometry: Any = None          # QRect (client area) of the window before it filled the monitor
+    _was_maximized = False                # the window was maximised before (come back to that)
+    _filled = False                       # the wizard is currently filling one monitor
+    _fill_target: Any = None              # QRect (outer frame) the fill asked for
+    FULL_SCREEN_CHECK_MS = 800            # how long the window manager gets before the request is judged ignored
 
     def toggle_full_screen(self) -> bool:
-        """F11 / the Full screen buttons: switch the wizard between full screen and its normal window, restoring the
-        window geometry it had. Returns True when the window is full screen afterwards."""
-        if self.isFullScreen():
-            self.showNormal()
-            if self._normal_geometry is not None:
-                self.restoreGeometry(self._normal_geometry)
+        """F11 / the Fill this monitor buttons: switch the wizard between filling its monitor and its normal window,
+        restoring the geometry and state (maximised or normal) it had. Returns True when the window fills a monitor
+        afterwards (the window manager may still answer later, see ``_verify_full_screen``)."""
+        if self._is_full():
+            self._leave_full_screen()
         else:
-            self._normal_geometry = self.saveGeometry()
-            self.showFullScreen()
-        return self.isFullScreen()
+            self._enter_full_screen()
+        self.fullScreenChanged.emit(self._is_full())
+        QTimer.singleShot(self.FULL_SCREEN_CHECK_MS, partial(self._verify_full_screen, self._is_full()))
+        return self._is_full()
+
+    def _is_full(self) -> bool:
+        """True while the wizard fills a monitor (our own flag) or is in true full screen (set by a window-manager shortcut)."""
+        return bool(self._filled or self.isFullScreen())
+
+    def _current_monitor_rects(self) -> Tuple[Any, Any]:
+        """(outer rect, usable rect) of the ONE real monitor under the window's centre; the nearest monitor when the
+        centre lies in the gap between monitors; Qt's own screen as the last fallback. (None, None) without any display."""
+        from qtpy.QtCore import QPoint, QRect
+        frame = self.frameGeometry()
+        centre = frame.center() if frame.isValid() else self.geometry().center()
+        try:
+            from fillet.gui import monitors
+            mon = monitors.monitor_at(QPoint(centre.x(), centre.y())) or monitors.monitor_for_rect(QRect(frame))
+            if mon is not None:
+                return mon.geometry(), mon.availableGeometry()
+        except Exception:                                                # noqa: BLE001 - fall back to Qt
+            log.debug("real monitor lookup failed", exc_info=True)
+        screen = None
+        try:
+            screen = QApplication.screenAt(centre)
+        except Exception:                                                # noqa: BLE001
+            screen = None
+        if screen is None:
+            handle = self.windowHandle()
+            screen = handle.screen() if handle is not None else QApplication.primaryScreen()
+        if screen is None:
+            return None, None
+        return screen.geometry(), screen.availableGeometry()
+
+    def _enter_full_screen(self) -> None:
+        was_full = bool(self.isFullScreen())
+        was_max = bool(self.windowState() & Qt.WindowState.WindowMaximized)
+        outer, avail = self._current_monitor_rects()        # looked up BEFORE the state changes, from where the window is now
+        if not self._filled:
+            self._was_maximized = was_max
+            self._normal_geometry = self.normalGeometry() if (was_max or was_full) else self.geometry()
+        if was_full or was_max:
+            self.showNormal()
+            QApplication.processEvents()
+        self._filled = True
+        target = avail if (avail is not None and not avail.isEmpty()) else outer
+        self._fill_target = target
+        if target is not None:
+            from fillet.gui.placement import _apply
+            _apply(self, target)
+        if not self.isVisible():
+            self.show()
+        self.raise_()
+        self.activateWindow()
+        QApplication.processEvents()
+
+    def _leave_full_screen(self) -> None:
+        was_full = bool(self.isFullScreen())
+        self._filled = False
+        self._fill_target = None
+        if was_full or self.windowState() & Qt.WindowState.WindowMaximized:
+            self.showNormal()
+        if self._normal_geometry is not None:
+            self.setGeometry(self._normal_geometry)
+        if self._was_maximized:
+            self.showMaximized()
+        if not self.isVisible():
+            self.showNormal()
+        self.raise_()
+        self.activateWindow()
+        QApplication.processEvents()
+
+    def _full_screen_note(self, text: str) -> None:
+        """Tell the user: the status line of the pages that have one, and a tooltip that shows on every page."""
+        self.fullScreenNote.emit(text)
+        try:
+            from qtpy.QtWidgets import QToolTip
+            QToolTip.showText(self.mapToGlobal(self.rect().center()), text, self)
+        except Exception:                                                # noqa: BLE001
+            log.debug("fill-monitor note tooltip failed", exc_info=True)
+
+    def _covers_screen(self) -> bool:
+        """The window's outer frame covers the monitor area the fill asked for (2 px tolerance)."""
+        t = self._fill_target
+        if t is None:
+            return True
+        g = self.frameGeometry()
+        return g.width() >= t.width() - 2 and g.height() >= t.height() - 2
+
+    def _verify_full_screen(self, wanted: bool) -> None:
+        """Feedback, never silence: when the window did not end up where it was asked to be (a window manager that
+        resized it, or none at all), say so."""
+        try:
+            now = self._is_full()
+            if wanted and now and not self._covers_screen():
+                self._full_screen_note("The window manager did not let the wizard fill the whole monitor; it is as large as it allowed. "
+                                         "F11 or the Fill this monitor button still brings the old size back.")
+            elif now != wanted:
+                self._full_screen_note("The window did not %s fill the monitor (something changed it meanwhile). Try F11 again." %
+                                         ("start to" if wanted else "stop to"))
+        except RuntimeError:               # the window was closed before the check ran
+            return
+
+    def changeEvent(self, event: Any) -> None:  # noqa: N802
+        super().changeEvent(event)
+        try:
+            if event.type() == event.Type.WindowStateChange:
+                if self._filled and (self.isMaximized() or self.isFullScreen()):
+                    self._filled = False         # the user maximised / full-screened it themselves: that overrides the fill
+                    self._fill_target = None
+                self.fullScreenChanged.emit(self._is_full())
+        except Exception:                                                # never let a state notification break the window
+            log.exception("fill-monitor state sync failed")
 
     # ------------------------------------------------------------------ settings search
 
@@ -1049,17 +1186,73 @@ class FilletLaunchWizard(DraftMixin, QWizard):
             return os.path.dirname(os.path.abspath(os.path.expanduser(str(outdir)))) or os.getcwd()
         return os.getcwd()
 
-    def save(self) -> Optional[List[str]]:
-        """Ask for a folder and write the run files there. Returns the written paths, or None when cancelled/failed."""
+    def default_profile_path(self) -> str:
+        """The file name the Save as dialog starts with: <save folder>/<run name>.fillet_run.toml."""
+        from fillet.wizard import emit
+        return os.path.join(self.current_save_folder(), "%s%s" % (emit.safe_name(self.state.name), PROFILE_SUFFIX))
+
+    def ask_profile_path(self, default: str) -> str:
+        """The Save as dialog for the run profile ('' when cancelled). A seam: tests replace ``save_dialog``."""
+        path, _filter = save_dialog(self, "Save the run profile as", default, PROFILE_FILTER,
+                                    options=QFileDialog.Option.DontConfirmOverwrite)
+        return str(path or "")
+
+    def save(self, confirm: bool = True) -> Optional[List[str]]:
+        """Ask for the run profile's file name (and so the folder) and write the run files there. Returns the written paths,
+        or None when cancelled/failed. Every file written is listed afterwards (*confirm*)."""
         if self.currentId() in self.pages:
             self._collect(self.currentId())
             page = self.pages[self.currentId()]
             if page.PAGE_KEY == "launch" and hasattr(page, "folder_path") and page.folder_path():
                 return page.save()          # the Save and launch page already has its folder (Ctrl+S)
-        folder = QFileDialog.getExistingDirectory(self, "Save the run files into", self.default_save_folder())
-        if not folder:
+        chosen = self.ask_profile_path(self.default_profile_path())
+        if not chosen:
             return None
-        return self.save_to(folder)
+        return self.save_profile_as(chosen, confirm=confirm)
+
+    def save_profile_as(self, path: str, confirm: bool = True) -> Optional[List[str]]:
+        """Write the run files next to *path*; the file name (without ``.fillet_run.toml``) becomes the run name and so
+        names every file."""
+        path = os.path.abspath(os.path.expanduser(path))
+        stem = os.path.basename(path)
+        for suffix in (PROFILE_SUFFIX, ".toml"):
+            if stem.lower().endswith(suffix):
+                stem = stem[:-len(suffix)]
+                break
+        stem = stem.strip()
+        old_name = self.state.name
+        if stem and stem != old_name:
+            self._set_run_name(stem)
+        paths = self.save_to(os.path.dirname(path))
+        if paths is None:
+            if self.state.name != old_name:
+                self._set_run_name(old_name)
+            return None
+        self._announce_saved(paths, confirm)
+        return paths
+
+    def _set_run_name(self, name: str) -> None:
+        """Change the run name everywhere it is typed (the pages that show it are refilled)."""
+        self.state.name = name
+        for pid, page in self.pages.items():
+            if getattr(page, "name_edit", None) is not None and pid not in self._stale_pages:
+                try:
+                    page.set_state(self.state)
+                    self._page_fp[pid] = self.fingerprint()
+                except Exception:       # noqa: BLE001 - a page must never break saving
+                    log.exception("the %s page could not show the new run name", pid)
+        self._update_title()
+
+    def _announce_saved(self, paths: List[str], confirm: bool = True) -> None:
+        """Say plainly what was written: the Launch page's status line, then (when *confirm*) the list of files."""
+        text = "Saved %d file%s. The run profile is %s" % (len(paths), "" if len(paths) == 1 else "s", paths[0])
+        self.last_save_message = text
+        launch_page = self.pages.get(KEY_TO_ID["launch"])
+        label = getattr(launch_page, "status_label", None)
+        if label is not None:
+            saved_notice.mark_saved(label, text, paths[0])
+        if confirm:
+            saved_notice.show_saved(self, paths, "Run saved")
 
     def confirm_overwrite(self, exc: Exception) -> bool:
         """Ask whether files of another run with the same name may be replaced (default: No)."""
@@ -1081,6 +1274,12 @@ class FilletLaunchWizard(DraftMixin, QWizard):
         if blocked:
             QMessageBox.warning(self, "Cannot save now", blocked)
             return None
+        sim_page = self.pages.get(KEY_TO_ID["simulation"])
+        if sim_page is not None and hasattr(sim_page, "flush_for_save"):
+            try:
+                sim_page.flush_for_save()           # the truth manifest and design table are written first, silently
+            except Exception:       # noqa: BLE001 - a page must never break saving
+                log.exception("the simulation page could not write its files before saving")
         try:
             with busy("run files", self, key="save"):
                 written = write_artifacts(self.state, folder, sheet=self.sheet, write_manifest=True)
@@ -1141,7 +1340,9 @@ class FilletLaunchWizard(DraftMixin, QWizard):
             return None
 
     def _save_geometry(self) -> None:
-        s = QSettings("TackleBox", "Fillet")
+        if self._is_full():          # a closing full-screen window must not become the remembered size
+            return
+        s =QSettings("TackleBox", "Fillet")
         s.setValue(SETTINGS_GROUP + "/geometry", self.saveGeometry())
         s.sync()
 

@@ -781,6 +781,7 @@ class TableViewerDialog(QDialog):
             self.inform("Could not save", "The table was not saved: %s" % exc)
             return None
         self._message = "Saved %s." % path
+        self.status.setToolTip(os.path.abspath(path))
         self.saved.emit(opened, path)
         self.source_path = path
         self.path_label.setText(path)
@@ -805,6 +806,7 @@ class TableViewerDialog(QDialog):
             return None
         self._message = "Exported %s rows to %s." % (_fmt(n), path)
         self._refresh_status()
+        self.status.setToolTip(os.path.abspath(path))
         return path
 
     def reload(self) -> None:

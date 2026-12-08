@@ -134,9 +134,25 @@ def summary_lines(state: WizardState, sheet: Any = None) -> List[str]:
     plaus = plausibility_lines(state)
     if plaus:
         lines.append(plaus)
+    lines.extend(simulation_lines(state))
     threads = state.options.get("threads", "auto")
     lines.append("Threads: %s   Output: %s" % (_threads_text(threads), state.options.get("outdir") or "(not set)"))
     return lines
+
+
+def simulation_lines(state: WizardState) -> List[str]:
+    """The Summary lines of a simulated dataset: how it is graded and, for a blind run, the command that grades it later."""
+    from . import simgrade, simtable
+    if state.workflow not in ("batch", "metagenome", "classify") or not state.options.get("simulation"):
+        return []
+    table = dict(getattr(state, "simulation", None) or {})
+    n = len(simtable.content_rows(simtable.table_from_state(table)))
+    taxa = "%d simulated taxa recorded" % n if n else "no simulated taxa recorded"
+    if simgrade.is_blind(state):
+        return ["Simulation: %s; BLIND, the run is made without the truth and graded later." % taxa,
+                "Grade it afterwards with: %s" % simgrade.score_command(state),
+                simgrade.EXPLORER_NOTE]
+    return ["Simulation: %s; graded at the end of the run." % taxa]
 
 
 def _get(state: WizardState, option_id: str) -> Any:

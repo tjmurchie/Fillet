@@ -20,6 +20,7 @@ PAGE_TITLES = {
     "welcome": "Welcome", "mode": "Mode", "samples": "Samples", "databases": "Databases", "prepare_dbs": "Set up databases",
     "plausibility": "Plausibility", "key-decisions": "Key decisions", "advanced": "Advanced", "compute": "Compute",
     "review": "Review", "launch": "Save and launch", "fossil": "Fossil table", "site": "Site", "tutorial": "Pre-setup",
+    "simulation": "Simulation",
 }
 _ROLE = {"error": "error", "warning": "warn", "info": "dim"}
 _GLYPH = {"error": GLYPH_ERROR, "warning": GLYPH_WARNING, "info": GLYPH_INFO}

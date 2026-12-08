@@ -34,6 +34,7 @@ def _isolation(tmp_path, monkeypatch):
     remembered = {"folder": ""}
     monkeypatch.setattr(tb.TemplateBar, "remembered_folder", lambda self: remembered["folder"])
     monkeypatch.setattr(tb.TemplateBar, "remember_folder", lambda self, f: remembered.update(folder=f))
+    monkeypatch.setattr(tb, "save_dialog", lambda parent, caption, default, flt, **k: (default, ""))   # Save as: accept the default
 
 
 class Host(QWidget):
@@ -95,24 +96,31 @@ def test_column_guide_option_writes_the_readme(tmp_path):
     assert len(open(b2.write_in(str(tmp_path)), encoding="utf-8").read().splitlines()) == 1
 
 
-def test_folder_comes_from_the_profile_then_the_remembered_choice_then_a_question(tmp_path, monkeypatch):
+def test_save_as_starts_in_the_profile_folder_then_the_remembered_one_and_the_typed_name_is_used(tmp_path, monkeypatch):
+    from fillet.gui.launch_wizard.widgets import saved_notice
     asked = []
     chosen = tmp_path / "chosen"
     chosen.mkdir()
-    monkeypatch.setattr(tb.TemplateBar, "choose_folder", lambda self, start: asked.append(start) or str(chosen))
+    typed = chosen / "my_fossils.tsv"
+    monkeypatch.setattr(tb, "save_dialog", lambda parent, caption, default, flt, **k: (asked.append((caption, default, flt)) or str(typed), ""))
+    saved_notice.CALLS.clear()
     b = bar("fossil")
-    assert b.write_clicked() == str(chosen / "fossil_table_template.tsv") and len(asked) == 1
+    assert b.write_clicked() == str(typed) and os.path.isfile(typed)
+    assert asked[0][0] == "Save the template as" and asked[0][1].endswith("fossil_table_template.tsv")
+    assert saved_notice.CALLS and saved_notice.CALLS[-1][1][0] == str(typed)      # the path is confirmed
     b.write_clicked()
-    assert len(asked) == 1                                       # remembered: no second question
+    assert os.path.dirname(asked[1][1]) == str(chosen)                            # remembered folder is the next start
     other = tmp_path / "run"
     other.mkdir()
-    assert os.path.dirname(bar("fossil", profile=str(other / "p.toml")).write_clicked()) == str(other)
+    b2 = bar("fossil", profile=str(other / "p.toml"))
+    b2.write_clicked()
+    assert os.path.dirname(asked[2][1]) == str(other)
 
 
-def test_cancelled_folder_question_writes_nothing(tmp_path, monkeypatch):
-    monkeypatch.setattr(tb.TemplateBar, "choose_folder", lambda self, start: "")
-    b = bar("fossil")
-    assert b.write_clicked() == "" and b.written_path == ""
+def test_cancelled_save_as_writes_nothing(tmp_path, monkeypatch):
+    monkeypatch.setattr(tb, "save_dialog", lambda *a, **k: ("", ""))
+    b = bar("fossil", profile=str(tmp_path / "p.toml"))
+    assert b.write_clicked() == "" and b.written_path == "" and list(tmp_path.iterdir()) == []
 
 
 def test_unwritable_folder_shows_an_error(tmp_path):

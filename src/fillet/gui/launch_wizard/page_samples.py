@@ -16,7 +16,7 @@ import os
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from qtpy.QtCore import QModelIndex, Qt, QTimer, Signal
-from qtpy.QtWidgets import (QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFrame, QGridLayout, QGroupBox,
+from qtpy.QtWidgets import (QCheckBox, QComboBox, QFileDialog, QFrame, QGridLayout, QGroupBox,
                             QHBoxLayout, QInputDialog, QLabel, QLineEdit, QMenu, QMessageBox, QPushButton, QToolButton,
                             QStackedWidget, QTabWidget, QVBoxLayout, QWidget)
 
@@ -24,6 +24,7 @@ from fillet.wizard import pagecore, sheetedit, sheetops
 from fillet.wizard.emit import Sheet, SheetError, read_sheet
 
 from .style import GLYPH_ERROR, GLYPH_OK, GLYPH_WARNING, SPACE_M, SPACE_S, SPACE_XS
+from .widgets import saved_notice
 from .widgets.flow_layout import FlowLayout
 from .widgets.issue_list import IssueList, scrolled
 from .widgets.metadata_view import FullMetadataView, MetadataDialog
@@ -35,6 +36,8 @@ from .workers import TaskRunner
 
 SHEET_FILTER = "Batch sheets (*.tsv *.csv *.xlsx *.xlsm *.txt);;All files (*)"
 FASTQ_FILTER = "Reads (*.fastq *.fq *.fastq.gz *.fq.gz *.fasta *.fa *.fna *.gz *.bam);;All files (*)"
+#: grading settings that live on the Simulation page (Stage 1b); this page only clears and restores them with the simulation mark
+MOVED_SIM_OPTIONS = ("simulation-nt-index", "simulation-min-resolution-fraction", "simulation-strict")
 LOAD_DELAY_MS = 400
 CHECK_DELAY_MS = 300
 SLOW_LOAD_MS = 2000
@@ -99,10 +102,10 @@ class SamplesPage(WizardPageBase):
         self._slow_timer.timeout.connect(self._on_slow_load)
 
         lay = self.content_layout()
+        self._build_simulation(lay)          # first: always on screen, above the sheet
         self._build_batch(lay)
         self._build_metagenome(lay)
         self._build_classify(lay)
-        self._build_simulation(lay)
         self.add_stretch()
         self._model.set_column_set(self.column_set.currentText())
         self._apply_workflow("batch")
@@ -252,11 +255,10 @@ class SamplesPage(WizardPageBase):
                                          "Controls, then every column). The Full metadata tab lists them all with help.")
         self.show_more_button.clicked.connect(self.show_more_columns)
         tools.addWidget(self.show_more_button)
-        self.fullscreen_button = QPushButton("Full screen (F11)")
+        self.fullscreen_button = QPushButton("Fill this monitor (F11)")
         self.fullscreen_button.setCheckable(True)
         self.fullscreen_button.setAutoDefault(False)
-        self.fullscreen_button.setToolTip("Show the wizard full screen to give the table the whole screen. F11 or this button "
-                                          "switches back and the window returns to its size.")
+        self.fullscreen_button.setToolTip("Make the wizard fill the monitor it is on. F11 or this button switches back.")
         self.fullscreen_button.clicked.connect(self.toggle_full_screen)
         tools.addWidget(self.fullscreen_button)
         tools.addStretch(1)
@@ -504,41 +506,100 @@ class SamplesPage(WizardPageBase):
         lay.addWidget(self.classify_card)
 
     def _build_simulation(self, lay: QVBoxLayout) -> None:
+        """The simulated-data mark, at the TOP of the page in every workflow (never under the table, where it could not be found).
+        Ticking it adds the Simulation step after this one and shows the two file pickers right here."""
+        self.sim_card = QFrame()
+        self.sim_card.setObjectName("simCard")
+        self.sim_card.setFrameShape(QFrame.Shape.StyledPanel)
+        card = QVBoxLayout(self.sim_card)
+        card.setContentsMargins(SPACE_M, SPACE_S, SPACE_M, SPACE_S)
+        card.setSpacing(SPACE_S)
         self.sim_check = QCheckBox("This is a simulated dataset with known ground truth")
         self.sim_check.setProperty("option_id", "simulation")
+        self.sim_check.setToolTip("Tick this when the reads were simulated and you know which organisms they came from. A Simulation step "
+                                  "is added after this one so Fillet can grade its calls against the truth.")
         self.sim_check.toggled.connect(self._on_simulation_toggled)
         self.register_field("simulation", self.sim_check)
-        lay.addWidget(self.sim_check)
+        card.addWidget(self.sim_check)
+        self.sim_info = QLabel("Ticking this adds a Simulation step after Samples, where you list what was simulated and choose how to grade. "
+                               "The two files below are optional here: you can also build them on that step.")
+        self.sim_info.setWordWrap(True)
+        self.sim_info.setTextFormat(Qt.TextFormat.PlainText)
+        self.sim_info.setProperty("role", "dim")
+        self.sim_info.setAccessibleName("Simulation mark note")
+        card.addWidget(self.sim_info)
         self.sim_box = QFrame()
         grid = QGridLayout(self.sim_box)
         grid.setContentsMargins(SPACE_M * 2, 0, 0, 0)
         grid.setHorizontalSpacing(SPACE_M)
+        grid.setVerticalSpacing(2)
         self._sim_fields: Dict[str, PathField] = {}
+        self._sim_status: Dict[str, Any] = {}
+        self.sim_template_buttons: Dict[str, QPushButton] = {}
+        from .widgets import sim_files
         r = 0
-        for oid, label in (("simulation-ground-truth-manifest", "Ground-truth manifest"),
-                           ("simulation-nt-index", "Simulation NT index"),
-                           ("simulation-metadata", "Simulation metadata")):
+        for oid, label, kind in (("simulation-ground-truth-manifest", "Ground-truth manifest", sim_files.tpl.MANIFEST),
+                                 ("simulation-metadata", "Simulation metadata", sim_files.tpl.METADATA)):
             fld = PathField("file", "All files (*)")
             fld.set_option_id(oid)
             fld.changed.connect(lambda text, o=oid: self._set_option(o, text))
+            fld.changed.connect(lambda text, o=oid: self._refresh_sim_status(o))
             grid.addWidget(QLabel(label), r, 0)
             grid.addWidget(fld, r, 1)
+            button = sim_files.template_button(self, kind, lambda path, o=oid: self._on_sim_template_made(o, path),
+                                               lambda: self._sim_start_dir())
+            button.setText("Create %s template..." % kind)
+            self.sim_template_buttons[oid] = button
+            status = sim_files.FileStatus(kind)
+            self._sim_status[oid] = status
+            grid.addWidget(status, r + 1, 1)
             self._sim_fields[oid] = fld
             self.register_field(oid, fld)
-            r += 1
-        grid.addWidget(QLabel("Minimum resolution fraction"), r, 0)
-        self.sim_fraction = QDoubleSpinBox()
-        self.sim_fraction.setRange(0.0, 1.0)
-        self.sim_fraction.setSingleStep(0.05)
-        self.sim_fraction.setDecimals(2)
-        self.sim_fraction.setValue(0.5)
-        self.sim_fraction.setProperty("option_id", "simulation-min-resolution-fraction")
-        self.sim_fraction.valueChanged.connect(lambda v: self._set_option("simulation-min-resolution-fraction", float(v)))
-        grid.addWidget(self.sim_fraction, r, 1, Qt.AlignmentFlag.AlignLeft)
-        self.register_field("simulation-min-resolution-fraction", self.sim_fraction)
+            r += 2
+        buttons = FlowLayout(v_spacing=SPACE_S)          # wraps instead of widening the page
+        buttons.setSpacing(SPACE_S)
+        for b in self.sim_template_buttons.values():
+            buttons.addWidget(b)
+        self.sim_format_help_button = sim_files.format_help_button(self)
+        buttons.addWidget(self.sim_format_help_button)
+        grid.addLayout(buttons, r, 0, 1, 2)
+        r += 1
+        self.sim_template_note = QLabel("")
+        self.sim_template_note.setWordWrap(True)
+        self.sim_template_note.setTextFormat(Qt.TextFormat.PlainText)
+        self.sim_template_note.setProperty("role", "dim")
+        self.sim_template_note.setAccessibleName("Simulation template note")
+        grid.addWidget(self.sim_template_note, r, 0, 1, 2)
+        r += 1
+        self.sim_more_note = QLabel("The NT accession index, the minimum resolution fraction and strict mode, and the grading "
+                                    "choice (at the end of the run or later), are on the Simulation step that follows this one.")
+        self.sim_more_note.setWordWrap(True)
+        self.sim_more_note.setProperty("role", "dim")
+        grid.addWidget(self.sim_more_note, r, 0, 1, 2)
         grid.setColumnStretch(1, 1)
+        self._sim_memory: Dict[str, Any] = {}          # grading settings kept while the mark is off, brought back when it is on again
         self.sim_box.setVisible(False)
-        lay.addWidget(self.sim_box)
+        card.addWidget(self.sim_box)
+        lay.addWidget(self.sim_card)
+
+    def _sim_start_dir(self) -> str:
+        for oid in self._sim_fields:
+            text = self._sim_fields[oid].text()
+            if text and os.path.isdir(os.path.dirname(os.path.expanduser(text))):
+                return os.path.dirname(os.path.expanduser(text))
+        w = self._window()
+        folder = getattr(w, "save_folder", None) if w is not None else None
+        return folder or ""
+
+    def _refresh_sim_status(self, oid: str) -> None:
+        status = self._sim_status.get(oid)
+        if status is not None:
+            status.refresh(self._sim_fields[oid].text())
+
+    def _on_sim_template_made(self, oid: str, path: str) -> None:
+        """A template was written. It is NOT chosen for the run (its rows are examples): say where it is and what to do next."""
+        extra = " A README beside it explains the columns." if oid == "simulation-ground-truth-manifest" else ""
+        self.sim_template_note.setText("Template written to %s.%s Edit it, then choose it above with Browse." % (path, extra))
 
     # ================================================================== state plumbing
 
@@ -627,7 +688,7 @@ class SamplesPage(WizardPageBase):
             if sim:
                 for oid, fld in self._sim_fields.items():
                     fld.set_path(_opt(state, oid))
-                self.sim_fraction.setValue(float(state.get_option("simulation-min-resolution-fraction") or 0.5))
+                    self._refresh_sim_status(oid)
             if wf == "batch":
                 self._sync_sheet(state)
         finally:
@@ -725,7 +786,21 @@ class SamplesPage(WizardPageBase):
     def toggle_full_screen(self, _checked: bool = False) -> None:
         wiz = self.wizard()
         if wiz is not None and hasattr(wiz, "toggle_full_screen"):
-            self.fullscreen_button.setChecked(bool(wiz.toggle_full_screen()))
+            self.sync_full_screen(bool(wiz.toggle_full_screen()))
+        else:
+            self.sync_full_screen(False)
+            self._show_edit_message("Fill this monitor needs the wizard window; this page is not inside one.")
+
+    def sync_full_screen(self, on: bool) -> None:
+        """Keep the Fill this monitor button in step with the real window state (called by the window on every state change)."""
+        b = self.fullscreen_button
+        if b.isChecked() != bool(on):
+            b.blockSignals(True)
+            b.setChecked(bool(on))
+            b.blockSignals(False)
+
+    def show_full_screen_note(self, text: str) -> None:
+        self._show_edit_message(text)
 
     def show_more_columns(self) -> None:
         """Step the column set one group wider (Essential, Ecology, Controls, All)."""
@@ -1330,7 +1405,7 @@ class SamplesPage(WizardPageBase):
             self._loading = False
         self._set_window_sheet(sheet if sheet.edited else None)
         self._update_status()
-        self.sheet_status.setText("%s saved to %s" % (GLYPH_OK, result))
+        saved_notice.mark_saved(self.sheet_status, "%s saved to %s" % (GLYPH_OK, result), result)
         self.emit_changed("inputs")
 
     # ------------------------------------------------------------------ template, import, export
@@ -1402,7 +1477,7 @@ class SamplesPage(WizardPageBase):
             if error is not None:
                 QMessageBox.warning(self, "Cannot export", error)
             else:
-                self.sheet_status.setText("%s exported to %s" % (GLYPH_OK, result))
+                saved_notice.mark_saved(self.sheet_status, "%s exported to %s" % (GLYPH_OK, result), str(result))
 
         self._tasks.submit("export", lambda: sheetops.export_sheet(sheet, path, protect=protect), done)
 
@@ -1427,10 +1502,17 @@ class SamplesPage(WizardPageBase):
             for oid, fld in self._sim_fields.items():
                 if fld.text():
                     self._state.set_option(oid, fld.text())
-            self._state.set_option("simulation-min-resolution-fraction", float(self.sim_fraction.value()))
+            for oid in MOVED_SIM_OPTIONS:                      # the settings of the Simulation step come back as they were
+                if oid in self._sim_memory:
+                    self._state.set_option(oid, self._sim_memory[oid])
+            if "simulation-min-resolution-fraction" not in self._sim_memory:
+                self._state.set_option("simulation-min-resolution-fraction", 0.5)       # the engine's default
         else:
+            for oid in MOVED_SIM_OPTIONS:
+                if oid in self._state.options:
+                    self._sim_memory[oid] = self._state.options[oid]
             self._state.set_option("simulation", None)
-            for oid in list(self._sim_fields) + ["simulation-min-resolution-fraction"]:
+            for oid in list(self._sim_fields) + list(MOVED_SIM_OPTIONS):
                 self._state.options.pop(oid, None)
         self.emit_changed("simulation")
 

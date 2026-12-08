@@ -29,7 +29,7 @@ from qtpy.QtWidgets import QSizePolicy, QToolTip, QWidget
 
 from ..alnview.alignment import MM_CT, MM_DEL, MM_GA, MM_INS, MM_OTHER
 from ..alnview.cache import LRU
-from ..alnview.lod import (LOD_DEPTH, LOD_LETTERS, LOD_READS, MIN_VIEW_BP, clamp_span, lod_info,
+from ..alnview.lod import (BLOCKS_BELOW_PX_PER_BP, BLOCK_GAP_PX, LOD_DEPTH, LOD_LETTERS, LOD_READS, MIN_VIEW_BP, clamp_span, lod_info,
                            lod_mode)
 from ..alnview.packing import pack_lanes
 from ..alnview.provider import AlignmentProvider, ReadRow
@@ -1678,8 +1678,8 @@ class AlignmentCanvas(QWidget):
         vis = [(k, d) for k, d in enumerate(dep) if edges[k + 1] > self.lo and edges[k] < self.hi]
         mx = max([d for _k, d in vis] or [1])
         mx = max(mx, 1)
-        base = QColor(pal.plus)
-        base.setAlpha(190)
+        base = QColor(pal.aligned)
+        base.setAlpha(210)
         for k, d in vis:
             if d <= 0:
                 continue
@@ -1709,7 +1709,7 @@ class AlignmentCanvas(QWidget):
             return ramp(pal, r.posterior if r.posterior is not None else 0.0)
         if m == "Damage":
             has = any(c in (MM_CT, MM_GA) for _p, c in r.events)
-            return QColor(pal.ct if has else pal.unresolved)
+            return QColor(pal.ct if has else pal.aligned)
         return pal.unresolved if r.strand == 0 else (pal.plus if r.strand > 0 else pal.minus)
 
     def _event_colour(self, code: int, pal: AlnPalette) -> QColor:
@@ -1865,9 +1865,14 @@ class AlignmentCanvas(QWidget):
             if k1 > k0:
                 spans.append((lane, k0, k1))
                 n_vis += k1 - k0
-        step = 1 if n_vis <= MAX_BOXES else int(math.ceil(n_vis / float(MAX_BOXES)))
+        blocks = mode == LOD_READS and ppb < BLOCKS_BELOW_PX_PER_BP
+        step = 1 if (blocks or n_vis <= MAX_BOXES) else int(math.ceil(n_vis / float(MAX_BOXES)))
         n_drawn = 0
-        for lane, k0, k1 in spans:
+        n_blocks = 0
+        if blocks:                                       # coarse per-lane blocks: every read counts, none is dropped
+            n_blocks = self._paint_read_blocks(p, spans, y, rowh, plot_w, pal, ld)
+            n_drawn = n_vis
+        for lane, k0, k1 in ([] if blocks else spans):
             yy = y + lane * rowh - self.vscroll
             idxs = ld.lane_idx[lane]
             for k in range(k0 + (lane % step if step > 1 else 0), k1, step):
@@ -1918,7 +1923,7 @@ class AlignmentCanvas(QWidget):
         est = n_vis * max(1, ld.stride)                    # reads really in view (the loaded window may be a sample)
         sampled = n_drawn < est
         self.draw_stats = {"drawn": n_drawn, "visible": n_vis, "estimated": est, "sampled": sampled,
-                           "step": step, "stride": ld.stride}
+                           "step": step, "stride": ld.stride, "block_mode": blocks, "blocks": n_blocks}
         p.setFont(QFont("DejaVu Sans", 8))
         p.setPen(pal.dim)
         y_note = y + hh - 16
@@ -1945,6 +1950,38 @@ class AlignmentCanvas(QWidget):
             p.setPen(pal.text)
             p.drawText(r, Qt.AlignCenter, m)
         p.restore()
+
+    def _paint_read_blocks(self, p, spans, y: float, rowh: int, plot_w: float, pal: AlnPalette, ld) -> int:
+        """Zoomed-out read view: per lane, reads that touch or overlap (within BLOCK_GAP_PX) and share a colour are
+        merged into ONE rectangle, so dense stretches read as solid blocks and gaps stay visible instead of a haze of
+        1-px slivers.  Linear in the reads in view; one fillRect per block.  Returns the number of blocks drawn."""
+        n = 0
+        bh = max(1.0, rowh - 2.0)
+        sel = self.selected_aln_id
+        for lane, k0, k1 in spans:
+            yy = y + lane * rowh - self.vscroll + 1
+            idxs = ld.lane_idx[lane]
+            cur_a = cur_b = None
+            cur_c = None
+            for k in range(k0, k1):
+                r = ld.rows[idxs[k]]
+                xa, xb = self.xof(r.sstart - 1, plot_w), self.xof(r.send, plot_w)
+                c = self._read_colour(r, pal)
+                if cur_a is not None and xa - cur_b <= BLOCK_GAP_PX and c.rgb() == cur_c.rgb():
+                    cur_b = max(cur_b, xb)
+                else:
+                    if cur_a is not None:
+                        p.fillRect(QRectF(cur_a, yy, max(1.0, cur_b - cur_a), bh), cur_c)
+                        n += 1
+                    cur_a, cur_b, cur_c = xa, xb, QColor(c)
+                if r.aln_id == sel:
+                    p.setPen(QPen(pal.highlight, 2))
+                    p.setBrush(Qt.NoBrush)
+                    p.drawRect(QRectF(xa - 1, yy - 1, max(1.0, xb - xa) + 2, bh + 2))
+            if cur_a is not None:
+                p.fillRect(QRectF(cur_a, yy, max(1.0, cur_b - cur_a), bh), cur_c)
+                n += 1
+        return n
 
     def _paint_clips(self, p, r: ReadRow, box: QRectF, ppb: float, pal: AlnPalette) -> None:
         if r.read_len is None or r.qstart is None or r.qend is None:

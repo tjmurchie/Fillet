@@ -142,6 +142,9 @@ def command_list(state, folder: str, method: str = "screen") -> List["tuple[str,
         # always the file Save will write for THIS folder + name (state.profile_path can be stale after a change)
         profile = os.path.join(os.path.abspath(folder), "%s.fillet_run.toml" % name)
         out.append(("Run from the profile", "fillet run --profile %s" % q(profile)))
+    from . import simgrade
+    if simgrade.is_blind(state):
+        out.append(("Grade the blind simulation later (after the run)", simgrade.score_command(state)))
     return out
 
 

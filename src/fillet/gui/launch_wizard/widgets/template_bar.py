@@ -5,8 +5,9 @@ files). It shows a button that writes the template, the path of the written file
 folder), a button that loads a filled file after checking it, and a hint that the table can also be filled in live on the
 page. The writing and checking are in :mod:`fillet.wizard.templates` (no Qt).
 
-Where the file goes: the folder of the run's profile when there is one; otherwise a folder the user chose before; otherwise
-the user is asked once for a folder (the Documents folder is offered first) and the choice is remembered.
+Where the file goes: a Save as dialog asks for the file name and place. It starts in the folder of the run's profile when
+there is one, else in the folder the user chose last time, else in Documents, with the template's default file name. The full
+path of the file (and of the column guide) is listed afterwards.
 """
 from __future__ import annotations
 
@@ -21,7 +22,11 @@ from qtpy.QtWidgets import (QApplication, QCheckBox, QComboBox, QFileDialog, QFr
 from fillet.wizard import templates as tpl
 
 from ..style import GLYPH_ERROR, GLYPH_OK, GLYPH_WARNING, SPACE_S, repolish
+from . import saved_notice
 from .flow_layout import FlowLayout
+
+#: the Save as dialog; replaced by tests (a real file dialog cannot be driven offscreen)
+save_dialog: Callable[..., Any] = QFileDialog.getSaveFileName
 
 WRITE_TEXT = "Write a template file..."
 LOAD_TEXT = "Load a filled template..."
@@ -145,30 +150,36 @@ class TemplateBar(QFrame):
     def remember_folder(self, folder: str) -> None:
         QSettings("TackleBox", "Fillet").setValue(SETTINGS_KEY, folder)
 
-    def choose_folder(self, start: str) -> str:
-        """Ask for the folder a template goes to (a method so tests can replace it)."""
-        return QFileDialog.getExistingDirectory(self, "Choose the folder for the template file", start) or ""
+    def choose_path(self, default: str) -> str:
+        """The Save as dialog for the template file, starting at *default* ('' when cancelled; a method so tests can replace it)."""
+        path, _filter = save_dialog(self, "Save the template as", default, "Tables (*.tsv *.csv *.txt);;All files (*)",
+                                    options=QFileDialog.Option.DontConfirmOverwrite)      # a taken name is never replaced: it gets a _1 suffix
+        return str(path or "")
 
-    def resolve_folder(self) -> str:
-        """The folder to write to: the profile's folder, else the remembered one, else ask (empty when cancelled)."""
+    def default_folder(self) -> str:
+        """Where the Save as dialog starts: the profile's folder, else the remembered one, else Documents or home."""
         profile = self.profile_path()
         if profile:
             return tpl.default_folder(profile)
         remembered = self.remembered_folder()
         if remembered and os.path.isdir(remembered):
             return remembered
-        chosen = self.choose_folder(tpl.default_folder(None))
-        if chosen:
-            self.remember_folder(chosen)
-        return chosen
+        return tpl.default_folder(None)
 
     # ------------------------------------------------------------------ writing
 
     def write_clicked(self) -> str:
-        folder = self.resolve_folder()
-        if not folder:
+        """Ask for the file name and place (Save as, starting with the template's default name), write it and say where it went."""
+        default = os.path.join(self.default_folder(), self.template.file_name)
+        path = self.choose_path(default)
+        if not path:
             return ""
-        return self.write_in(folder)
+        folder = os.path.dirname(os.path.abspath(os.path.expanduser(path)))
+        final = self.write_to(path)
+        if final:
+            self.remember_folder(folder)
+            saved_notice.show_saved(self, [final] + ([self.readme_path] if self.readme_path else []), "Template saved")
+        return final
 
     def write_in(self, folder: str) -> str:
         """Write the template into *folder* under its default name and show where it went. '' when it could not be written."""

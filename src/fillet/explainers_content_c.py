@@ -218,6 +218,64 @@ register(Explainer(
     source=(f"{_SIMX}:1168-1330",),
 ))
 
+# ── Launch wizard: the Simulation step ───────────────────────────────────────────────────────────────────────────────
+
+_WIZ_SIM = "src/fillet/gui/launch_wizard/page_simulation.py"
+_WIZ_TAB = "src/fillet/wizard/simtable.py"
+
+register(Explainer(
+    id="sim.setup", area="simulation", level="medium",
+    title="Setting up a simulation run (launch wizard)",
+    tooltip="The launch wizard's Simulation step records which organisms were simulated, so the run can be graded against them.",
+    short=("The Simulation step of the launch wizard appears after Samples when you tick 'This is a simulated dataset with known "
+           "ground truth'. It records a simulation you already made: it lists the simulated organisms and writes the files the run "
+           "grades against. It does not make reads."),
+    learn_more=(
+        "- Make the simulation outside Fillet (gargammel or ART) and keep the read headers in the form "
+        "accession:strand:start:end:fragment/mate. The accession in front of the first colon names the reference sequence the "
+        "read came from.",
+        "- On the step, each row is one simulated taxon with its reference accession or accessions. The step writes a "
+        "ground-truth manifest (accession, species, taxid; one row per accession) and a design table that keeps every column of "
+        "the record, and points the run at the manifest.",
+        "- The table is saved in the run profile and in drafts, so a saved run can be opened and re-run later.",
+        "- Grading is chosen on the same step: at the end of the run, or later (the run does not read or apply the truth, and the "
+        "wizard writes the command that grades it later). This is not a blind benchmark: the output does not hide the truth, read names carry the "
+        "accession they were cut from. Grading later is approximate and not comparable with grading at the end of the run (raw "
+        "calls only, no final-gated tables, no duplicate-read accounting). The NT accession index, the minimum resolution fraction and strict mode are "
+        "set there too. See {{#sim.truth_table|The truth table}} for the columns.",
+        "- The Check the simulation button looks every accession up and can read the first 2,000 read names of a reads file, "
+        "to confirm that their headers carry accessions that are in the table.",
+        "- The last block describes how the reads were made (simulator, read length, fragment lengths, damage model and rates). It "
+        "writes the metadata file that the run stores with its results; the file never changes a score. Paste the gargammel or "
+        "ART command line to fill the form: only the flags Fillet is sure about are used, and the rest are listed as not used. "
+        "The blind grade-later command carries the metadata file too.",
+        "After the run, {{#sim.explorer|the Simulation Explorer}} shows how the calls compare with this truth.",
+    ),
+    limits="The page records a simulation. Only the Check the simulation button looks at the reads, and only their first names.",
+    related=("sim.truth_table", "sim.explorer", "sim.summary"),
+    source=(f"{_WIZ_SIM}:1-20", f"{_WIZ_TAB}:1-30", f"{_SIMR}:501-584"),
+))
+
+register(Explainer(
+    id="sim.truth_table", area="simulation", level="medium",
+    title="The simulation truth table",
+    tooltip="One row per simulated taxon: name, taxid, the reference accessions its reads were cut from, and optional counts.",
+    short=("The accession is what matters most: the reads of a simulation carry the accession of the reference sequence they came "
+           "from, and Fillet looks it up to find the true taxon. The manifest is that lookup."),
+    learn_more=(
+        "- Scientific name and taxid: the true taxon. Both are written to the manifest; the taxid is what grading compares with. "
+        "The offline taxonomy lookup fills one from the other.",
+        "- Accessions: every reference accession the taxon was simulated from, separated by semicolons. Each becomes one manifest "
+        "row. One accession cannot name two taxa.",
+        "- Library, group, read pairs, percent of library, damage and notes are kept in the design table for the record. The "
+        "engine takes the number of reads of each taxon from the reads themselves, so it does not need them.",
+        "- The checks under the table list an unknown taxon, a repeated taxon, an accession given to two taxa, a malformed "
+        "accession, and a library whose proportions do not add up to 100 percent (within 0.5).",
+    ),
+    related=("sim.setup",),
+    source=(f"{_WIZ_TAB}:1-30", f"{_WIZ_TAB}:300-420"),
+))
+
 # ── Metadata tab ─────────────────────────────────────────────────────────────────────────────────────────────────────
 
 register(Explainer(
