@@ -4,7 +4,7 @@
 
 # TackleBox: Fillet
 
-*(pronounced "fill-eh")*
+*(pronounced "fill-eh")* 🍁
 
 **RELIC-LCA metagenomics pipeline and interactive browser for ancient environmental DNA**
 
@@ -15,17 +15,17 @@
 Fillet is part of the [TackleBox](https://github.com/tjmurchie/TackleBox) suite of targeted
 ancient DNA research tools developed at the [Hakai Institute](https://www.hakai.org/).
 
-Fillet classifies ancient DNA metagenomes accurately. Standard LCA classifiers discard or misclassify reads whose alignment
-scores have been lowered by cytosine deamination (the hallmark of ancient DNA) and by gaps in the reference database, and
-simply lowering their thresholds floods the results with false positives. Fillet's RELIC-LCA algorithm
+Fillet's goal is to classify ancient DNA metagenomes accurately. Standard LCA classifiers discard or misclassify reads whose alignment
+scores have been lowered by cytosine deamination (the hallmark of ancient DNA), fragmentation, and by gaps in the reference database. 
+Lowering those thresholds floods the results with false positives, but keeping them overly strict drops real calls. Fillet's RELIC-LCA algorithm
 (**R**ead **E**vidence-weighted **L**ikelihoods for **I**nferred **C**lassification, combined with lowest-common-ancestor
 placement) treats alignment evidence as continuous rather than binary. It keeps damaged authentic reads, and a multi-stage
 gating system holds the false positives back. Every call arrives with its evidence: damage, coverage, posterior, blank
 control and ecological plausibility, summarised as a tier from T1 (strongest) to T6 (flagged).
 
-At the Hakai Ancient DNA Lab we think of this work as fishing for DNA: pulling a small catch of target DNA out of a sea of
+At the Hakai Ancient DNA Lab we think of targeted ancient DNA research a bit like fishing: pulling a small catch of target DNA out of a sea of
 possible "DNA fish". TackleBox is the toolset for that targeted approach, and Fillet is the sashimi chef that carefully
-slices up the catch, with built-in confidence thresholds that tell you how much you can trust each call. A full GUI lets you
+slices up the catch that you got, with built-in confidence thresholds that tell you how much you can trust each call. A full GUI lets you
 explore, export, share and reproduce the results.
 
 ## How well does it work?
