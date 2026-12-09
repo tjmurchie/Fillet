@@ -11,6 +11,7 @@
 [![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL--3.0-blue.svg)](LICENSE)
 [![Python ≥3.10](https://img.shields.io/badge/python-%E2%89%A53.10-blue)](https://www.python.org)
 [![Version](https://img.shields.io/badge/version-1.1.2-orange)](CHANGELOG.md)
+[![tests](https://github.com/tjmurchie/Fillet/actions/workflows/tests.yml/badge.svg)](https://github.com/tjmurchie/Fillet/actions/workflows/tests.yml)
 
 Fillet is part of the [TackleBox](https://github.com/tjmurchie/TackleBox) suite of targeted
 ancient DNA research tools developed at the [Hakai Institute](https://www.hakai.org/).
