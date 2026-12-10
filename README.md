@@ -77,8 +77,9 @@ cannot look good by discarding hard reads._
 
 _Computational cost. Wall time, CPU time and peak memory. Fillet bars are batch totals: solid for the library runs, hatched
 for the single database build that the batch shares. The seven-library Yukon batch costs about 10.6 h and 72 CPU-hours per
-library, whereas a one-library batch carries the whole build. megablast and BLASTn bars are single finished datasets. All
-times were measured on one shared 128-core server, so they are indicative only._
+library, whereas a one-library batch carries the whole build. megablast and BLASTn bars are single finished datasets. Every
+method, Fillet and BLAST alike, was capped at 48 threads, so the differences are not due to Fillet using more of the
+machine. All times were measured on one shared 128-core server, so they are indicative only._
 
 **Limits of these results.** All numbers come from simulated ancient metagenomes, not real samples, so real data may be
 harder. Nine of the fourteen libraries were
@@ -133,7 +134,8 @@ needs only a computer that runs the GUI (about 16 GB of RAM); you do not need th
 
 The one table of sizes, RAM and times (about 2.5 to 3 TB of free disk and a 46 to 57 h first run, mostly the one-off database
 build) is the [Resources table](docs/INSTALLATION.md#resources). Our times were measured on one shared 128-core Linux
-server with 2 TB of RAM; they are a guide, not a requirement.
+server with 2 TB of RAM, with every method (Fillet, megablast and BLASTn) capped at 48 threads; they are a guide, not a
+requirement.
 
 - **Minimum for the pipeline:** Linux, enough RAM to hold the alignment database (about 0.5 TiB for a regional batch, less for
   a small reference set), about 3 TB of free disk and any number of cores. A 24-core (48-thread) machine works: the parallel

@@ -157,7 +157,9 @@ all fourteen libraries (1,242 taxa). A taxon is a false positive when more of it
 Fillet builds its database once per batch and shares it, so cost per library falls as more libraries share a build. On
 Patagonia (one library), Fillet's total cost, build included, is higher than megablast and lower than BLASTn. **No claim is made
 that Fillet is cheaper than megablast, or faster than k-mer classifiers**: no timings exist for the archived pipelines.
-Timings are indicative (one run each on a shared host; memory is summed resident set size, an upper bound) and were
+Every method, Fillet and BLAST alike, was capped at 48 threads on the 128-core host (Fillet `--threads 48`, BLAST
+`-num_threads 48`), so no method had more of the machine than another. Timings are indicative (one run each on a shared
+host; memory is summed resident set size, an upper bound) and were
 recorded with settings close to, but not identical with, the whole-read settings used for the accuracy results. See the
 [Resources table](INSTALLATION.md#resources) for set-up sizes.
 
@@ -166,7 +168,7 @@ recorded with settings close to, but not identical with, the whole-read settings
 _Figure 4. Computational cost. Wall time (a), CPU time (b) and peak memory (c). Fillet bars are batch totals: solid for the
 library runs, hatched for the single database build the batch shares. The seven-library Yukon batch costs 10.6 h and 72
 CPU-hours per library, whereas a one-library batch carries the whole build. megablast and BLASTn bars are single finished
-datasets (Patagonia and Yukon libraries). The SEA-390 run is pending._
+datasets (Patagonia and Yukon libraries). All methods were capped at 48 threads. The SEA-390 run is pending._
 
 ## An example result
 
