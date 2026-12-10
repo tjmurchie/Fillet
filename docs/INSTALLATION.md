@@ -2,7 +2,7 @@
 
 **Package**: `fillet` v1.1.2 (see `pyproject.toml`)  
 **Python**: 3.10+ (3.11 recommended)  
-**Platforms**: 64-bit Linux, macOS (Linux strongly recommended for full tool support)
+**Platforms**: 64-bit Linux (the pipeline and the viewer are developed and tested on Linux; native Windows and macOS viewers are planned)
 
 ---
 
@@ -36,6 +36,8 @@ Minimums and typical hosts:
 - **Minimum to run the pipeline:** enough RAM to hold the alignment database (a small regional or test database needs far
   less than the table above) and free disk for the three databases. Use `--build-tier workstation` for the screening database
   on a smaller machine; it loses some k-mer resolution (see [FILLET_MANUAL.md section 6.10.1](../FILLET_MANUAL.md#6101-resource-tiers-in-detail)).
+  Any number of cores works (a 24-core, 48-thread machine is enough): the parallel stages take proportionally longer, and the
+  one-off database builds dominate the first run. The times in the table were measured on 128 cores.
 - **Typical for a regional batch:** a 64 to 128-core server with 1 to 2 TB of RAM and 3 TB of free disk.
 
 **Memory and storage for alignment.** `lastal` memory-maps the shared LAST alignment database, so alignment is fastest when
@@ -53,7 +55,8 @@ table above. Where several large databases compete for memory:
 ### External programs
 
 Everything below is installed by `environment.yml` (see Quick Install) except the optional Kraken2. All are Linux
-(and macOS for the GUI-only use) command-line programs that must be on `PATH`; activating the conda environment does that.
+command-line programs that must be on `PATH`; activating the conda environment does that. (The viewer is developed on Linux;
+native Windows and macOS viewers are planned.)
 
 | Program (commands) | conda package | Channel | Needed? | Used for |
 |---|---|---|---|---|

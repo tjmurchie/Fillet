@@ -37,7 +37,7 @@
 | Item | Minimum | Notes |
 |------|---------|-------|
 | Python | 3.10 | 3.11 recommended |
-| OS | Linux 64-bit | macOS works for GUI-only; pipeline requires Linux |
+| OS | Linux 64-bit | The pipeline requires Linux. The viewer is developed on Linux; native Windows and macOS viewers are planned |
 | conda / mamba | any | mamba is faster |
 | RAM and disk | see [Resources](INSTALLATION.md#resources) | The three databases need about 2.5 to 3 TB of free disk and a large-memory server; the GUI alone runs in 16 GB |
 

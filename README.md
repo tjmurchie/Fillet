@@ -73,6 +73,13 @@ _Accuracy per unique input read. Fillet is pooled over all fourteen simulated li
 for the libraries on which it was run (four to six). Reads a method leaves unclassified count as zero recall, so a method
 cannot look good by discarding hard reads._
 
+![Bar charts of wall time, CPU time and peak memory for Fillet batches, megablast and BLASTn on the same datasets, with the Fillet shared database build shown hatched.](docs/assets/benchmark/benchmark_resources.png)
+
+_Computational cost. Wall time, CPU time and peak memory. Fillet bars are batch totals: solid for the library runs, hatched
+for the single database build that the batch shares. The seven-library Yukon batch costs about 10.6 h and 72 CPU-hours per
+library, whereas a one-library batch carries the whole build. megablast and BLASTn bars are single finished datasets. All
+times were measured on one shared 128-core server, so they are indicative only._
+
 **Limits of these results.** All numbers come from simulated ancient metagenomes, not real samples, so real data may be
 harder. Nine of the fourteen libraries were
 used to calibrate the defaults and the evidence-tier thresholds; the head-to-head comparisons use mostly those
@@ -114,8 +121,8 @@ claimed to be cheaper than megablast or faster than k-mer classifiers.
 
 ## What you need
 
-Fillet builds its own databases, so a first full setup needs a large Linux server. Browsing results needs only a computer
-that runs the GUI.
+Fillet builds its own databases, so a first full setup needs a Linux server with a lot of memory and disk. Browsing results
+needs only a computer that runs the GUI (about 16 GB of RAM); you do not need the databases to open a `.fillet` file.
 
 | Database | How you get it | Size |
 |---|---|---|
@@ -125,7 +132,16 @@ that runs the GUI.
 | RefKing LAST alignment database | built per batch by `fillet batch` | about 450 to 560 GB |
 
 The one table of sizes, RAM and times (about 2.5 to 3 TB of free disk and a 46 to 57 h first run, mostly the one-off database
-build) is the [Resources table](docs/INSTALLATION.md#resources).
+build) is the [Resources table](docs/INSTALLATION.md#resources). Our times were measured on one shared 128-core Linux
+server with 2 TB of RAM; they are a guide, not a requirement.
+
+- **Minimum for the pipeline:** Linux, enough RAM to hold the alignment database (about 0.5 TiB for a regional batch, less for
+  a small reference set), about 3 TB of free disk and any number of cores. A 24-core (48-thread) machine works: the parallel
+  stages (screening, alignment, classification) take proportionally longer, and the one-off database builds dominate the
+  first run.
+- **Comfortable:** 64 to 128 cores, 1 to 2 TB of RAM and about 3 TB of fast local disk. Building and reading the databases on
+  network storage is much slower.
+- **Viewer:** developed on Linux. Native Windows and macOS viewers are planned.
 
 ## Quick start: use the launch wizard
 
@@ -376,6 +392,7 @@ Fillet is under active development. The items below are under evaluation or plan
 
 - **Multi-sample community analysis** (currently hidden): per-sample evidence rules, tables at a chosen rank, small-sample-aware statistics and an R/vegan export.
 - **Faster loading of large results:** shared reads across tabs and accurate progress bars; a choice of where the LAST database is built, with a drive-speed check and optional cleanup.
+- **Native Windows and macOS viewers** for browsing `.fillet` results without a Linux connection.
 - **A blinded, 390-species benchmark** and more comparison methods.
 
 ## Citation
