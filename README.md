@@ -361,6 +361,23 @@ Every option, with its default and the reason for it, is in [docs/OPTIONS_REFERE
 | [CHANGELOG.md](CHANGELOG.md) | Release history |
 | [CONTRIBUTING.md](CONTRIBUTING.md) and [docs/DESIGN.md](docs/DESIGN.md) | For developers |
 
+## Roadmap
+
+Fillet is under active development. The items below are under evaluation or planned; they have no dates and may change. Release notes are in [CHANGELOG.md](CHANGELOG.md).
+
+**Under evaluation**
+
+- **Optional false-positive rules (off by default):** report exact sister-species ties at the parent rank, roll up weakly supported species calls that sit beside a much better-supported sister, and check for single-locus pile-ups. Early tests on simulated libraries cut false positives substantially at a small cost to true positives; they still need independent validation before they could become defaults.
+- **Short-read sensitivity:** re-tuning LAST's alignment-score floor and database masking for very short ancient fragments.
+- **Deconvolution-aware calls:** use the read split between sister species, and geographic range, to temper calls (today deconvolution is display-only).
+- **RefKing locus fix** (opt-in since 1.1.1): validation on more regions before it could become the default.
+
+**Planned**
+
+- **Multi-sample community analysis** (currently hidden): per-sample evidence rules, tables at a chosen rank, small-sample-aware statistics and an R/vegan export.
+- **Faster loading of large results:** shared reads across tabs and accurate progress bars; a choice of where the LAST database is built, with a drive-speed check and optional cleanup.
+- **A blinded, 390-species benchmark** and more comparison methods.
+
 ## Citation
 
 If you use Fillet, please cite the Fillet preprint (bioRxiv, 2026) and the software version you ran:
