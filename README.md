@@ -37,8 +37,7 @@ explore, export, share and reproduce the results.
 
 ## How well does it work?
 
-<!-- bioRxiv link: add when posted -->
-> **The benchmark is described in the Fillet preprint (bioRxiv, 2026).** The numbers below are the ones in the preprint. If a
+> **The benchmark is described in the [Fillet preprint (bioRxiv, 2026)](https://www.biorxiv.org/content/10.64898/2026.12.09.771494v1).** The numbers below are the ones in the preprint. If a
 > number here ever differs from the preprint, the preprint is right. The full write-up, with tables and every figure, is in
 > [docs/BENCHMARK.md](docs/BENCHMARK.md).
 
@@ -399,8 +398,7 @@ Fillet is under active development. The items below are under evaluation or plan
 
 ## Citation
 
-If you use Fillet, please cite the Fillet preprint (bioRxiv, 2026) and the software version you ran:
-<!-- bioRxiv link: add when posted -->
+If you use Fillet, please cite the [Fillet preprint (bioRxiv, 2026)](https://www.biorxiv.org/content/10.64898/2026.12.09.771494v1) (doi: [10.64898/2026.12.09.771494](https://doi.org/10.64898/2026.12.09.771494)) and the software version you ran:
 
 > Murchie TJ et al. Fillet v1.1.2. https://github.com/tjmurchie/Fillet
 

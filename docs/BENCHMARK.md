@@ -1,7 +1,6 @@
 # Benchmark results
 
-<!-- bioRxiv link: add when posted -->
-> **Described in the Fillet preprint (bioRxiv, 2026).** If a number here differs from the preprint, the preprint is right.
+> **Described in the [Fillet preprint (bioRxiv, 2026)](https://www.biorxiv.org/content/10.64898/2026.12.09.771494v1).** If a number here differs from the preprint, the preprint is right.
 
 This page holds the fuller write-up behind the short summary in the [README](../README.md#how-well-does-it-work). It states
 what was tested, what was found and, just as important, what has not been tested yet.
@@ -200,8 +199,7 @@ is not byte-identical to that snapshot (it adds, among other things, the T1 guar
 
 ## How to cite
 
-<!-- bioRxiv link: add when posted -->
-Please cite the Fillet preprint (bioRxiv, 2026) and the software version you ran. The repository's
+Please cite the [Fillet preprint (bioRxiv, 2026)](https://www.biorxiv.org/content/10.64898/2026.12.09.771494v1) (doi: [10.64898/2026.12.09.771494](https://doi.org/10.64898/2026.12.09.771494)) and the software version you ran. The repository's
 [CITATION.cff](../CITATION.cff) gives the software citation (GitHub shows a "Cite this repository" button).
 
 ## Data availability
