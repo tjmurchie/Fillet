@@ -22,6 +22,30 @@ abstract: >-
   and MEGAN-like interactive browser, part of the TackleBox suite developed at
   the Hakai Institute.
 references:
+  - type: article
+    title: >-
+      Evidence-weighted taxonomic classification of ancient metagenomes with TackleBox: Fillet
+    authors:
+      - given-names: Tyler J.
+        family-names: Murchie
+      - given-names: Libby
+        family-names: Natola
+    journal: bioRxiv
+    year: 2026
+    doi: 10.64898/2026.12.09.771494
+    url: "https://www.biorxiv.org/content/10.64898/2026.12.09.771494v1"
+    notes: >-
+      The Fillet preprint (version 1). Please cite it together with the software version you ran.
+  - type: data
+    title: >-
+      Fillet benchmark data and v1.1.0 source snapshot (Zenodo record)
+    authors:
+      - given-names: Tyler J.
+        family-names: Murchie
+    year: 2026
+    doi: 10.5281/zenodo.24843029
+    notes: >-
+      Simulated benchmark data and the Fillet v1.1.0 source snapshot cited in the preprint.
   - type: data
     title: >-
       KrakenUniq database based on full NCBI NT from December 2020
