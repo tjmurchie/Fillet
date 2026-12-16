@@ -10,7 +10,7 @@
 
 [![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL--3.0-blue.svg)](LICENSE)
 [![Python ≥3.10](https://img.shields.io/badge/python-%E2%89%A53.10-blue)](https://www.python.org)
-[![Version](https://img.shields.io/badge/version-1.1.2-orange)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-1.1.3-orange)](CHANGELOG.md)
 [![tests](https://github.com/tjmurchie/Fillet/actions/workflows/tests.yml/badge.svg)](https://github.com/tjmurchie/Fillet/actions/workflows/tests.yml)
 
 Fillet is part of the [TackleBox](https://github.com/tjmurchie/TackleBox) suite of targeted
@@ -158,7 +158,7 @@ conda config --set channel_priority strict   # one time; environment.yml uses on
 conda env create -f environment.yml      # LAST, BLAST+, fastp, KrakenUniq, Jellyfish, samtools
 conda activate fillet
 pip install -e ".[gui]"                  # core + Qt GUI and wizard (use pip install -e . for the pipeline only)
-fillet --version                         # Fillet 1.1.2
+fillet --version                         # Fillet 1.1.3
 ```
 
 Requires Python 3.10 or newer (the environment installs 3.11) and a conda-style installer such as
@@ -400,7 +400,7 @@ Fillet is under active development. The items below are under evaluation or plan
 
 If you use Fillet, please cite the [Fillet preprint (bioRxiv, 2026)](https://www.biorxiv.org/content/10.64898/2026.12.09.771494v1) (doi: [10.64898/2026.12.09.771494](https://doi.org/10.64898/2026.12.09.771494)) and the software version you ran:
 
-> Murchie TJ et al. Fillet v1.1.2. https://github.com/tjmurchie/Fillet
+> Murchie TJ et al. Fillet v1.1.3. https://github.com/tjmurchie/Fillet
 
 ## License
 

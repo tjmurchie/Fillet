@@ -4,6 +4,8 @@ All notable changes to Fillet are documented here.
 
 ## [Unreleased]
 
+## [1.1.3] - 2026-12-16
+
 ### Fixed
 
 - **`fillet batch` now uses the batch's blank (negative-control) libraries when classifying every other library.** Each

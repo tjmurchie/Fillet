@@ -4,7 +4,7 @@
 **Goal**: get you from raw FASTQ to classified results and a working GUI session  
 **Start here**: the launch wizard tutorial in section 1 (after the install steps); sections 2 to 5 give the same steps on the command line  
 **Depth**: practical how-to, not theory — see [FILLET_MANUAL.md](../FILLET_MANUAL.md) for algorithm details  
-**Version**: 1.1.2
+**Version**: 1.1.3
 
 ---
 
@@ -125,7 +125,7 @@ samtools --version
 
 ```bash
 conda activate fillet
-fillet --version          # should print: Fillet 1.1.2
+fillet --version          # should print: Fillet 1.1.3
 fillet versions           # every required program should show a version, not "not found"
 python -c "import qtpy.QtWidgets"   # GUI install only; an ImportError about libharfbuzz: see the note above
 ```

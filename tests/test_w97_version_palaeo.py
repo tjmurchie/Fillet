@@ -14,12 +14,12 @@ from fillet import palaeo_db, runinfo
 ROOT = Path(__file__).resolve().parent.parent
 
 
-def test_version_is_1_1_2_everywhere():
-    assert fillet.__version__ == "1.1.2"
-    assert re.search(r'^version = "1\.1\.2"', (ROOT / "pyproject.toml").read_text(), re.M)
-    assert re.search(r"^version: 1\.1\.2", (ROOT / "CITATION.cff").read_text(), re.M)
-    assert "version-1.1.2-" in (ROOT / "README.md").read_text()
-    assert "## [1.1.2] - 2026-12-08" in (ROOT / "CHANGELOG.md").read_text()
+def test_version_is_1_1_3_everywhere():
+    assert fillet.__version__ == "1.1.3"
+    assert re.search(r'^version = "1\.1\.3"', (ROOT / "pyproject.toml").read_text(), re.M)
+    assert re.search(r"^version: 1\.1\.3", (ROOT / "CITATION.cff").read_text(), re.M)
+    assert "version-1.1.3-" in (ROOT / "README.md").read_text()
+    assert "## [1.1.3] - 2026-12-16" in (ROOT / "CHANGELOG.md").read_text()
 
 
 def test_package_data_includes_palaeo_db_and_manifest():
@@ -30,14 +30,14 @@ def test_package_data_includes_palaeo_db_and_manifest():
 
 def test_commit_from_env(monkeypatch):
     monkeypatch.setenv("FILLET_COMMIT", "abc123def456")
-    assert runinfo.fillet_version_commit() == ("1.1.2", "abc123def456")
+    assert runinfo.fillet_version_commit() == ("1.1.3", "abc123def456")
 
 
 def test_commit_release_fallback(monkeypatch, tmp_path):
     monkeypatch.delenv("FILLET_COMMIT", raising=False)
     monkeypatch.setattr(runinfo, "_checkout_roots", lambda p: [])
     monkeypatch.setattr(runinfo, "_commit_from_build_info", lambda p: "")
-    assert runinfo.fillet_version_commit() == ("1.1.2", "release 1.1.2")
+    assert runinfo.fillet_version_commit() == ("1.1.3", "release 1.1.3")
 
 
 def test_commit_from_build_info(tmp_path):

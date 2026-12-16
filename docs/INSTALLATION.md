@@ -1,6 +1,6 @@
 # Fillet Installation Guide
 
-**Package**: `fillet` v1.1.2 (see `pyproject.toml`)  
+**Package**: `fillet` v1.1.3 (see `pyproject.toml`)  
 **Python**: 3.10+ (3.11 recommended)  
 **Platforms**: 64-bit Linux (the pipeline and the viewer are developed and tested on Linux; native Windows and macOS viewers are planned)
 
@@ -108,7 +108,7 @@ conda activate fillet          # micromamba: micromamba activate fillet
 # 4. Install Fillet with the GUI (use  pip install -e .  for the command-line pipeline only)
 pip install -e ".[gui]"
 
-# 5. Verify (should print: Fillet 1.1.2)
+# 5. Verify (should print: Fillet 1.1.3)
 fillet --version
 ```
 
@@ -390,7 +390,7 @@ filtered default.
 After setup, confirm each tool is accessible:
 
 ```bash
-fillet --version          # Fillet 1.1.2
+fillet --version          # Fillet 1.1.3
 fillet versions           # Fillet, Python, every program and Python package, with paths ("not found" for optional ones)
 fastp --version
 lastdb --version          # 1650

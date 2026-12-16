@@ -4,7 +4,7 @@
 <!-- source: FILLET_MANUAL.md sha256=10945b22c1b760d814be04e9c69393dd56026747645014d3cdd95430c1ce82a9 section "5.6 Key Parameters for Stage 1" -->
 <!-- source: FILLET_MANUAL.md sha256=10945b22c1b760d814be04e9c69393dd56026747645014d3cdd95430c1ce82a9 section "6.9 Key Parameters for Stage 2" -->
 <!-- source: FILLET_MANUAL.md sha256=10945b22c1b760d814be04e9c69393dd56026747645014d3cdd95430c1ce82a9 section "7.9 Key Parameters for Stage 3" -->
-<!-- source: docs/GETTING_STARTED.md sha256=acff5f905df27b9134b7725504ef3f8c0a24771305101f14acbdb75b24a07e41 section "Key optional flags" -->
+<!-- source: docs/GETTING_STARTED.md sha256=4d2c72ae01cdd48714376edcc7fcb4ae6fd7e49c4cb59f5b735c3db0cb7f9d5a section "Key optional flags" -->
 
 ## How the default scoring settings were chosen
 
