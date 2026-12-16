@@ -799,6 +799,11 @@ def run_metagenome_pipeline(
     # top-level export files once at the end (report.rebuild_combined_exports)
     # instead of after every sample.
     defer_combined_exports: bool = False,
+    # ── Blank pooling (fillet batch): already-aligned negative-control libraries whose reads
+    # are classified alongside this library as evidence only (blank_fraction, T6 flag,
+    # blank_rate_ratio, 'Blank control' line); never reported as output. Each entry:
+    # {"sample_id", "maf", "query" (FASTA, optional), "depth" (input reads, optional)}.
+    pooled_blanks: Optional[List[Dict[str, Any]]] = None,
     # ── Display ───────────────────────────────────────────────────────────────
     verbose: bool = True,
     stage_callback: Optional[Any] = None,
@@ -2096,6 +2101,9 @@ def run_metagenome_pipeline(
     classify_args.suppress_unclassified_nodes = bool(_overrides.get("suppress_unclassified_nodes", False))
     classify_args.cross_clade_graduated_off = bool(_overrides.get("cross_clade_graduated_off", False))
     classify_args.t1_guard_off = bool(_overrides.get("t1_guard_off", False))
+    if pooled_blanks:
+        classify_args.__pooled_blanks__ = list(pooled_blanks)
+        result["pooled_blanks"] = [str(b["sample_id"]) for b in pooled_blanks]
 
     cmd_classify(classify_args)
     # --simulation-strict at scoring time: cmd_classify finished writing every
@@ -2219,6 +2227,9 @@ def run_metagenome_pipeline(
             # [summary] keys) so popups/tooltips can quote the thresholds this run really used.
             from .evidence_tier import tier_params_for_record as _tier_params
             _params.update(_tier_params(_load_config(config)))
+            if pooled_blanks:
+                # Only present when blank libraries were pooled in (absent otherwise: unchanged records).
+                _params["pooled_blanks"] = ",".join(str(b["sample_id"]) for b in pooled_blanks)
             if result.get("simulation_strict_failure"):
                 # Only present when --simulation-strict failed at scoring time.
                 _params["simulation_strict_failure"] = str(result["simulation_strict_failure"])
@@ -2630,6 +2641,7 @@ def run_sample_align_classify(
     regional_taxa_override: Optional[str | Path] = None,
     lca_overrides: Optional[Dict[str, Any]] = None,
     stage_callback: Optional[Callable] = None,
+    pooled_blanks: Optional[List[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     """Thin adapter shared by every per-sample align+classify call site in
     this project: builds the run_metagenome_pipeline(...) call from a shared
@@ -2716,6 +2728,7 @@ def run_sample_align_classify(
         skip_adapter_trim=sample.get("skip_adapter_trim") or False,
         skip_merge=sample.get("skip_merge") or False,
         skip_dedup=sample.get("skip_dedup") or False,
+        **({"pooled_blanks": pooled_blanks} if pooled_blanks else {}),
         **kwargs,
     )
 

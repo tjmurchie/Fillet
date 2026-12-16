@@ -1456,6 +1456,10 @@
           "description": "The folder where all results of the run are written.",
           "type": "string"
         },
+        "pool-blanks": {
+          "description": "Aligns the batch's blank (negative-control) libraries first and uses their reads as evidence in every other library's classification.",
+          "type": "boolean"
+        },
         "prefix": {
           "description": "Output filename prefix.",
           "type": "string"

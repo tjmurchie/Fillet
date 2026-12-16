@@ -310,6 +310,66 @@ def _synthesize_sample_sheet_from_batch_metadata(
     return sheet_path
 
 
+def _blank_library_ids(samples: List[Dict[str, Any]], sample_sheet: Optional[str]) -> List[str]:
+    """Library ids of this batch that the sample sheet marks as negative controls (the same role
+    vocabulary as the Blank ctrl spoke), in batch order. [] when there is no sheet or no blank."""
+    if not sample_sheet:
+        return []
+    try:
+        from .authenticity_spokes import negative_samples_from_roles
+        from .cli import _sample_roles
+        from .io import read_sample_sheet
+        negs = set(negative_samples_from_roles(_sample_roles(read_sample_sheet(sample_sheet))))
+    except Exception:
+        return []
+    return [str(s["library_id"]) for s in samples if str(s.get("library_id")) in negs]
+
+
+def _blanks_first(samples: List[Dict[str, Any]], blank_ids: List[str]) -> List[Dict[str, Any]]:
+    """Stable reorder putting the blank libraries first, so their alignments exist when the other
+    libraries are classified. Returns the input order unchanged when there are no blanks."""
+    if not blank_ids:
+        return list(samples)
+    b = set(blank_ids)
+    return [s for s in samples if str(s["library_id"]) in b] + [s for s in samples if str(s["library_id"]) not in b]
+
+
+def _pooled_blank_entries(
+    lib_id: str, blank_ids: List[str], samples: List[Dict[str, Any]], outdir: Path,
+    progress: Any, results: List[Dict[str, Any]], screening_cache: Dict[str, Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    """The already-aligned blank libraries to pool into *lib_id*'s final classification (evidence only).
+
+    One entry per usable blank: {"sample_id", "maf", "query", "depth"}. A blank is usable when it finished
+    (progress status 'complete') and its MAF exists; others are skipped (the caller logs which). A blank
+    never pools into itself or into another blank."""
+    if lib_id in blank_ids:
+        return []
+    from .metagenome import _SampleDirs
+    by_id = {str(s["library_id"]): s for s in samples}
+    res_by_id = {str(r.get("library_id")): r for r in results if r.get("status") == "complete"}
+    entries: List[Dict[str, Any]] = []
+    for b in blank_ids:
+        if progress.status(b) != "complete":
+            continue
+        d = _SampleDirs(Path(outdir), b)
+        meta = by_id.get(b, {})
+        maf = (res_by_id.get(b) or {}).get("maf_path") or meta.get("maf_path") or str(d.maf_path)
+        if not Path(maf).exists():
+            continue
+        scr = screening_cache.get(b) or {}
+        prep = scr.get("preprocess_stats") or (res_by_id.get(b) or {}).get("preprocess_stats") or {}
+        query = scr.get("query") or meta.get("query")
+        if not query:
+            for cand in (d.prep_dir / f"{b}.dedup.fasta", Path(outdir) / "preprocessing" / f"{b}.dedup.fasta"):
+                if cand.exists():
+                    query = str(cand)
+                    break
+        entries.append({"sample_id": b, "maf": str(maf), "query": str(query) if query else None,
+                        "depth": prep.get("after_dedup")})
+    return entries
+
+
 def validate_sample_options(
     samples: List[Dict[str, Any]], outdir: str | Path, use_shared_db: bool,
 ) -> Tuple[List[str], List[str]]:
@@ -1513,6 +1573,9 @@ def run_pipeline(
     # False to skip writing them (real multi-sample batches keep True).
     batch_bookkeeping: bool = True,
     merge_at_end: bool = True,
+    # Pool the batch's negative-control (blank) libraries into every other library's final
+    # classification (blank_fraction / contaminant flags). --no-pool-blanks sets False.
+    pool_blanks: bool = True,
     # Base name for the batch-level comparison file(s) in Libraries/Batched-Compare/
     # (default: None, which falls back to outdir's own directory name -- e.g. an
     # outdir of ".../Yukon" writes "Batched-Compare/Yukon.fltcomp" instead of the
@@ -1675,6 +1738,30 @@ def run_pipeline(
             sample_sheet = str(_auto_sample_sheet)
             if verbose:
                 print(f"  Control librar(y/ies) auto-detected from batch metadata → {_auto_sample_sheet}")
+
+    # Blank pooling: every negative-control library is aligned FIRST (stable reorder, only when the
+    # batch has blanks) and then pooled, as evidence only, into each other library's final
+    # classification. --no-pool-blanks (pool_blanks=False) restores the old per-library behaviour.
+    _blank_ids = _blank_library_ids(samples, sample_sheet) if pool_blanks else []
+    _phase3_samples = _blanks_first(samples, _blank_ids)
+    if _blank_ids and verbose:
+        print(f"  Blank pooling ON: {', '.join(_blank_ids)} will be aligned first and pooled into every other "
+              f"library's classification as contamination evidence (disable with --no-pool-blanks).")
+
+    def _pool_kwargs(lib_id: str, cache: Dict[str, Dict[str, Any]]) -> Dict[str, Any]:
+        """pooled_blanks kwarg for run_sample_align_classify ({} when nothing to pool: byte-identical path),
+        plus a log line naming the blanks pooled into this library and any blank that could not be."""
+        if not _blank_ids or lib_id in _blank_ids:
+            return {}
+        entries = _pooled_blank_entries(lib_id, _blank_ids, samples, outdir, progress, results, cache)
+        missing = [b for b in _blank_ids if b not in {e["sample_id"] for e in entries}]
+        if entries:
+            print(f"  [blank pooling] {lib_id}: pooling blank(s) {', '.join(e['sample_id'] for e in entries)} "
+                  f"(evidence only; not added to this library's reported results)", flush=True)
+        if missing:
+            print(f"  [blank pooling] WARNING: {lib_id}: blank(s) {', '.join(missing)} not pooled "
+                  f"(not completed / no alignment available)", file=sys.stderr, flush=True)
+        return {"pooled_blanks": entries} if entries else {}
 
     # ── Load fossil records (age/site-resolved) ──────────────────────────────
     _fossil_records = read_fossil_table_structured(fossil_table) if fossil_table else []
@@ -2246,7 +2333,7 @@ def run_pipeline(
         if tracker:
             tracker.start_step("Align + Classify")
 
-        for idx, sample in enumerate(samples, start=1):
+        for idx, sample in enumerate(_phase3_samples, start=1):
             lib_id = sample["library_id"]
             sample_outdir = _SampleDirs(outdir, lib_id).run_dir
             cur_status = progress.status(lib_id)
@@ -2343,6 +2430,7 @@ def run_pipeline(
                     _fossil_records, sample.get("site_name"), sample.get("age_BP")
                 ) if _fossil_records else (None, [])
 
+                _pool_kw = _pool_kwargs(lib_id, screening_cache)
                 sample_result = run_sample_align_classify(
                     sample, align_classify_cfg_prescreened,
                     # Supply preprocessed FASTA directly (skip Stage 0)
@@ -2371,6 +2459,7 @@ def run_pipeline(
                     ),
                     verbose=verbose,
                     stage_callback=_bench_stage_cb(display, tracker, lib_id, "Align + Classify"),
+                    **_pool_kw,
                 )
 
                 prep = screen_data.get("preprocess_stats", {})
@@ -2472,7 +2561,7 @@ def run_pipeline(
         if tracker:
             tracker.start_step("Full pipeline")
 
-        for idx, sample in enumerate(samples, start=1):
+        for idx, sample in enumerate(_phase3_samples, start=1):
             lib_id = sample["library_id"]
             sample_outdir = _SampleDirs(outdir, lib_id).run_dir
 
@@ -2530,6 +2619,7 @@ def run_pipeline(
                 _fos_taxa, _fos_ev = filter_fossil_taxa_for_sample(
                     _fossil_records, sample.get("site_name"), sample.get("age_BP")
                 ) if _fossil_records else (None, [])
+                _pool_kw = _pool_kwargs(lib_id, {})
                 sample_result = run_sample_align_classify(
                     sample, align_classify_cfg,
                     fastq_r1=sample.get("r1_path") or None,
@@ -2559,6 +2649,7 @@ def run_pipeline(
                     ),
                     verbose=verbose,
                     stage_callback=_bench_stage_cb(display, tracker, lib_id, "Full pipeline"),
+                    **_pool_kw,
                 )
 
                 prep = sample_result.get("preprocess_stats", {})
@@ -3070,6 +3161,7 @@ def run_batch_pipeline(
     # False to skip writing them (real multi-sample batches keep True).
     batch_bookkeeping: bool = True,
     merge_at_end: bool = True,
+    pool_blanks: bool = True,
     # Base name for the batch-level comparison file(s) in Libraries/Batched-Compare/
     # (default: None, which falls back to outdir's own directory name -- e.g. an
     # outdir of ".../Yukon" writes "Batched-Compare/Yukon.fltcomp" instead of the
@@ -3197,6 +3289,7 @@ def run_batch_pipeline(
         resume=resume,
         batch_bookkeeping=batch_bookkeeping,
         merge_at_end=merge_at_end,
+        pool_blanks=pool_blanks,
         comparison_name=comparison_name,
         verbose=verbose,
         stop_on_error=stop_on_error,

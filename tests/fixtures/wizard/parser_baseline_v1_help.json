@@ -2450,6 +2450,20 @@
     "type": ""
    },
    {
+    "action": "_StoreFalseAction",
+    "choices": null,
+    "default": "True",
+    "dest": "pool_blanks",
+    "group": "Stage 4: Classification",
+    "help": "Do not pool the batch's blank (negative-control) libraries into each other library's classification. By default the blanks are aligned first and their reads are used as evidence only (blank fraction, contaminant flags) in every other library's result; they are not added to those libraries' outputs.",
+    "nargs": 0,
+    "option_strings": [
+     "--no-pool-blanks"
+    ],
+    "required": false,
+    "type": ""
+   },
+   {
     "action": "_StoreAction",
     "choices": null,
     "default": "None",

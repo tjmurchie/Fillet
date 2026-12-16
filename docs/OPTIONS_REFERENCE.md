@@ -420,6 +420,7 @@ are listed so that profiles that mention them are understood (a not-wired option
 | Reads shown per viewer | `--max-viewer-reads` | `5000` (command-line default) | validated default | The most read examples stored in each sample's standalone HTML viewer. | 5000 keeps the viewer file at a manageable size. |
 | Merge outputs at the end | `--no-merge` (batch only) | `on` (command-line default) | validated default | Builds the batch comparison file and the merged-replicate databases when all samples finish. | On, so you can compare all samples together. |
 | Output folder | `--outdir` | not set: None: required. | validated default | The folder where all results of the run are written. | No default: required. |
+| Pool blank libraries into each library's result | `--no-pool-blanks` (batch only) | `on` (command-line default) | validated default | Aligns the batch's blank (negative-control) libraries first and uses their reads as evidence in every other library's classification. | On, so the blank fraction and contaminant flags of each library come from the batch's own blanks. |
 | Database viewer file | `--no-sqlite-viewer` | `on` (command-line default) | validated default | Writes the single-file database that the Fillet viewer opens. | On, because the viewer needs it. |
 | Supplementary report | `--no-supplementary-report` | `on` (command-line default) | validated default | Writes a supplementary report table for each sample. | On, so the extra details are kept with the results. |
 | HTML viewer | `--no-viewer` | `on` (command-line default) | validated default | Writes a standalone HTML viewer for each sample. | On. |
@@ -568,4 +569,4 @@ are listed so that profiles that mention them are understood (a not-wired option
 | Dirichlet shrinkage | `--dirichlet-alpha` (metagenome, classify only) | `0.0` (command-line default) | experimental: Experimental. Off by default and not validated; no tested effect is reported. | [Experimental] Dirichlet pseudocount for EM shrinkage (default: 0.0 = off). |  |
 | Per-taxon damage likelihood weight | `--taxon-damage-weight` | `0.0` (default_config.toml) | experimental: Experimental. Off by default and not validated. It multiplies a hit's score by a bounded per-taxon damage term. | Weight applied to the per-taxon damage-likelihood-ratio term during scoring (library default: 0.0 = disabled). |  |
 
-434 options in total.
+435 options in total.

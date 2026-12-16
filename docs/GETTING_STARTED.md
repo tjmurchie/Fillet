@@ -649,8 +649,10 @@ NHB-FieldBlank-01   TRUE        field_negative
 ```
 
 Every sample must be accompanied by at least one negative control in the same batch for
-`blank_fraction` to be calculated. Controls are never classified — they are used only for
-contamination signal estimation.
+`blank_fraction` to be calculated. In a batch, the blanks are aligned first and their reads are pooled, as
+evidence only, into every other library's final classification (blank fraction, the blank-associated flag and the
+"Blank ctrl" line); the blank reads are not added to those libraries' results. Each blank is still classified and saved
+as a library of its own. Add `--no-pool-blanks` to classify every library on its own, without the blanks.
 
 **Skipping a library without deleting the row:**
 ```
@@ -659,7 +661,8 @@ NHB-7-LowDepth      FALSE
 ```
 
 Negative controls are automatically detected from `is_control = TRUE` and `control_type`.
-Fillet computes per-taxon `blank_fraction` (contamination fraction) across the batch.
+Fillet computes per-taxon `blank_fraction` (contamination fraction) across the batch. The log line
+`[blank pooling] <library>: pooling blank(s) <blank>` shows which blanks went into which library.
 
 ### Run the batch
 

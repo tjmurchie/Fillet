@@ -3559,6 +3559,11 @@ Example run:
                         help="Skip merging all SQLite outputs at the end -- both the final "
                              "batch-level .fltcomp comparison file AND the (more expensive) "
                              "per-replicate-group .fltmerge reclassification pass.")
+    bt_clf.add_argument("--no-pool-blanks", dest="pool_blanks", action="store_false", default=True,
+                        help="Do not pool the batch's blank (negative-control) libraries into each "
+                             "other library's classification. By default the blanks are aligned first and "
+                             "their reads are used as evidence only (blank fraction, contaminant flags) in "
+                             "every other library's result; they are not added to those libraries' outputs.")
     bt_clf.add_argument(
         "--comparison-name", dest="comparison_name", default=None, metavar="NAME",
         help="Base name for the batch-level comparison file(s) written to "
@@ -4410,6 +4415,50 @@ def cmd_classify(args: argparse.Namespace) -> int:
                         file=sys.stderr,
                     )
 
+    # Pooled blanks (`fillet batch`, injected by run_metagenome_pipeline as __pooled_blanks__): each batch
+    # library is classified in its own cmd_classify call, so the negative-control libraries' already-aligned
+    # reads are classified here with the SAME classifier and fed to summarize_assignments() as extra samples,
+    # which is all the existing blank machinery (blank_fraction, blank_rate_ratio, T6 flag, A cap, the c6
+    # 'Blank control' line) needs. They are evidence only: their summary rows are dropped right after
+    # summarize_assignments() and their read assignments never reach any output.
+    pooled_blank_assignments: List[ReadAssignment] = []
+    pooled_blank_ids: List[str] = []
+    pooled_blank_depths: Dict[str, int] = {}
+    for _pb in list(getattr(args, "__pooled_blanks__", None) or []):
+        _bsid = str(_pb["sample_id"])
+        if _bsid in sample_ids or _bsid in pooled_blank_ids:
+            continue
+        if _bsid not in set(_neg_ids_for_antiquity(sample_roles)):
+            print(f"[Fillet] WARNING: '{_bsid}' is not a negative-control role in the sample sheet; "
+                  f"not pooled.", file=sys.stderr)
+            continue
+        _bpath = _pb["maf"]
+        _bfasta = _pb.get("query")
+        if not Path(_bpath).exists():
+            print(f"[Fillet] WARNING: blank '{_bsid}' alignment not found ({_bpath}); not pooled into "
+                  f"{', '.join(sample_ids)}.", file=sys.stderr)
+            continue
+        _bqlens = read_fasta_lengths(_bfasta) if _bfasta else {}
+        _bseqs = read_fasta_records_multi(_bfasta) if _bfasta else {}
+        if str(_bpath).endswith('.maf') or str(_bpath).endswith('.maf.gz'):
+            _bhits = iter_last_maf_hits(_bpath, acc2taxid=acc2taxid, query_lengths=_bqlens, sample_id=_bsid)
+        else:
+            _bhits = iter_blast_hits(_bpath, columns=args.columns, acc2taxid=acc2taxid, query_lengths=_bqlens,
+                                     sample_id=_bsid)
+        pooled_blank_assignments.extend(clf.classify_groups_with_em(
+            group_hits_by_read(_bhits), sample_id=_bsid, sequences=_bseqs, em_iterations=em_iterations,
+            emit_unaligned=False, udg_treatment=_udg_treatment_override,
+        ))
+        pooled_blank_ids.append(_bsid)
+        # Blank depth only joins the depth map when every real library here has one too (same denominator
+        # basis on both sides of blank_rate_ratio); otherwise both sides fall back to their read counts.
+        if _pb.get("depth") and all((sample_depths or {}).get(_s) for _s in sample_ids):
+            pooled_blank_depths[_bsid] = int(_pb["depth"])
+    if pooled_blank_ids and not live_display_active:
+        print(f"[Fillet] Pooled blank control(s) {', '.join(pooled_blank_ids)} into {', '.join(sample_ids)} "
+              f"for blank-fraction / contamination flags (blank reads are evidence only, not reported).",
+              file=sys.stderr)
+
     # Apply manual taxon re-routing (Item 12): reassign reads at SRC taxid to DST (or parent).
     reroute_map: Dict[str, str] = {}
     for spec in getattr(args, "reroute_taxids", []):
@@ -4420,7 +4469,7 @@ def cmd_classify(args: argparse.Namespace) -> int:
             dst = tax.parent(src) or "1"
         reroute_map[src.strip()] = dst.strip()
     if reroute_map:
-        for a in assignments:
+        for a in assignments + pooled_blank_assignments:
             if a.assigned_taxid in reroute_map:
                 a.assigned_taxid = reroute_map[a.assigned_taxid]
 
@@ -4440,6 +4489,8 @@ def cmd_classify(args: argparse.Namespace) -> int:
     # __udg_treatment_override__, set once per run_metagenome_pipeline() call,
     # which is always a single sample in the batch-driven pipeline).
     _sample_udg_treatment = {sid: _udg_treatment_override for sid in sample_ids}
+    for _bsid in pooled_blank_ids:
+        _sample_udg_treatment[_bsid] = _udg_treatment_override
 
     if tracker is not None:
         tracker.start_step("Summarize + deconvolve")
@@ -4447,14 +4498,14 @@ def cmd_classify(args: argparse.Namespace) -> int:
     _filter_removal_log: dict = {}
     _plausibility_audit_log: list = []
     summaries = summarize_assignments(
-        tax, assignments,
+        tax, assignments + pooled_blank_assignments if pooled_blank_assignments else assignments,
         sample_roles=sample_roles,
         config=cfg,
         contaminants=contaminants,
         regional_taxa=regional,
         palynology_taxa=palynology_taxa,
         fossil_taxa=fossil_taxa,
-        sample_depths=sample_depths,
+        sample_depths=({**(sample_depths or {}), **pooled_blank_depths} if pooled_blank_depths else sample_depths),
         fossil_taxa_by_sample=_fossil_taxa_by_sample,
         fos_evidence_by_sample=_fos_evidence_by_sample,
         filter_removal_log=_filter_removal_log,
@@ -4463,6 +4514,13 @@ def cmd_classify(args: argparse.Namespace) -> int:
         coverage_density=_coverage_density,
         sample_udg_treatment=_sample_udg_treatment,
     )
+    if pooled_blank_ids:
+        # Evidence only: the blanks' rows, filter-removal and audit entries never leave this function.
+        _pb_set = set(pooled_blank_ids)
+        summaries = [s for s in summaries if str(s.sample_id) not in _pb_set]
+        for _k in [k for k in _filter_removal_log if str(k[0]) in _pb_set]:
+            del _filter_removal_log[_k]
+        _plausibility_audit_log[:] = [r for r in _plausibility_audit_log if str(r.get("sample_id")) not in _pb_set]
     if dirichlet_alpha > 0.0 or damage_weight > 0.0:
         from .relic_lca_bayes import annotate_dirichlet_ci, estimate_taxon_damage_rates
         dmg_rates = {}
@@ -5388,6 +5446,7 @@ def cmd_batch(args: argparse.Namespace) -> int:
         preprocess_tool=getattr(args, "preprocess_tool", "auto"),
         resume=getattr(args, "resume", True),
         merge_at_end=getattr(args, "merge_at_end", True),
+        pool_blanks=getattr(args, "pool_blanks", True),
         comparison_name=getattr(args, "comparison_name", None),
         stop_on_error=getattr(args, "stop_on_error", False),
         use_shared_db=getattr(args, "use_shared_db", True),

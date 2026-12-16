@@ -2,6 +2,20 @@
 
 All notable changes to Fillet are documented here.
 
+## [Unreleased]
+
+### Fixed
+
+- **`fillet batch` now uses the batch's blank (negative-control) libraries when classifying every other library.** Each
+  library used to be classified in its own call, so a library never saw the blank: `blank_fraction` stayed 0, the T6
+  blank flag and the cap on A could not fire, and the "Blank control" evidence line was met vacuously. Blanks (from
+  `is_control` / `control_type` / `sample_type`, or `--sample-sheet`) are now aligned first and their alignments are
+  classified alongside each other library as evidence only: the blank rows and reads are not added to that library's
+  results, and each blank is still classified and saved as its own library. A log line `[blank pooling] <library>: pooling
+  blank(s) <blank>` names what was pooled where, and the `.fillet` parameters record `pooled_blanks`. New option
+  `--no-pool-blanks` restores the old behaviour. A batch with no blanks is byte-identical to before. The merged-replicate
+  (`.fltmerge`) reclassification is unchanged (it never used the sample sheet).
+
 ## [1.1.2] - 2026-12-08
 
 Classification and evidence-tier output are identical to 1.1.1 at default settings. No classifier or tiering code was changed

@@ -386,7 +386,7 @@ def _raw_pair():
 
 
 def test_merged_catalogue_loads_all_records(merged, records):
-    assert len(merged) == len(records) == 434      # +export.gui_cache (1.1.1); 419 + 4 follow-up-1 + 4 T1-guard keys + --no-t1-guard + gbif-basis, site.gbif-basis, plausibility-region + refking-locus-fix, refking-locus-cap
+    assert len(merged) == len(records) == 435      # +pool-blanks (--no-pool-blanks); +export.gui_cache (1.1.1); 419 + 4 follow-up-1 + 4 T1-guard keys + --no-t1-guard + gbif-basis, site.gbif-basis, plausibility-region + refking-locus-fix, refking-locus-cap
     assert merged.get("ref-mode").level == "key"
     assert merged.find("ref-mode") is merged.get("ref-mode")
     assert merged.get("min-bitscore").emit == "cli" and merged.get("min-bitscore").is_quick_lca

@@ -10176,6 +10176,44 @@
   },
   {
    "cli": {
+    "action": "store_false",
+    "argparse_default": true,
+    "bool_default": true,
+    "choices": null,
+    "dest": "pool_blanks",
+    "differs_between_commands": [],
+    "flags": [
+     "--no-pool-blanks"
+    ],
+    "group": "Stage 4: Classification",
+    "inverse": "--no-pool-blanks",
+    "nargs": 0,
+    "negative_only": true,
+    "per_command": {
+     "batch": {
+      "argparse_default": true,
+      "dest": "pool_blanks",
+      "flags": [
+       "--no-pool-blanks"
+      ],
+      "group": "Stage 4: Classification",
+      "inverse_dest_default": true
+     }
+    },
+    "positive_flag": null,
+    "required": false,
+    "type": ""
+   },
+   "commands": [
+    "batch"
+   ],
+   "config": null,
+   "help": "Do not pool the batch's blank (negative-control) libraries into each other library's classification. By default the blanks are aligned first and their reads are used as evidence only (blank fraction, contaminant flags) in every other library's result; they are not added to those libraries' outputs.",
+   "id": "pool-blanks",
+   "scope": "run"
+  },
+  {
+   "cli": {
     "action": "store",
     "argparse_default": "fillet",
     "bool_default": null,

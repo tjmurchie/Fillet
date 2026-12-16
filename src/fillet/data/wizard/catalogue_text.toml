@@ -3853,6 +3853,17 @@ when_to_change = "Turn it off to skip the extra step."
 risk = "Without it you must merge the samples yourself."
 manual = { doc = "FILLET_MANUAL.md", anchor = "10.8", topic = "compute" }
 
+[option."pool-blanks"]
+level = "advanced"
+group = "outputs"
+page = "compute"
+status = "validated-default"
+label = "Pool blank libraries into each library's result"
+summary = "Aligns the batch's blank (negative-control) libraries first and uses their reads as evidence in every other library's classification."
+why_default = "On, so the blank fraction and contaminant flags of each library come from the batch's own blanks."
+when_to_change = "Turn it off to classify every library on its own, as earlier versions did."
+risk = "Without pooling, no library sees the blank: the blank fraction stays 0 and contaminants are not flagged."
+
 [option."outdir"]
 level = "common"
 group = "outputs"
